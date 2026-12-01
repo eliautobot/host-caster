@@ -38,6 +38,24 @@ test('reports: a signed-in account reports a break; it is stored with its lines 
   assert.equal(bare.statusCode, 201, bare.body);
 });
 
+test('reports: one host reply from the chat or a call is reported on its own (kind reply, where chat|call)', async (t) => {
+  const { app } = await makeApp(t);
+  const u = await localUser(app);
+  const reply = { kind: 'reply', where: 'chat', at: Date.now() - 5000, stationName: 'Morning Drive', lines: [{ hostName: 'Maya', text: 'That was a rude thing to say.' }] };
+  const res = await u.call('POST', '/api/reports', { ...reply, note: 'Mean' });
+  assert.equal(res.statusCode, 201, res.body);
+  const call = await u.call('POST', '/api/reports', { ...reply, where: 'call' });
+  assert.equal(call.statusCode, 201, call.body);
+  const rows = rowsOf(app, u.user.id);
+  assert.deepEqual(rows.map((r) => r.kind), ['reply', 'reply']);
+  assert.deepEqual(rows.map((r) => JSON.parse(r.json).where), ['chat', 'call']);
+  assert.equal(JSON.parse(rows[0].json).lines[0].text, 'That was a rude thing to say.');
+  // a reply needs where; a break never carries one
+  assert.equal((await u.call('POST', '/api/reports', { ...reply, where: undefined })).statusCode, 400);
+  assert.equal((await u.call('POST', '/api/reports', { ...reply, where: 'radio' })).statusCode, 400);
+  assert.equal(parseReport({ ...report(), where: 'chat' }).where, undefined);
+});
+
 test('reports: signed out is refused, and a cookie write needs the X-HostCaster header', async (t) => {
   const { app } = await makeApp(t);
   const anon = await app.inject({ method: 'POST', url: '/api/reports', headers: { 'x-hostcaster': '1' }, payload: report() });

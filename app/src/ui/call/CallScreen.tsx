@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { Keyboard, Mic, MicOff, PhoneOff, Send } from 'lucide-react';
+import { Flag, Keyboard, Mic, MicOff, PhoneOff, Send } from 'lucide-react';
 import { clockOf, liveCall } from '@/core/call';
 import { useLiveCall } from '@/state/call';
 import { useHosts } from '@/state/hosts';
+import { useActiveStation } from '@/state/stations';
 import { useTracker } from '@/state/tracker';
 import { ActionCard } from '../actions/ActionCard';
+import { ReportBreakSheet, type ReportTarget } from '../radio/ReportBreakSheet';
 import { onNativeBack } from '../nativeBack';
 import { Avatar, Button, IconButton, cx } from '../components';
 import './call.css';
@@ -32,6 +34,9 @@ function useNow(on: boolean) {
 export function CallScreen() {
   const s = useLiveCall();
   const hosts = useHosts((h) => h.hosts);
+  const station = useActiveStation();
+  // "Report this reply": only this one caption (and a note) is sent, never the call
+  const [report, setReport] = useState<ReportTarget>();
   const live = s.open && s.status !== 'ended';
   const now = useNow(live);
   const lead = hosts.find((h) => h.id === s.leadId);
@@ -131,7 +136,20 @@ export function CallScreen() {
             const h = l.who === 'host' ? hosts.find((x) => x.id === l.hostId) : undefined;
             return (
               <p key={l.id} className={cx('aw-call__line', l.who === 'you' ? 'aw-call__line--you' : 'aw-call__line--host')}>
-                {l.who === 'host' && <span className="aw-call__speaker">{h?.name ?? 'Host'}</span>}
+                {l.who === 'host' && (
+                  <span className="aw-call__speaker">
+                    {h?.name ?? 'Host'}
+                    {l.text.trim() && (
+                      <IconButton
+                        icon={Flag}
+                        size="sm"
+                        label="Report this reply"
+                        className="aw-call__report"
+                        onClick={() => setReport({ lines: [{ hostId: l.hostId ?? '', text: l.text }], at: l.at, stationName: station?.name, reply: 'call' })}
+                      />
+                    )}
+                  </span>
+                )}
                 {l.text}
               </p>
             );
@@ -194,6 +212,7 @@ export function CallScreen() {
         )}
         {live && <p className="aw-call__cap">Calls last up to {Math.round(s.maxMs / 60_000)} minutes and use your AI and voice like a break.</p>}
       </div>
+      <ReportBreakSheet target={report} onClose={() => setReport(undefined)} />
     </div>
   );
 }

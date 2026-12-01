@@ -31,6 +31,13 @@ describe('breakReport', () => {
     expect(breakReport([{ hostId: 'h1', text: 'hi' }], hosts, { at: 1, note: ' ' })).not.toHaveProperty('note');
   });
 
+  it('a reply from the chat or a call is its own kind, with where it was said', () => {
+    const r = breakReport([{ hostId: 'h1', text: ' Rude reply ' }], hosts, { at: 7, reply: 'chat', note: 'mean' });
+    expect(r).toEqual({ kind: 'reply', where: 'chat', at: 7, lines: [{ hostName: 'Maya', text: 'Rude reply' }], note: 'mean' });
+    expect(breakReport([{ hostId: 'h2', text: 'x' }], hosts, { at: 7, reply: 'call' })).toMatchObject({ kind: 'reply', where: 'call' });
+    expect(breakReport([{ hostId: 'h2', text: 'x' }], hosts, { at: 7 })).not.toHaveProperty('where');
+  });
+
   it('stays inside the server limits (20 lines, 8 KB)', () => {
     const lines = Array.from({ length: 30 }, () => ({ hostId: 'h1', text: 'x'.repeat(3000) }));
     const r = breakReport(lines, hosts, { at: 1, note: 'n'.repeat(5000) });

@@ -1,12 +1,20 @@
-// Report an AI break to the people who run the Host-Caster server (store rules for AI content: people flag what the
-// hosts said without leaving the app). Needs a server and a signed-in account; local-only mode has neither.
+// Report what the AI hosts said to the people who run the Host-Caster server (store rules for AI content: people flag
+// it without leaving the app): a break's lines, or one host reply in the chat or on a call. Only what the person
+// reports (and their optional note) is sent, never the rest of the conversation. Needs a server and a signed-in
+// account; local-only mode has neither.
 import type { BreakLine, Host } from '../types';
 import { api, ApiError, request } from './client';
 
+/** where a reported reply was said */
+export type ReplyWhere = 'chat' | 'call';
+
 export interface BreakReport {
-  kind: 'break';
+  /** 'break': lines a break put on air; 'reply': one host reply in the chat or on a live call */
+  kind: 'break' | 'reply';
+  /** a reply: where it was said */
+  where?: ReplyWhere;
   stationName?: string;
-  /** when the break aired (ms) */
+  /** when the break aired or the reply was said (ms) */
   at: number;
   lines: { hostName: string; text: string }[];
   note?: string;
@@ -26,14 +34,15 @@ export const canReport = (): boolean => api.available && Boolean(api.session);
 export function breakReport(
   lines: readonly BreakLine[],
   hosts: readonly Host[],
-  opts: { at: number; stationName?: string; note?: string },
+  opts: { at: number; stationName?: string; note?: string; reply?: ReplyWhere },
 ): BreakReport {
   const byId = new Map(hosts.map((h) => [h.id, h.name]));
   const kept = lines.filter((l) => l.text.trim()).slice(0, REPORT_MAX_LINES);
   const perLine = Math.max(200, Math.floor(REPORT_TEXT_BUDGET / Math.max(1, kept.length)));
   const note = opts.note?.trim().slice(0, REPORT_NOTE_MAX);
   return {
-    kind: 'break',
+    kind: opts.reply ? 'reply' : 'break',
+    ...(opts.reply ? { where: opts.reply } : {}),
     at: opts.at,
     ...(opts.stationName ? { stationName: opts.stationName.slice(0, 120) } : {}),
     lines: kept.map((l) => ({ hostName: (byId.get(l.hostId) ?? 'A former host').slice(0, 80), text: l.text.trim().slice(0, perLine) })),

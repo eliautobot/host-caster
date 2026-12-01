@@ -1,5 +1,6 @@
-// "Report this break" end to end (store rules for AI content: report without leaving the app). On-air history and the
-// Now Playing On Air strip open the report sheet; signed out it asks to sign in; signed in the report reaches the
+// "Report this break" / "Report this reply" end to end (store rules for AI content: report without leaving the app).
+// On-air history, the Now Playing On Air strip, the chat's host replies and a call's host captions open the report
+// sheet (a reply report holds that reply only, never the listener's words); signed out it asks to sign in; signed in the report reaches the
 // server's reports table. Desktop 1440x900 and phone 390x844.
 // Usage: node e2e/report.e2e.mjs [distDir] [port]   (self-hosted server with a local account, temp DATA_DIR)
 import { spawn } from 'node:child_process';
@@ -148,7 +149,7 @@ async function run(tag, viewport, email, signUp) {
   }, LINES[1]);
   const strip = page.getByRole('region', { name: 'On air' });
   check(`${tag}: On Air strip has "Report this break"`, await visible(strip.getByRole('button', { name: 'Report this break' })));
-  check(`${tag}: and still "Talk to the hosts"`, await visible(strip.getByRole('button', { name: 'Talk to the hosts' })));
+  check(`${tag}: and still "Call the station" and "Message the hosts"`, await visible(strip.getByRole('button', { name: 'Call the station' })) && await visible(strip.getByRole('button', { name: /^Message the hosts/ })));
   await wait(400);
   await shot(page, `${tag}-now-playing-strip`);
   await strip.getByRole('button', { name: 'Report this break' }).click();
@@ -156,6 +157,51 @@ async function run(tag, viewport, email, signUp) {
   await sheet.getByRole('button', { name: 'Send report' }).click();
   check(`${tag}: strip report sent`, await visible(page.getByText('Thanks. We will look at it.')));
   check(`${tag}: strip report stored`, reportsOnServer().at(-1)?.json.lines?.[0]?.text === LINES[1][0].text);
+
+  // the chat: each host reply has "Report this reply"; only that reply goes, never the listener's own words
+  const MINE = 'My own words that must never be sent.';
+  const REPLY = 'A host reply worth flagging.';
+  // the chat opens over the page (Now Playing closed), as "Message the hosts" does
+  await page.goto(`${base}/#/`);
+  await page.waitForFunction(() => Boolean(window.__hostcaster?.call?.chat));
+  await page.evaluate(([mine, reply]) => {
+    const t = Date.now();
+    const chat = window.__hostcaster.call.chat;
+    chat.set({ messages: [{ id: 901, who: 'you', text: mine, at: t - 5000 }, { id: 902, who: 'host', hostId: 'seed-host-maya', text: reply, at: t - 4000 }] });
+    chat.setOpen(true);
+  }, [MINE, REPLY]);
+  const replyFlag = page.getByRole('button', { name: 'Report this reply' });
+  check(`${tag}: the chat's host reply has "Report this reply" (one, not on the listener's message)`, await visible(replyFlag.first()) && (await replyFlag.count()) === 1, `${await replyFlag.count()}`);
+  await wait(300);
+  await shot(page, `${tag}-chat-reply-flag`);
+  await replyFlag.first().click();
+  const replySheet = page.getByRole('dialog', { name: 'Report this reply' });
+  check(`${tag}: the reply sheet shows that reply only`, await visible(replySheet.getByText(REPLY)) && (await replySheet.getByText(MINE).count()) === 0);
+  await replySheet.getByRole('button', { name: 'Send report' }).click();
+  check(`${tag}: chat reply report sent`, await visible(page.getByText('Thanks. We will look at it.').last()));
+  const chatRow = reportsOnServer().at(-1);
+  check(`${tag}: stored as a chat reply, without the listener's words`, chatRow?.kind === 'reply' && chatRow.json.where === 'chat' && chatRow.json.lines?.[0]?.text === REPLY && !JSON.stringify(chatRow.json).includes(MINE), JSON.stringify(chatRow?.json).slice(0, 140));
+  await page.evaluate(() => window.__hostcaster.call.chat.setOpen(false));
+  // phones: the chat is a sheet that slides away first
+  await page.getByRole('button', { name: 'Report this reply' }).first().waitFor({ state: 'hidden', timeout: 5000 }).catch(() => undefined);
+
+  // a call: each host caption has "Report this reply" (the call screen as it shows after the call)
+  const SAID = 'A call answer worth flagging.';
+  await page.evaluate(([mine, said]) => {
+    const t = Date.now();
+    window.__hostcaster.call.live.set({ open: true, status: 'ended', mic: 'on', leadId: 'seed-host-maya', hostIds: ['seed-host-maya'], startedAt: t - 60_000, lines: [{ id: 1, who: 'you', text: mine, at: t - 9000 }, { id: 2, who: 'host', hostId: 'seed-host-maya', text: said, at: t - 8000 }] });
+  }, [MINE, SAID]);
+  const callFlag = page.getByRole('button', { name: 'Report this reply' });
+  check(`${tag}: the call's host caption has "Report this reply"`, await visible(callFlag.first()) && (await callFlag.count()) === 1, `${await callFlag.count()}`);
+  await wait(300);
+  await shot(page, `${tag}-call-reply-flag`);
+  await callFlag.first().click();
+  check(`${tag}: the call sheet shows that answer only`, await visible(replySheet.getByText(SAID)) && (await replySheet.getByText(MINE).count()) === 0);
+  await replySheet.getByRole('button', { name: 'Send report' }).click();
+  await wait(800);
+  const callRow = reportsOnServer().at(-1);
+  check(`${tag}: stored as a call reply`, callRow?.kind === 'reply' && callRow.json.where === 'call' && callRow.json.lines?.[0]?.text === SAID && !JSON.stringify(callRow.json).includes(MINE), JSON.stringify(callRow?.json).slice(0, 140));
+  await page.evaluate(() => window.__hostcaster.call.live.close());
   await ctx.close();
 }
 

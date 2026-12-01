@@ -1,5 +1,6 @@
-// Reported AI breaks: app store rules ask that people can flag what the AI hosts said without leaving the app.
-// POST /api/reports (signed in, both editions) stores the break's lines and an optional note for the server owner;
+// Reported AI lines: app store rules ask that people can flag what the AI hosts said without leaving the app.
+// POST /api/reports (signed in, both editions) stores what the person reported (a break's lines, or one host reply in
+// the chat or on a call) and an optional note for the server owner; nothing else of the conversation;
 // the online edition also emails a copy (onlineHooks.onReport). Reports go with the account when it is deleted.
 import { randomUUID } from 'node:crypto';
 import { requireUser } from '../auth/session.js';
@@ -23,20 +24,26 @@ function textOf(value, name, max, required = false) {
   return v;
 }
 
+/** 'break': lines a break put on air; 'reply': one host reply in the chat or on a live call (`where`) */
+export const REPORT_KINDS = ['break', 'reply'];
+const REPLY_WHERE = ['chat', 'call'];
+
 /**
- * Checks a report body: { kind: 'break', stationName?, at, lines: [{ hostName, text }], note? }. Returns the clean
- * report; throws 400, or 413 when it is over 8 KB.
+ * Checks a report body: { kind: 'break' | 'reply', where? ('chat' | 'call', replies), stationName?, at,
+ * lines: [{ hostName, text }], note? }. Returns the clean report; throws 400, or 413 when it is over 8 KB.
  */
 export function parseReport(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('Send a report');
-  if (body.kind !== 'break') throw bad('kind must be "break"');
+  if (!REPORT_KINDS.includes(body.kind)) throw bad('kind must be "break" or "reply"');
   const at = body.at;
-  if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0 || at > Date.now() + DAY) throw bad('at must be when the break aired (ms)');
+  if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0 || at > Date.now() + DAY) throw bad('at must be when it was said (ms)');
   const lines = body.lines;
   if (!Array.isArray(lines) || lines.length === 0) throw bad('lines are missing');
   if (lines.length > REPORT_LIMITS.maxLines) throw bad(`A report holds at most ${REPORT_LIMITS.maxLines} lines`);
+  if (body.kind === 'reply' && !REPLY_WHERE.includes(body.where)) throw bad('where must be "chat" or "call"');
   const report = {
-    kind: 'break',
+    kind: body.kind,
+    ...(body.kind === 'reply' ? { where: body.where } : {}),
     at: Math.round(at),
     lines: lines.map((l, i) => {
       if (!l || typeof l !== 'object' || Array.isArray(l)) throw bad(`line ${i + 1} is not a line`);

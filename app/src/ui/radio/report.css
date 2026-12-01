@@ -53,3 +53,8 @@
 .aw-onair__report {
   color: var(--text-2);
 }
+
+/* reported from the call screen: the sheet goes over the call (which sits above ordinary sheets) */
+.aw-sheet-root:has(.aw-report-sheet--over-call) {
+  z-index: calc(var(--z-toast) - 2);
+}

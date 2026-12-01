@@ -1,8 +1,9 @@
-// "Report this break": flag something the AI hosts said (store rules for AI content), without leaving the app. Sends
-// the break's lines and an optional note to the Host-Caster server; signed out (or no server) it says to sign in.
+// "Report this break" / "Report this reply": flag something the AI hosts said (store rules for AI content), without
+// leaving the app. Sends only those lines (a break's, or one host reply in the chat or on a call) and an optional note
+// to the Host-Caster server; signed out (or no server) it says to sign in.
 import { useEffect, useState } from 'react';
 import { Flag, LogIn } from 'lucide-react';
-import { ApiError, breakReport, reports, REPORT_NOTE_MAX, SIGN_IN_TO_REPORT } from '@/core/api';
+import { ApiError, breakReport, reports, REPORT_NOTE_MAX, SIGN_IN_TO_REPORT, type ReplyWhere } from '@/core/api';
 import type { BreakLine } from '@/core/types';
 import { useHosts } from '@/state/hosts';
 import { navigate } from '@/state/router';
@@ -10,11 +11,13 @@ import { useSession } from '@/state/session';
 import { Button, Sheet, TextArea, toast } from '../components';
 import './report.css';
 
-/** The break to report: its lines and when it aired. */
+/** What to report: a break's lines and when it aired, or (`reply`) one host reply and when it was said. */
 export interface ReportTarget {
   lines: readonly BreakLine[];
   at: number;
   stationName?: string;
+  /** one reply in the chat or on a call, not a break */
+  reply?: ReplyWhere;
 }
 
 export function ReportBreakSheet({ target, onClose }: { target?: ReportTarget; onClose: () => void }) {
@@ -33,16 +36,18 @@ export function ReportBreakSheet({ target, onClose }: { target?: ReportTarget; o
   }, [target]);
 
   const byId = new Map(hosts.map((h) => [h.id, h.name]));
+  const reply = Boolean(shown?.reply);
+  const signIn = reply ? 'Sign in to report a reply' : SIGN_IN_TO_REPORT;
   const send = async () => {
     if (!shown) return;
     setBusy(true);
     setError(undefined);
     try {
-      await reports.send(breakReport(shown.lines, hosts, { at: shown.at, stationName: shown.stationName, note }));
+      await reports.send(breakReport(shown.lines, hosts, { at: shown.at, stationName: shown.stationName, note, reply: shown.reply }));
       onClose();
       toast.success('Thanks. We will look at it.');
     } catch (err) {
-      setError(err instanceof ApiError && err.status === 401 ? SIGN_IN_TO_REPORT : err instanceof Error ? err.message : String(err));
+      setError(err instanceof ApiError && err.status === 401 ? signIn : err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -53,8 +58,9 @@ export function ReportBreakSheet({ target, onClose }: { target?: ReportTarget; o
       open={Boolean(target)}
       onClose={() => !busy && onClose()}
       size="sm"
-      title="Report this break"
-      description={canSend ? 'Something your AI hosts said was offensive or wrong? Tell us. We read every report.' : undefined}
+      title={reply ? 'Report this reply' : 'Report this break'}
+      className={shown?.reply === 'call' ? 'aw-report-sheet aw-report-sheet--over-call' : 'aw-report-sheet'}
+      description={canSend ? `Something your AI ${reply ? 'host' : 'hosts'} said was offensive or wrong? Tell us. We read every report.` : undefined}
       footer={
         canSend ? (
           <>
@@ -86,7 +92,7 @@ export function ReportBreakSheet({ target, onClose }: { target?: ReportTarget; o
     >
       {canSend ? (
         <div className="aw-report">
-          <ol className="aw-report__lines" aria-label="What the hosts said">
+          <ol className="aw-report__lines" aria-label={reply ? 'What the host said' : 'What the hosts said'}>
             {shown?.lines.map((l, i) => (
               <li key={i}>
                 <span className="aw-report__who">{byId.get(l.hostId) ?? 'A former host'}</span>
@@ -108,7 +114,7 @@ export function ReportBreakSheet({ target, onClose }: { target?: ReportTarget; o
         </div>
       ) : (
         <p className="aw-report__signin" data-report-signin>
-          {SIGN_IN_TO_REPORT}. Reports go to the people who run your Host-Caster server, so they need an account.
+          {signIn}. Reports go to the people who run your Host-Caster server, so they need an account.
         </p>
       )}
     </Sheet>

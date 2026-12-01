@@ -20,7 +20,7 @@ export {
 } from './endpoints';
 export { chatgpt, MANAGE_USAGE_URL, isChatGPTError, isChatGPTLimit, type ChatGPTModel, type ChatGPTStart, type ChatGPTStatus } from './chatgpt';
 export { exportBackup, importBackup, wipeLocalData, type BackupFile } from './backup';
-export { reports, breakReport, canReport, SIGN_IN_TO_REPORT, REPORT_NOTE_MAX, type BreakReport } from './reports';
+export { reports, breakReport, canReport, SIGN_IN_TO_REPORT, REPORT_NOTE_MAX, type BreakReport, type ReplyWhere } from './reports';
 export {
   online,
   isOnline,

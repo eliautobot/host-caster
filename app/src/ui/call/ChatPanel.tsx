@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookHeart, MessageCircle, Search, Send, X } from 'lucide-react';
+import { BookHeart, Flag, MessageCircle, Search, Send, X } from 'lucide-react';
 import type { ActionRecord } from '@/core/actions';
 import { hostChat, type ChatMessage } from '@/core/call';
 import { useHostChat } from '@/state/call';
@@ -9,6 +9,7 @@ import { useTracker } from '@/state/tracker';
 import { useIsDesktop } from '../hooks/useMediaQuery';
 import { ActionCard } from '../actions/ActionCard';
 import { Avatar, AvatarStack, Chip, IconButton, Link, Sheet, TextArea, Toggle, cx } from '../components';
+import { ReportBreakSheet, type ReportTarget } from '../radio/ReportBreakSheet';
 import { lineup } from '../screens/parts/StationCard';
 import './call.css';
 
@@ -32,8 +33,11 @@ function Thread({ messages }: { messages: ChatMessage[] }) {
   const lookingUp = useHostChat((s) => s.lookingUp);
   const pending = useTracker((t) => t.pending);
   const refreshPending = useTracker((t) => t.refreshPending);
+  const station = useActiveStation();
   // the cards stay with their message after the yes or no (the card shows what happened)
   const [cards, setCards] = useState<Record<string, ActionRecord>>({});
+  // "Report this reply": only this one reply (and a note) is sent, never the chat
+  const [report, setReport] = useState<ReportTarget>();
   const asked = messages.filter((m) => m.actionId).map((m) => m.actionId!).join(',');
   useEffect(() => {
     if (asked) void refreshPending();
@@ -50,7 +54,20 @@ function Thread({ messages }: { messages: ChatMessage[] }) {
           <div key={m.id} className={cx('aw-chat__msg', `aw-chat__msg--${m.who}`)}>
             {m.who === 'host' && <span className="aw-chat__avatar">{h && <Avatar avatar={h.avatar} name={h.name} size={28} />}</span>}
             <div className="aw-chat__body">
-              {m.who === 'host' && <span className="aw-chat__name">{h?.name ?? 'Host'}</span>}
+              {m.who === 'host' && (
+                <span className="aw-chat__name">
+                  {h?.name ?? 'Host'}
+                  {!m.pending && m.text.trim() && (
+                    <IconButton
+                      icon={Flag}
+                      size="sm"
+                      label="Report this reply"
+                      className="aw-chat__report"
+                      onClick={() => setReport({ lines: [{ hostId: m.hostId ?? '', text: m.text }], at: m.at, stationName: station?.name, reply: 'chat' })}
+                    />
+                  )}
+                </span>
+              )}
               {m.pending && !m.text ? (
                 <span className="aw-chat__bubble aw-chat__typing" aria-label={`${h?.name ?? 'The host'} is typing`}>
                   {lookingUp ? (
@@ -85,6 +102,7 @@ function Thread({ messages }: { messages: ChatMessage[] }) {
           </div>
         );
       })}
+      <ReportBreakSheet target={report} onClose={() => setReport(undefined)} />
     </>
   );
 }
