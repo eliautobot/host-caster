@@ -49,8 +49,11 @@ database of the app's old name into it once (renaming the app's own names in sta
 on-air log), then deletes the old one; `index.html` moves the theme key the same way.
 
 - `tracks`: `{ id, title, artist, album, albumArtist?, year?, genre?, durationMs, artworkId?, artUrl?, source, ref,
-  liked?, playCount, lastPlayedAt?, addedAt }`. `source`: `'local' | 'server' | 'spotify' | 'youtube' | 'stream' |
-  'subsonic'`. `ref`: local blob id, server track id, spotify URI, YouTube videoId, stream URL, subsonic id. `artUrl`:
+  liked?, playCount, lastPlayedAt?, addedAt, shareId? }`. `shareId` (Your devices): the song's id in the catalog this
+  device shares when it is not the id of where its file is (stored when the file moves or is renamed, kept for the row;
+  never synced). `source`: `'local' | 'server' | 'spotify' | 'youtube' | 'stream' |
+  'subsonic' | 'device' | 'remote'` (`device`: a file in a music folder or Android's MediaStore, played where it is;
+  `remote`: a song on another of the person's devices, see Your devices). `ref`: local blob id, server track id, spotify URI, YouTube videoId, stream URL, subsonic id. `artUrl`:
   a public cover URL (synced; another device shows it until it stores its own cover).
 - `blobs`: `{ id, blob, mime, size }` audio files and artwork (web and native both use IndexedDB blobs).
 - `playlists`: `{ id, name, description?, trackIds: string[], coverId?, source: 'local'|'spotify'|'youtube'|'m3u'|
@@ -569,7 +572,13 @@ kind `hostcaster` only work on the hosted service.
 ## Sync
 
 Signed in, every device keeps a copy of the account and syncs in rounds (`core/api/sync.ts`: on start, 2 s after a
-local change, on focus, every 5 minutes). A round is the doc, then the items.
+local change, on focus, every 5 minutes, and when another device stored something). A round is the doc, then the items.
+The nudge: after a stored `PUT /api/sync`, a `POST /api/sync/items` that stored something new, or an admin restore, the
+server sends `{t:'sync'}` (nothing else in it) on the Your devices hub to the account's sockets of every other session;
+`sync.nudged()` pulls 0.4 s later, nudges close together make one pull and nudge pulls are at least 3 s apart (so two
+devices whose merges kept differing could never ping-pong fast). A device without the hub (Your devices off or not set
+up) keeps the other triggers. A round asked for while one runs runs again after it, pulling when it was asked to pull
+(the running round may have read the server before the change).
 
 - **The doc** (`sync_docs`, one JSON per account with a rev): hosts, stations, brains, voices, profile, settings,
   playlist names, memory cards (`memories`; the server seals them at rest with the secrets key, bound to the account,
@@ -607,7 +616,11 @@ local change, on focus, every 5 minutes). A round is the doc, then the items.
   order) and `unplayable` (a song that cannot play, so other devices skip it too). Songs are keyed `<source>:<ref>`,
   not by local track id (two devices that imported the same video hold different ids); a song new to a device takes
   the id it has on the device that added it when that id is free (a stream station's source is a track id); a list
-  holds song keys, and a file as `#<its id on its device>`. The record has the tags, `liked` and a public cover URL; play counts, files and
+  holds song keys and files: `#<its id on its device>`, or, once that device is in Your devices (it holds the key),
+  `@<deviceId>/<songId>` (songId: the file's catalog id, `catalogSongId`). Every device maps an `@` entry to its own
+  row: the device that has the file to the file, the others to `rmt-<deviceId>-<songId>` ("On <device>", dimmed when
+  offline), so a playlist made on the computer from its files plays on the phone; a device rewrites its old `#`
+  entries to `@` once it knows its id. The record has the tags, `liked` and a public cover URL; play counts, files and
   cover blobs stay on the device. Pulls are incremental by the account's change counter `seq` (pages of 1,000);
   pushes carry only records whose content changed since they were last synced (a hash per record in kv
   `sync:items:*`), 500 per request. Songs and marks: the newer `updatedAt` wins, the server answers a losing push
@@ -616,8 +629,124 @@ local change, on focus, every 5 minutes). A round is the doc, then the items.
   Tombstones live 180 days; a device whose cursor is older (or unknown to the server) gets `reset` and starts over
   without deleting anything. Limits: 16 KB a song, 1 MB a list, `SYNC_MAX_ITEMS` (50,000) per account (`refused`
   records stay on their device; Settings > Account says so). A list that arrives before its playlist waits in kv.
+- **Locked lists** (`core/api/syncLock.ts`; accounts that set up Your devices). While a device holds the Your devices
+  key, every `track`, `members` and `unplayable` record goes up as `{ sealed: b64u(AES-GCM(K(sync), JSON, aad
+  'hc-sync|<kind>|<id>')) }` with K(sync) = HKDF(AMK, 'hc-sync'), and each playlist in the doc as `name: ''` +
+  `nameSealed` (name, description and `remoteKey` sealed the same way, kind `playlist`). Ids, `updatedAt`, `base` and
+  deletions stay in clear, so the server's merge rules are unchanged; it sees record ids (a song's `<source>:<ref>`,
+  e.g. a YouTube video id; playlist ids), times and counts, never titles, tags or names. Pulled sealed records are
+  opened with the key. A device without the key (signed in, not connected; the website on plain http) keeps its own
+  copy of a sealed record, never pushes over it (songs, marks, lists, playlist names; its new records still go up
+  plain and a device with the key seals them at its next round), stores a sealed playlist with its own name or
+  "Locked playlist" and shows "Locked: connect this device to Your devices to see these songs and playlists" (the
+  playlist screen, Settings > Account; `SyncState.locked`). Migration: the first round with a key (`sync:base` and
+  kv `sync:items` remember `sealedWith`) pulls everything again and pushes sealed what the server holds in plain;
+  songs and marks go up stamped newer (now, or the mark's time + 1 ms) so they win. Start over: the device that has
+  the plain records seals them again with the new key (a record sealed with the old key that no device holds in
+  plain stays unreadable). The doc revisions the server keeps (sealed with its own key) can hold names from before
+  the lock until they rotate out. The devices service supplies K(sync) (`DevicesService.syncKey()`, registered in
+  `core/devices/index.ts`) and a round runs when the device gets or loses the key.
 - **Older apps** only know `GET/PUT /api/sync`; their doc never carries songs, so their pushes cannot delete or
   overwrite synced songs. A newer app on an older server (404 on `/api/sync/items`) keeps doc-only sync.
+
+## Your devices (music on the person's other devices)
+
+A person's own signed-in devices list each other and play each other's music: the desktop app (all day, also from the
+tray) and the Android app (while open or playing) share; every app, the website too, plays. Files never leave their
+device and are never stored by the server; songs go device to device, end-to-end encrypted, only between devices of
+the same account that the person approved. Same code in both editions (`server/src/devices/**`, never in
+`server/src/online/**`). User guide: docs/SELF-HOSTING.md section 9, docs/DESKTOP.md; privacy: docs/PRIVACY.md.
+
+- **Keys** (`app/src/core/devices/crypto.ts`, `codes.ts`, `identity.ts`, WebCrypto): the account music key (AMK, 32
+  random bytes) is made on the first device and exists only on approved devices (kv `devices:key`). `keyId` =
+  HMAC(AMK, 'hc-key-id'), purpose keys HKDF(AMK, 'hc-catalog' | 'hc-signal' | 'hc-art' | 'hc-sync' (locked synced lists, section Sync)). Each device has a P-256
+  ECDH pair (kv `devices:identity`). Approving a device wraps the AMK for its public key (ephemeral ECDH + HKDF + AES-GCM,
+  aad binds device id and keyId); the person compares the 12-digit approval code (SHA-256 of the public key) on both
+  screens. The recovery key (120 bits, 24 Crockford base32 characters, `XXXX-XXXX-...`) seals the AMK into the blob the
+  server keeps (`device_keys.recovery`); "Start over" makes a new key and every device approves again.
+- **Server** (`server/src/devices/`): tables `devices` (per account: name, platform, public key, status pending |
+  approved, wrapped key, serves, the sealed catalog with rev/count/size, last seen; bound to the session that
+  registered it), `device_keys`, `device_relay_usage`. Routes `GET|POST /api/devices`, `PATCH|DELETE /api/devices/:id`,
+  `POST /api/devices/:id/approve|deny`, `GET|POST|DELETE /api/devices/key`, `PUT /api/devices/key/recovery`,
+  `GET /api/devices/me/key`, `POST /api/devices/me/recover`, `PUT|DELETE /api/devices/me/catalog`,
+  `GET /api/devices/:id/catalog`, `POST /api/devices/socket` (one-time ticket + ICE servers), `POST
+  /api/devices/challenge`. Approve, deny, removing or renaming ANOTHER device and a new recovery key need the session's
+  own device approved (403 `not_approved`); a device always renames or removes itself; Start over (`DELETE
+  /api/devices/key`) works from any session and marks the devices that held the key (`reset_by`, `reset_at`: shown as
+  `resetBy`/`resetAt` on the device rows, on the key made after it and as `reset` in the list) until they are approved
+  again. Moving an existing row to a new session (rebind) needs a proof (`proof.js`: a one-use 2-minute ephemeral
+  server key, mac = HMAC(HKDF(ECDH(device key, server key), salt challenge id, 'hc-rebind'), device id); else 409
+  `proof_required`). The hub (WebSocket
+  `/api/devices/socket?ticket=`, package `ws`): presence per account, `{t:'devices'}` on any list change, `{t:'sync'}`
+  when another session stored synced data (see Sync), sealed
+  signals forwarded only between approved devices of one account, pairing messages (`{t:'pair'}`, plaintext <= 4 KB,
+  30 a minute per device) only between a pending and an approved device of one account, both online, binary relay
+  frames (16-byte target id + ciphertext)
+  when `DEVICE_RELAY` is on (self-hosted default on, online default off; daily quota `DEVICE_RELAY_MB_PER_DAY`), pings
+  every 25 s (`hello` and `pong` carry the server time `now` for the devices' clock offset), a socket whose session
+  ended is closed. `ICE_SERVERS`, `TURN_URLS` + `TURN_SECRET` (coturn time-limited
+  credentials), `DEVICES_MAX`. `GET /api/config` reports `devices.relay`. The server sees devices, presence, counts and
+  sizes, never titles, files or covers.
+- **Catalogs** (`catalog.ts`, `remoteTracks.ts`): a sharing device publishes its `device` and `local` songs (5 s after
+  the library changes, only when the content changed) as gzip JSON sealed with K(catalog) (aad device + rev); the
+  others pull newer revs into `remote` tracks: id `rmt-<deviceId>-<songId>`, ref `<deviceId>/<songId>`, songId = the
+  serving track's `catalogSongId(track)`: its stored `shareId`, else `'s' + hash53(source + ':' + ref)` (where its file
+  is; a new id, stored, when another row already keeps that one). A moved or renamed file's row stores the id it was
+  published under, so it keeps it (writing every row at first publish would make a big library's first publish slow).
+  Device music keeps the row of a file that moved
+  or was renamed (`planDeviceSync` pairs a file that left with one that came by name + size, or by size + duration +
+  tags, Android at once, desktop/web after the tags are read: `movedFrom`), so its id, likes and plays stay here and its
+  id stays on the other devices. Turning device music off and on again (or removing and adding a file) can give new ids.
+  A pulled song whose id changed but is the same file (size, duration, tags) takes over what the puller had added.
+  Remote tracks never sync (not in SYNCED_SOURCES) and are account data (gone at sign-out, Start over, or when their
+  device leaves or stops sharing). What this device added to them (liked, playCount, lastPlayedAt, addedAt) is kept in
+  kv `remote:meta` by remote track id (at most 20,000, newest first) while they are away and put back when they return;
+  a like of a remote song stays on the device that made it (it is not published or synced). Duplicate checks of
+  imports and device music leave out remote rows (`hereTracks`): a file added here is always this device's own copy.
+  Covers come over the link as <= 320 px thumbnails (blob `rart-<art>`).
+- **Links** (`link/`): the player device opens one RTCPeerConnection with one ordered channel per pair (signals sealed
+  with K(signal), so the server cannot swap DTLS fingerprints), 10 s to open, else the server relay (ephemeral ECDH per
+  session, AES-GCM frames with direction + counter IVs); 120 s idle close. One binary protocol on both: HELLO, READ
+  {song, start, end, window}, HEAD, DATA, END, ERROR, CANCEL, CREDIT (per-request credit as the consumer reads, data
+  channel backpressure under 1 MB), ART, PING/PONG. The serving device answers only while it shares, only songs in its
+  catalog, at most 6 at once (`serve.ts`), only approved devices of the account: when the device list changes (the
+  hub's `devices` event, then the refreshed list) every link and try to a device that is not approved any more closes
+  on both sides, and a request from one gets ERROR not_sharing and its link closes. An answer that waits 3 min for
+  credit (a player that stopped reading and never cancelled) ends with ERROR read_failed, so its slot frees.
+- **Playing** (`stream.ts`, `receive.ts`, `bridges/`): `resolveTrackUrl` case `remote` checks the device is online
+  (or a link is open) and the link opens, then returns a local URL the media element reads with byte ranges: the
+  desktop app's `app://host-caster/_remote/<device>/<song>` (`desktop/main/remoteStream.js`, IPC to the page), the
+  Android app's `/_hostcaster_remote_/<token>/<device>/<song>` (`remote/RemoteStream.java` + plugin
+  `HostCasterRemote`; the WebView applies the Range itself, so the stream's skip only moves a position), the web's
+  service worker `/_hc_remote/<device>/<song>` (`public/sw-remote.js`), else a blob of the whole song. Each bridge turns a
+  range request into `handleRangeRequest` and reports consumption back as credit. Stuck streams end: the worker keeps
+  itself alive (`waitUntil`) until a body is over, and the page pings it on the song's port (bridge v2: `{ping}` ->
+  `{pong}`) when bytes wait 45 s without credit, cancelling when it does not answer; Android cancels a request whose
+  WebView took nothing for 2 min and ends every request when the page loads again; desktop ends them on navigation
+  or a crash. The blob fallback runs one download at a time (the player moving on stops it), never revokes a song a
+  deck has loaded, and refuses songs over 200 MB in plain words. Desktop routes app:// on the raw path (an encoded
+  `/_remote/` is 404, so the request gate always applies).
+- **When a device goes away**: `player.leaveOut` drops all its upcoming songs at once ('leftout' note) when a start
+  finds it offline (no failure counted; a song someone picked says why and waits) and after it was gone 20 s with no open
+  link (`watchAway`; a server restart is not "offline"); when it is back a station on air builds its queue again
+  (`radio.refreshQueue`). Station queues leave out songs of offline devices and prefer this device's own copy; the
+  radio remembers the devices it left out when it built the queue (`stationQueue` `leftOut`) and those whose songs left
+  while it played, and builds the queue again when one can be asked (online or a link; `radio/devicesBack.ts`, also
+  without the 20 s watch). The music starts again by itself only when it stopped solely because a device went offline
+  while the station was on air; a station the person paused waits for a tap.
+- **One song, several devices** (`library/copies.ts`): a song that is a file here and also on another device is one
+  entry (this device's copy, "Also on <device>") in Library lists, albums, artists and search; music_search returns one
+  entry per song with `where` ('here' or the device's name) and `available`; song requests and play_song play this
+  device's copy (else a copy on a device that is online) and never queue a song only on an offline device (the hosts
+  say "That one is on <device>, which is offline right now.").
+- UI: Settings > Your devices (`ui/screens/settings/Devices.tsx`, `ui/devices/**`), the app-wide approval prompt,
+  Library > Your devices (`#/library/devices`, `#/library/devices/:id`), "On <device>" in the player. Debug builds:
+  `window.__hostcaster.devices` (`forceServe`, `linkStats`, `forceRelay`).
+- Tests: `server/test/devices*.test.js`, `app/src/core/devices/**/*.test.ts`, `player.devices.test.ts`,
+  `app/e2e/devices.e2e.mjs` (two browsers, self-hosted or `E2E_EDITION=online`), `app/e2e/devices-sync.e2e.mjs`
+  (playlists across devices and locked lists, three browsers, the server's sqlite checked), `core/api/syncLock.test.ts`,
+  `desktop/e2e/remote-tray.e2e.mjs`,
+  Android `RemoteStreamTest` (JVM).
 
 ## Auth flow for native apps
 

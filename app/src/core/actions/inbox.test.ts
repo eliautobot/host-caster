@@ -8,18 +8,47 @@ const h = vi.hoisted(() => ({
   inbox: [] as InboxItem[],
   steps: [] as ((req: { messages: AgentMessage[]; tools?: { name: string }[] }) => { text: string; toolCalls: { id: string; name: string; args: Record<string, unknown> }[] })[],
   learned: [] as string[],
+  brain: true,
+  failTurn: false,
+  notionAsk: undefined as undefined | { item: InboxItem; ask: { kind: 'todo' | 'note'; text: string } },
+  proposed: [] as { type: string; payload: Record<string, unknown>; origin: string }[],
+  sent: 0,
+  policy: undefined as undefined | string,
 }));
 
 vi.mock('../api/client', () => ({ api: { available: false, signedIn: false, session: undefined }, ApiError: class extends Error {}, isOffline: () => false, request: vi.fn() }));
 vi.mock('../context/sources', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getInbox: vi.fn(async () => h.inbox), markInboxUsed: vi.fn(async () => undefined) }));
 vi.mock('../radio/notionWrite', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
-  stationHost: vi.fn(async () => ({ host: { id: 'h1', name: 'Maya' }, brain: { id: 'b1', kind: 'openai', name: 'Test', model: 'm' } as unknown as Brain })),
+  stationHost: vi.fn(async () => (h.brain ? { host: { id: 'h1', name: 'Maya' }, brain: { id: 'b1', kind: 'openai', name: 'Test', model: 'm' } as unknown as Brain } : undefined)),
+  nextInboxNotionAsk: vi.fn(async () => h.notionAsk),
+  sendAsk: vi.fn(async () => {
+    h.sent++;
+    return { ok: true };
+  }),
 }));
+vi.mock('./engine', async (orig) => ({
+  ...(await orig<Record<string, unknown>>()),
+  propose: vi.fn(async (type: string, payload: Record<string, unknown>, opts: { origin: string }) => {
+    h.proposed.push({ type, payload, origin: opts.origin });
+    return { ok: true, action: { id: 'a1', type, level: 2, origin: opts.origin, status: 'proposed', summary: `Add "${String(payload.text)}" to Notion.`, payload, payloadHash: 'h', createdAt: NOW, expiresAt: NOW + 600_000, undoable: false } };
+  }),
+}));
+vi.mock('../db', async (orig) => {
+  const real = await orig<Record<string, unknown> & { getSettings: () => Promise<{ connections: Record<string, unknown> }> }>();
+  return {
+    ...real,
+    getSettings: vi.fn(async () => {
+      const st = await real.getSettings();
+      return h.policy ? { ...st, connections: { ...st.connections, agent: { policy: { notion_add: h.policy } } } } : st;
+    }),
+  };
+});
 vi.mock('../memory/learn', async (orig) => ({ ...(await orig<Record<string, unknown>>()), learnFromWords: vi.fn(async (said: string) => (h.learned.push(said), [])) }));
 vi.mock('../agent/step', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
   modelStep: vi.fn(async (_b: Brain, req: { messages: AgentMessage[]; tools?: { name: string }[] }) => {
+    if (h.failTurn) throw new Error('The brain gave an empty answer');
     const next = h.steps.shift();
     return next ? next(req) : { text: 'Noted.', toolCalls: [] };
   }),
@@ -38,6 +67,12 @@ beforeEach(async () => {
   h.inbox = [];
   h.steps = [];
   h.learned = [];
+  h.brain = true;
+  h.failTurn = false;
+  h.notionAsk = undefined;
+  h.proposed = [];
+  h.sent = 0;
+  h.policy = undefined;
   await db.memories.clear();
   await db.journal.clear();
   await db.kv.clear();
@@ -78,5 +113,41 @@ describe("AI-app notes go through the agent", () => {
     await nextInboxTurn(station, NOW);
     expect(offered).not.toContain('approve_action');
     expect(offered).not.toContain('cancel_action');
+  });
+});
+
+describe('an AI-app note that asks for Notion never writes by itself (F5)', () => {
+  const ask = () => {
+    const item = note('n9', 'add a note to Notion: buy batteries');
+    h.inbox = [item];
+    h.notionAsk = { item, ask: { kind: 'note', text: 'buy batteries' } };
+  };
+
+  it('no AI brain: proposed (read back, waits for the yes), nothing written', async () => {
+    h.brain = false;
+    ask();
+    const t = await nextInboxTurn(station, NOW);
+    expect(t?.action?.kind).toBe('asked');
+    expect(h.proposed).toEqual([{ type: 'notion.add', payload: { kind: 'note', text: 'buy batteries' }, origin: 'ai-app' }]);
+    expect(h.sent).toBe(0);
+  });
+
+  it('"Add to Notion" off: nothing proposed, nothing written', async () => {
+    h.brain = false;
+    h.policy = 'off';
+    ask();
+    const t = await nextInboxTurn(station, NOW);
+    expect(t).toBeUndefined();
+    expect(h.proposed).toEqual([]);
+    expect(h.sent).toBe(0);
+  });
+
+  it("the hosts' turn failed: the plain reader does not step in", async () => {
+    h.failTurn = true;
+    ask();
+    const t = await nextInboxTurn(station, NOW);
+    expect(t).toBeUndefined();
+    expect(h.proposed).toEqual([]);
+    expect(h.sent).toBe(0);
   });
 });

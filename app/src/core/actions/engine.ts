@@ -123,12 +123,20 @@ export async function pendingAction(now = Date.now()): Promise<ActionRecord | un
   }
 }
 
-/** Every proposal still waiting for a yes that was made before `before` (the listener heard its read-back), newest first. */
-export async function waitingActions(before: number, now = Date.now()): Promise<ActionRecord[]> {
+/**
+ * Every proposal still waiting for a yes, newest first. `made`: only these ids (the ones that were already waiting
+ * when the turn started, so the listener heard their read-back); a number = made before that time on THIS device's
+ * clock (older callers; the server's clock may differ, so turns pass the ids).
+ */
+export async function waitingActions(made?: number | readonly string[], now = Date.now()): Promise<ActionRecord[]> {
   if (!api.available || !api.signedIn) return []
   try {
     const { actions } = await actionsApi.list({ limit: 10, status: 'proposed' })
-    return actions.filter((a) => a.status === 'proposed' && a.expiresAt > now && a.createdAt < before).sort((a, b) => b.createdAt - a.createdAt)
+    const ids = Array.isArray(made) ? new Set(made) : undefined
+    return actions
+      .filter((a) => a.status === 'proposed' && a.expiresAt > now)
+      .filter((a) => (ids ? ids.has(a.id) : typeof made === 'number' ? a.createdAt < made : true))
+      .sort((a, b) => b.createdAt - a.createdAt)
   } catch {
     return []
   }

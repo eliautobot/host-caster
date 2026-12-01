@@ -13,6 +13,7 @@ import { csrfHook, routePath, sessionHook } from './auth/session.js';
 import { loadConfig, loadEnvFile } from './config.js';
 import { createSealer, deriveKey } from './crypto.js';
 import { openDb } from './db.js';
+import { registerDevices } from './devices/index.js';
 import { errorHandler } from './errors.js';
 import { googleRoutes } from './integrations/google.js';
 import { defaultImapFactory, imapRoutes } from './integrations/imap.js';
@@ -130,6 +131,8 @@ export async function createServer(config = loadConfig(), opts = {}) {
   // HOSTCASTER_EDITION=online only: sign-in required, plans, included AI (self-hosted never loads it; the public
   // source has no src/online at all)
   if (config.online.enabled) await (await import('./online/index.js')).registerOnline(app);
+  // Your devices (both editions): REST routes, the hub socket on app.server 'upgrade', the relay
+  await registerDevices(app);
 
   await app.register(healthRoutes);
   await app.register(configRoutes);

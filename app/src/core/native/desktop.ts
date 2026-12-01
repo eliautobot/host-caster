@@ -1,7 +1,10 @@
 // The desktop app (Windows, Mac, Linux; Electron, desktop/ in the repo). Its preload exposes window.hostcasterDesktop:
 // the online server it uses, system browser, hostcaster:// links, window state, desktop settings, updates, and the
 // LOCAL HELPER on 127.0.0.1 (per-launch secret) that runs "Use your ChatGPT plan" on this PC and carries 'device'
-// brain and voice calls (no CORS, plain http on the home network). Undefined in the browser and the phone apps.
+// brain and voice calls (no CORS, plain http on the home network); for Your devices the remote stream bridge
+// (app://host-caster/_remote/), the tray settings and this computer's suggested name. Undefined in the browser and the
+// phone apps.
+import type { DesktopRemoteBridge } from '../devices/types';
 
 export interface DesktopWindowState {
   /** on screen: shown and not minimized */
@@ -66,6 +69,29 @@ export interface DesktopMusicBridge {
   scan(): Promise<DesktopMusicFile[]>;
 }
 
+/**
+ * "Keep running in the tray when I close the window" (default on) and "Open Host-Caster when I sign in to this
+ * computer" (default off; it starts in the tray). main/tray.js, main/autostart.js.
+ */
+export interface DesktopTraySettings {
+  keepInTray: boolean;
+  openAtLogin: boolean;
+  /** this desktop shows tray icons (false: some Linux desktops, e.g. GNOME without the AppIndicator extension; closing the window quits) */
+  trayAvailable: boolean;
+  /** this copy can start at sign-in (false: e.g. a Mac app run from outside a bundle) */
+  openAtLoginAvailable: boolean;
+  /** macOS 13+: on, but waits for the person to allow it in System Settings, General, Login Items */
+  openAtLoginNeedsApproval?: boolean;
+}
+
+export interface DesktopTrayBridge {
+  get(): Promise<DesktopTraySettings>;
+  set(patch: Partial<Pick<DesktopTraySettings, 'keepInTray' | 'openAtLogin'>>): Promise<DesktopTraySettings>;
+}
+
+/** Where the desktop app plays a song of another device from: app://host-caster/_remote/<deviceId>/<songId> */
+export const DESKTOP_REMOTE_PATH = '/_remote/';
+
 export interface DesktopBridge {
   version: string;
   platform: 'win32' | 'darwin' | 'linux' | string;
@@ -89,6 +115,18 @@ export interface DesktopBridge {
   onUpdate(cb: (u: DesktopUpdate | null) => void): Off;
   /** desktop 0.1.5+ */
   music?: DesktopMusicBridge;
+  /**
+   * Your devices (desktop 0.2+): the media element's range requests for app://host-caster/_remote/<deviceId>/<songId>
+   * come in as onRequest ({req, song, start, end?}); the page answers head (within 30 s, else the media element gets
+   * 504), chunk (Uint8Array; a small view is fine, the preload copies just its bytes), end or fail (codes as the wire
+   * protocol: not_found 404, bad_range 416, busy 503, not_sharing 403, others 502). onConsumed reports bytes the media
+   * element read (grant credit); onCancel = it let go (seek, next song). A window reload ends every open request.
+   */
+  remote?: DesktopRemoteBridge;
+  /** desktop 0.2+ */
+  tray?: DesktopTrayBridge;
+  /** the name this computer suggests in Your devices ("Linux PC", or the computer's own name); desktop 0.2+ */
+  deviceName?: () => string;
 }
 
 export const desktop: DesktopBridge | undefined =
@@ -96,6 +134,25 @@ export const desktop: DesktopBridge | undefined =
 
 /** Running in the desktop app. */
 export const isDesktop: boolean = Boolean(desktop);
+
+/** The remote stream bridge (Your devices), when this desktop app has it. */
+export function desktopRemote(): DesktopRemoteBridge | undefined {
+  return desktop?.remote;
+}
+
+/** The tray settings bridge, when this desktop app has it. */
+export function desktopTray(): DesktopTrayBridge | undefined {
+  return desktop?.tray;
+}
+
+/** This computer's suggested device name ("Linux PC", "Studio PC"...), undefined outside the desktop app. */
+export function desktopDeviceName(): string | undefined {
+  try {
+    return desktop?.deviceName?.() || undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Human name of this computer's system, for text like "Host-Caster for Windows". */
 export function desktopOsName(platform = desktop?.platform): string {

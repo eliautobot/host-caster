@@ -3,7 +3,7 @@ import type { Track } from '../../types';
 import { fromNative } from './android';
 import { fromDesktop } from './desktop';
 import { musicOnly, notMusic } from './filters';
-import { planDeviceSync } from './plan';
+import { movedFrom, planDeviceSync } from './plan';
 import type { DeviceSong } from './types';
 
 const song = (id: number, o: Partial<DeviceSong> = {}): DeviceSong => ({
@@ -139,6 +139,59 @@ describe('looking again', () => {
   it('an empty look (memory card out, drive not there) removes nothing', () => {
     const plan = planDeviceSync([asTrack(song(1)), asTrack(song(2))], [], { platform: 'android', excluded: [] });
     expect(plan.remove).toEqual([]);
+  });
+});
+
+describe('a file that moved or was renamed', () => {
+  const opts = { platform: 'android' as const, excluded: [] };
+  it('keeps its row: same name and size in another folder (a folder renamed or moved)', () => {
+    const before = song(1);
+    const row = asTrack(before, { liked: true, playCount: 4 });
+    const moved = song(77, { folder: 'Music/Other', path: 'Music/Other/1.mp3', name: '1.mp3', size: before.size, title: undefined, artist: undefined, album: undefined });
+    const plan = planDeviceSync([row], [moved], opts);
+    expect(plan.move).toEqual([{ track: row, song: moved }]);
+    expect(plan.remove).toEqual([]);
+    expect(plan.add).toEqual([]);
+    expect(plan.duplicates).toBe(0);
+  });
+
+  it('keeps its row: renamed, with the same size, length and tags (Android knows the tags at once)', () => {
+    const row = asTrack(song(1), { liked: true });
+    const renamed = song(88, { name: 'Renamed.mp3', title: 'Song 1', size: song(1).size, durationMs: 181_000 });
+    expect(planDeviceSync([row], [renamed], opts).move).toEqual([{ track: row, song: renamed }]);
+    // another size: another file (the old one leaves, the new one is added)
+    const other = planDeviceSync([row], [song(88, { name: 'Renamed.mp3', title: 'Song 1', size: 1 })], opts);
+    expect(other.move).toEqual([]);
+    expect(other.remove).toEqual([row]);
+    expect(other.add).toHaveLength(1);
+  });
+
+  it('a second copy of the moved file in another folder is a duplicate', () => {
+    const row = asTrack(song(1));
+    const a = song(70, { folder: 'Music/A', name: '1.mp3', title: 'Song 1', size: song(1).size });
+    const b = song(71, { folder: 'Music/B', name: '1.mp3', title: 'Song 1', size: song(1).size });
+    const plan = planDeviceSync([row], [a, b], opts);
+    expect(plan.move).toHaveLength(1);
+    expect(plan.add).toEqual([]);
+    expect(plan.duplicates).toBe(1);
+  });
+
+  it('movedFrom: desktop and web pair a renamed file once its tags are read', () => {
+    const gone = [asTrack(song(1, { ref: 'desktop:f/1.mp3' })), asTrack(song(2, { ref: 'desktop:f/2.mp3' }))];
+    expect(movedFrom(gone, { size: song(2).size, durationMs: 181_500, title: 'Song 2', artist: 'Test Artist', album: 'Test Album' })).toBe(gone[1]);
+    expect(movedFrom(gone, { size: song(2).size, durationMs: 190_000, title: 'Song 2', artist: 'Test Artist', album: 'Test Album' })).toBeUndefined();
+    expect(movedFrom(gone, { size: song(2).size, durationMs: 180_000, title: 'Song 3', artist: 'Test Artist', album: 'Test Album' })).toBeUndefined();
+    expect(movedFrom(gone, { size: song(2).size, durationMs: 180_000 })).toBeUndefined();
+  });
+});
+
+describe('songs on another device (Your devices)', () => {
+  it('do not make a file here a duplicate: this device adds its own copy', () => {
+    const s = song(1);
+    const remote = track({ title: s.title, artist: s.artist, album: s.album, durationMs: s.durationMs, source: 'remote', ref: 'dev1/s123' });
+    const plan = planDeviceSync([remote], [s], { platform: 'android', excluded: [] });
+    expect(plan.add).toEqual([s]);
+    expect(plan.duplicates).toBe(0);
   });
 });
 

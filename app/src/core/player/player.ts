@@ -4,7 +4,7 @@ import { db } from '../db';
 import type { PlayerAdapter, PlayerEventName, PlayerEvents, PlayerState, RepeatMode, Track } from '../types';
 import { createEmitter } from '../util/emitter';
 import { AudioDeck } from './audioDeck';
-import { playbackErrorKind, type PlaybackErrorKind } from './errors';
+import { DeviceOfflineError, playbackErrorKind, type PlaybackErrorKind } from './errors';
 import { AudioGraph } from './graph';
 import { HoldRunner, type HoldFn, type HoldOptions } from './holds';
 import { bindMediaSession, updateMediaSession, updatePositionState } from './mediaSession';
@@ -13,6 +13,9 @@ import { DEFAULT_PREFS, loadPrefs, loadResume, saveResume, savePrefs, type Playe
 import * as Q from './queue';
 import { clearUnplayable, markUnplayable } from './unplayable';
 import { VoiceChannel } from './voice';
+
+/** the device id in a remote song's ref ('<deviceId>/<songId>') */
+const remoteDeviceOfRef = (ref: string): string => ref.slice(0, Math.max(0, ref.indexOf('/')));
 
 /** 'nearend' fires this long before the end ... */
 export const NEAR_END_MS = 20_000;
@@ -834,6 +837,19 @@ export class Player {
   private failStart(track: Track, err: unknown, auto: boolean) {
     const kind: PlaybackErrorKind = playbackErrorKind(err);
     const error = err instanceof Error ? err : new Error(String(err));
+    if (err instanceof DeviceOfflineError && track.source === 'remote') {
+      // the device of Your devices it is on went offline: none of its songs can play now. They all leave the rest of
+      // the queue at once (one note), and the next song this device can play starts, without counting as a failure
+      // (the 4-in-a-row rule paused a station whose queue was mostly that device's songs).
+      const device = remoteDeviceOfRef(track.ref);
+      const left = this.leaveOut((t) => t.source === 'remote' && remoteDeviceOfRef(t.ref) === device, error.message);
+      // someone picked this song: say why it does not play and wait (as for any song that does not start)
+      if (!auto) return this.fail(error, false);
+      // the music moved on by itself: a short note (the 'leftout' one when more of its songs left with it)
+      if (!left) this.emitter.emit('skipped', { track, reason: error.message });
+      this.fail(error, true, { silent: true });
+      return;
+    }
     if (kind === 'unplayable') {
       const code = (err as { code?: unknown }).code;
       void markUnplayable([track], error.message, typeof code === 'number' ? code : undefined);
@@ -921,13 +937,15 @@ export class Player {
       for (let k = 1; k <= AHEAD && checked < AHEAD * 3; k++) {
         const t = this.q.items[this.q.index + k];
         if (!t) break;
-        const adapter = this.services.find((a) => a.canPlay(t));
+        // songs on another device (Your devices) ask the deck: is that device online (cheap, never cached)
+        const remote = t.source === 'remote';
+        const adapter = this.services.find((a) => a.canPlay(t)) ?? (remote ? this.decks[0] : undefined);
         if (!adapter?.probe) continue;
         checked++;
-        let check = this.probed.get(t.id);
+        let check = remote ? undefined : this.probed.get(t.id);
         if (!check) {
           check = adapter.probe(t);
-          this.probed.set(t.id, check);
+          if (!remote) this.probed.set(t.id, check);
           check.catch(() => undefined);
         }
         const verdict = await Promise.race([
@@ -941,6 +959,14 @@ export class Player {
           void clearUnplayable(t.id);
           continue;
         }
+        if (verdict instanceof DeviceOfflineError) {
+          // its device is offline: left out of what comes next, not remembered (the device can come back any time)
+          if (this.dropUpcoming(t)) {
+            this.emitter.emit('skipped', { track: t, reason: verdict.message });
+            k--;
+          }
+          continue;
+        }
         if (playbackErrorKind(verdict) !== 'unplayable') continue;
         const reason = verdict instanceof Error ? verdict.message : String(verdict);
         const code = (verdict as { code?: unknown }).code;
@@ -951,6 +977,26 @@ export class Player {
       }
     };
     this.ahead = run().catch(() => undefined);
+  }
+
+  /**
+   * Leaves every upcoming song that matches out of the queue (the song playing now and the ones already played stay),
+   * with one 'leftout' note for all of them. Your devices: a device went offline. Returns how many left.
+   */
+  leaveOut(match: (t: Track) => boolean, reason: string): number {
+    const items = this.q.items;
+    const gone = new Set<string>();
+    const keep = items.filter((t, k) => {
+      if (k <= this.q.index || !match(t)) return true;
+      gone.add(t.id);
+      return false;
+    });
+    if (!gone.size) return 0;
+    const count = items.length - keep.length;
+    this.q = { ...this.q, items: keep, original: this.q.original?.filter((t) => !gone.has(t.id)) };
+    this.syncQueue();
+    this.emitter.emit('leftout', { count, reason });
+    return count;
   }
 
   /** Leaves `track` out of the rest of the queue (it stays where it already played). False: it was not there. */

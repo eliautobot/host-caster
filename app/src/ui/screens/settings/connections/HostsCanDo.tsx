@@ -9,6 +9,7 @@ import { NEVER } from '@/core/agent/kit/selfknow';
 import type { Policy } from '@/core/agent/kit/types';
 import { radio } from '@/core/radio';
 import { useSettings } from '@/state/settings';
+import { useTunedStationId } from '@/state/stations';
 import { Link, Select } from '../../../components';
 import { SectionCard } from '../account/parts';
 import './hostsCanDo.css';
@@ -52,16 +53,17 @@ export function HostsCanDoSection() {
   const connections = useSettings((s) => s.settings.connections);
   const update = useSettings((s) => s.update);
   const [can, setCan] = useState<CanDo>();
+  const stationId = useTunedStationId();
   useEffect(() => {
     let live = true;
-    void hostsCanDo(radio.musicHooks()).then(
+    void hostsCanDo(radio.musicHooks(), stationId).then(
       (c) => live && setCan(c),
       () => undefined,
     );
     return () => {
       live = false;
     };
-  }, [connections]);
+  }, [connections, stationId]);
 
   const setPolicy = (t: CanDoTool, p: Policy) => void update({ connections: withPolicy(connections, t, p) });
   const writes = (can?.groups ?? []).map((g) => ({ ...g, writes: g.tools.filter((t) => t.kind !== 'read'), reads: g.tools.filter((t) => t.kind === 'read') }));

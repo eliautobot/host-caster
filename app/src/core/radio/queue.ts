@@ -1,6 +1,9 @@
 // Station sources -> the player queue. Streams are the whole station (endless); 'anyapp' hands playback to another app.
 import { api, serverLibrary } from '../api';
 import { getPlaylist, getTrack, listTracks } from '../db';
+import { remoteAvailable, remoteDeviceOf } from '../devices/remoteInfo';
+import { isHereCopy } from '../library/copies';
+import { DuplicateIndex } from '../library/dedupe';
 import { unplayableIds } from '../player/unplayable';
 import type { ServerTrack, Station, Track } from '../types';
 
@@ -11,6 +14,11 @@ export interface StationQueue {
   live: boolean;
   /** another app plays the music (Android) */
   anyApp: boolean;
+  /**
+   * Your devices: the devices whose songs this station would play but left out because they were not online (the radio
+   * builds the queue again when one of them is back)
+   */
+  leftOut?: string[];
 }
 
 export function shuffled<T>(list: T[], rand: () => number = Math.random): T[] {
@@ -65,13 +73,46 @@ export async function stationQueue(station: Station, rand: () => number = Math.r
     }
   }
   const seen = new Set<string>();
-  const unique = picked.filter((t) => !seen.has(t.id) && seen.add(t.id));
+  const picks = picked.filter((t) => !seen.has(t.id) && seen.add(t.id));
+  // Your devices: this device's copy of a song plays instead of the same song on another device, and songs of a
+  // device that is offline are left out (if that leaves nothing, the player tries them and says why)
+  const away = new Set<string>();
+  const here = preferLocalCopies(picks, all, remoteAvailable, away);
+  const unique = here.length ? here : picks;
   // songs known not to play here (YouTube embedding off, removed ...) are left out; if that leaves nothing, the
   // player tries them and says why
   const blocked = await unplayableIds().catch(() => new Set<string>());
   const playable = unique.filter((t) => !blocked.has(t.id));
   const list = playable.length ? playable : unique;
-  return { tracks: station.shuffle ? shuffled(list, rand) : list, live: false, anyApp: false };
+  return { tracks: station.shuffle ? shuffled(list, rand) : list, live: false, anyApp: false, leftOut: [...away] };
+}
+
+/**
+ * Songs on another of the person's devices (source 'remote'): one that is also a file on THIS device (same title,
+ * artist and album, duration within 2 s) gives way to that file; one whose device is offline is left out (its device id
+ * goes in `leftOut`). Keeps order.
+ */
+export function preferLocalCopies(list: Track[], library: Track[], available: (ref: string) => boolean = remoteAvailable, leftOut?: Set<string>): Track[] {
+  if (!list.some((t) => t.source === 'remote')) return list;
+  const index = new DuplicateIndex(library.filter(isHereCopy));
+  const seen = new Set<string>();
+  const out: Track[] = [];
+  for (const t of list) {
+    let pick = t;
+    if (t.source === 'remote') {
+      const mine = index.find(t);
+      if (mine) pick = mine;
+      else if (!available(t.ref)) {
+        const d = remoteDeviceOf(t.ref);
+        if (d) leftOut?.add(d);
+        continue;
+      }
+    }
+    if (seen.has(pick.id)) continue;
+    seen.add(pick.id);
+    out.push(pick);
+  }
+  return out;
 }
 
 /** Repeats the list (reshuffling each round) so a station plays for hours. */

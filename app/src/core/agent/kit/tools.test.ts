@@ -5,7 +5,7 @@ import { parseMemoryCommand } from '../../memory/commands';
 import { isSongRequest } from '../../radio/requests';
 import { parseTrackerCommand } from '../../tracker/commands';
 import { isQuestionNotOrder } from '../question';
-import { contentWords, grounded } from './sources/needs';
+import { askedNotOrdered, contentWords, grounded } from './sources/needs';
 import { searchSongs } from './sources/lookups';
 import { dueOrRemind, eventTime } from './when';
 import type { Track } from '../../types';
@@ -89,5 +89,19 @@ describe('music search', () => {
     expect(searchSongs('dreams fleetwood mac', lib).map((x) => x.id)).toEqual(['1', '2']);
     expect(searchSongs('fleetwood', lib).map((x) => x.id)).toEqual(['1', '2']);
     expect(searchSongs('beatles', lib)).toEqual([]);
+  });
+});
+
+describe('a question plus a remark only asks (F1)', () => {
+  it('"Are you sure you can add? I think you can." is not an order', () => {
+    expect(askedNotOrdered({ said: 'Are you sure you can add? I think you can.' }, 'You think you can')).toBe(true);
+  });
+  it('a question followed by a real request still orders', () => {
+    expect(askedNotOrdered({ said: 'What should I add? Oh, buy batteries' }, 'Buy batteries')).toBe(false);
+    expect(askedNotOrdered({ said: 'Are you able to add tasks? I think you can. Add buy milk.' }, 'Buy milk')).toBe(false);
+  });
+  it('a polite request stays an order', () => {
+    expect(askedNotOrdered({ said: 'Can you add milk to my list?' }, 'milk')).toBe(false);
+    expect(askedNotOrdered({ said: 'Buy batteries.' }, 'Buy batteries')).toBe(false);
   });
 });

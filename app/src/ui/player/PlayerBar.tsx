@@ -11,6 +11,7 @@ import { Scrubber, Transport, VolumeControl } from './controls';
 import { usePlayerErrors, usePlayerShortcuts } from './hooks';
 import { usePlayerView } from './usePlayerView';
 import { YouTubeHiddenChip } from './YouTubeHiddenChip';
+import { OnDevice } from '../devices/OnDevice';
 import './player.css';
 
 export function PlayerBar() {
@@ -45,6 +46,7 @@ export function PlayerBar() {
               <a className="aw-playerbar__subtitle aw-truncate" href={`#/library/artists/${artistIdOf(t.artist)}`} onClick={link(`/library/artists/${artistIdOf(t.artist)}`)}>
                 {v.subtitle}
               </a>
+              <OnDevice track={t} variant="bar" />
             </>
           ) : (
             <>

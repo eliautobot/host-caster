@@ -1,8 +1,10 @@
 // What a scan changes in the library (pure, tested): new songs to add, device songs whose file is gone or whose folder
-// was switched off, files that changed (re-read their tags). Songs already in the library (an imported copy, the same
-// song from a service, the same file in two folders) are not added twice. Nothing else in the library is touched.
+// was switched off, files that changed (re-read their tags), files that moved or were renamed (the row stays: its id,
+// likes, plays and share id). Songs already in the library (an imported copy, the same song from a service, the same
+// file in two folders) are not added twice; songs on another device (Your devices) do not count. Nothing else in the
+// library is touched.
 import type { Track } from '../../types';
-import { DuplicateIndex } from '../dedupe';
+import { DuplicateIndex, hereTracks, sameDuration, songKey } from '../dedupe';
 import { musicOnly } from './filters';
 import type { DeviceFolder, DevicePlatform, DeviceSong } from './types';
 
@@ -13,6 +15,12 @@ export interface DevicePlan {
   remove: Track[];
   /** the same file changed (size or date): tags are read again, likes and plays stay */
   update: { track: Track; song: DeviceSong }[];
+  /**
+   * a song whose file moved or was renamed (a file that left and one that came with the same name and size, or the same
+   * size, duration and tags): the row stays (id, likes, plays, share id), its file changes. Desktop and web know the
+   * tags of a renamed file only after reading them: sync() pairs those with `remove` (movedFrom).
+   */
+  move: { track: Track; song: DeviceSong }[];
   /** found songs already in the library another way */
   duplicates: number;
   /** music found, per folder, with the switch state */
@@ -38,6 +46,18 @@ export interface SkippedFile {
   /** the file as it was (size + date): a changed file is looked at again */
   sig: string;
   why: 'short' | 'duplicate';
+  /** 2: measured with the decoder when the first bytes cannot tell (WAV, AIFF, Ogg); older 'short' ones are looked at again */
+  v?: number;
+}
+
+/** WAV, AIFF and Ogg files left out as too short before their length was measured right: looked at once more */
+export function dropStaleSkips(skipped: Record<string, SkippedFile>): Record<string, SkippedFile> {
+  const out: Record<string, SkippedFile> = {};
+  for (const [ref, s] of Object.entries(skipped)) {
+    if (s.why === 'short' && !s.v && /\.(wav|wave|aif|aiff|ogg|oga|opus)$/i.test(ref)) continue;
+    out[ref] = s;
+  }
+  return out;
 }
 
 export const fileSig = (s: Pick<DeviceSong, 'size' | 'modifiedAt'>): string => `${s.size}:${s.modifiedAt}`;
@@ -62,18 +82,37 @@ export function planDeviceSync(library: Track[], scanned: DeviceSong[], opts: Pl
   const wantedRefs = new Set(wanted.map((s) => s.ref));
 
   const keep = opts.keepOnEmpty !== false && scanned.length === 0 && mine.length > 0;
-  const remove = keep ? [] : mine.filter((t) => !wantedRefs.has(t.ref));
+  const leaving = keep ? [] : mine.filter((t) => !wantedRefs.has(t.ref));
+  // a file that left and one that came with the same name and size: the same song, moved (or its folder renamed)
+  const byFile = new Map<string, Track[]>();
+  for (const t of leaving) {
+    if (!t.file?.name) continue;
+    const k = fileKey(t.file.name, t.file.size);
+    const list = byFile.get(k);
+    if (list) list.push(t);
+    else byFile.set(k, [t]);
+  }
+  const paired = new Set<string>();
+  const take = (t: Track | undefined) => (t && !paired.has(t.id) ? (paired.add(t.id), t) : undefined);
 
-  // duplicates: everything else in the library, plus the device songs that stay and the ones added just now
-  const index = new DuplicateIndex(library.filter((t) => t.source !== 'device' || wantedRefs.has(t.ref)));
+  // duplicates: everything else here (not songs on another device), plus the device songs that stay and the ones added
+  const index = new DuplicateIndex(hereTracks(library).filter((t) => t.source !== 'device' || wantedRefs.has(t.ref)));
   const files = new Set(library.filter((t) => t.source === 'local' && t.file).map((t) => fileKey(t.file!.name, t.file!.size)));
   const add: DeviceSong[] = [];
   const update: DevicePlan['update'] = [];
+  const move: DevicePlan['move'] = [];
   let duplicates = 0;
   for (const s of wanted) {
     const have = byRef.get(s.ref);
     if (have) {
       if (have.file?.size !== s.size || (s.modifiedAt > 0 && have.file?.modifiedAt !== s.modifiedAt)) update.push({ track: have, song: s });
+      continue;
+    }
+    const was = take(byFile.get(fileKey(s.name, s.size))?.find((t) => !paired.has(t.id))) ?? (s.title ? take(movedFrom(leaving.filter((t) => !paired.has(t.id)), s)) : undefined);
+    if (was) {
+      move.push({ track: was, song: s });
+      // a second copy of it in another folder is a duplicate
+      index.add(was);
       continue;
     }
     // an imported copy of the very same file, or (tags known) the same song; desktop/web tags come later
@@ -84,10 +123,21 @@ export function planDeviceSync(library: Track[], scanned: DeviceSong[], opts: Pl
     if (s.title) rememberSong(index, s);
     add.push(s);
   }
-  return { add, remove, update, duplicates, folders, total: wanted.length - duplicates };
+  const remove = leaving.filter((t) => !paired.has(t.id));
+  return { add, remove, update, move, duplicates, folders, total: wanted.length - duplicates };
 }
 
 const fileKey = (name: string, size: number) => `${name.toLowerCase()}\u0000${size}`;
+
+/**
+ * The device song among `leaving` (files that are gone) that `s` is, renamed or moved: the same file size, duration
+ * (within 2 s) and title, artist and album. Needs the tags of `s`.
+ */
+export function movedFrom(leaving: readonly Track[], s: Pick<DeviceSong, 'size' | 'durationMs' | 'title' | 'artist' | 'album'>): Track | undefined {
+  if (!s.title || !(s.size > 0)) return undefined;
+  const key = songKey({ title: s.title, artist: s.artist ?? 'Unknown artist', album: s.album ?? 'Unknown album' });
+  return leaving.find((t) => t.file?.size === s.size && sameDuration(t.durationMs, s.durationMs) && songKey(t) === key);
+}
 
 /** Adds a song to the duplicate check (two copies of one song in two folders count once). */
 export function rememberSong(index: DuplicateIndex, s: Pick<DeviceSong, 'title' | 'artist' | 'album' | 'durationMs'>): void {

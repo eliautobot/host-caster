@@ -27,6 +27,7 @@ cat > "$bus_conf" <<'CONF'
 </busconfig>
 CONF
 trap 'rm -f "$bus_conf"' EXIT
+export HC_E2E_DIR="$here/e2e"
 xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session --config-file="$bus_conf" -- bash -c '
   if command -v xfwm4 >/dev/null 2>&1; then
     xfwm4 --compositor=off >/dev/null 2>&1 &
@@ -34,5 +35,11 @@ xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session --config-file="$bus_conf
     sleep 1
   fi
   export HC_PRIVATE_DBUS=1
+  # a stand-in notification server on the private bus (what the app shows lands in HC_NOTIFY_LOG)
+  if python3 -c "import dbus, dbus.service, gi" >/dev/null 2>&1; then
+    export HC_NOTIFY_LOG="$(mktemp /tmp/hc-notify.XXXXXX.log)"
+    python3 "$HC_E2E_DIR/fake-notifyd.py" >/dev/null 2>&1 &
+    sleep 0.5
+  fi
   exec node "$HC_E2E"
 '

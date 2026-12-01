@@ -1,0 +1,104 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createEmitter } from '../util/emitter';
+import { currentLinks } from './link/context';
+import { remoteSongBlobUrl, type LinksSource } from './receive';
+import { approvedIn, deckSongs, followPlayer, wireLinks, type LinkHost } from './stream';
+import type { Track } from '../types';
+import type { AccountDevice, DeviceHub, DeviceHubEvents, DevicesState } from './types';
+
+function device(id: string, status: AccountDevice['status'] = 'approved'): AccountDevice {
+  return { id, name: id, platform: 'web', status, serves: true, online: true, createdAt: 0, publicKey: 'k' } as AccountDevice;
+}
+
+function state(devices: AccountDevice[]): DevicesState {
+  return { phase: 'ready', me: devices[0], devices, connected: true, relay: false, canServe: true } as unknown as DevicesState;
+}
+
+function fakeHost(initial: DevicesState) {
+  const emitter = createEmitter<{ change: DevicesState }>();
+  const hubEvents = createEmitter<DeviceHubEvents>();
+  const hub: DeviceHub = {
+    connected: true,
+    me: 'me',
+    iceServers: [],
+    relay: false,
+    online: () => true,
+    signal: async () => true,
+    sendBinary: () => true,
+    on: (event, cb) => hubEvents.on(event, cb),
+  };
+  const host: LinkHost & { set(s: DevicesState): void } = {
+    state: initial,
+    hub,
+    on: (_event, cb) => emitter.on('change', cb),
+    localSong: async () => undefined,
+    localArt: async () => undefined,
+    isOnline: () => true,
+    deviceName: (id) => id,
+    setArtFetcher: () => undefined,
+    setActiveStreams: () => undefined,
+    set(s) {
+      (this as { state: DevicesState }).state = s;
+      emitter.emit('change', s);
+    },
+  };
+  return host;
+}
+
+const offs: (() => void)[] = [];
+afterEach(() => {
+  for (const off of offs.splice(0)) off();
+});
+
+describe('wireLinks and approved devices', () => {
+  it('approvedIn: approved devices yes, pending or unknown no, a list not loaded yet yes', () => {
+    const s = state([device('me'), device('pc'), device('new', 'pending')]);
+    expect(approvedIn(s, 'pc')).toBe(true);
+    expect(approvedIn(s, 'new')).toBe(false);
+    expect(approvedIn(s, 'gone')).toBe(false);
+    expect(approvedIn(state([]), 'pc')).toBe(true);
+  });
+
+  it('closes links when a device leaves the approved list (and not on other changes)', () => {
+    const host = fakeHost(state([device('me'), device('pc'), device('phone')]));
+    offs.push(wireLinks(host));
+    const links = currentLinks()?.links;
+    expect(links).toBeDefined();
+    const spy = vi.spyOn(links!, 'peersChanged');
+    // same approved list (presence changed): nothing to close
+    host.set(state([device('me'), { ...device('pc'), online: false }, device('phone')]));
+    expect(spy).not.toHaveBeenCalled();
+    // the phone was removed on another device
+    host.set(state([device('me'), device('pc')]));
+    expect(spy).toHaveBeenCalledTimes(1);
+    // and the context answers no for it from now on
+    expect(currentLinks()?.ctx.approved?.('phone')).toBe(false);
+    expect(currentLinks()?.ctx.approved?.('pc')).toBe(true);
+  });
+});
+
+describe('the whole-song fallback follows the player', () => {
+  const song = (id: string, source: Track['source'] = 'remote') => ({ id, source, ref: source === 'remote' ? `dev1/${id}` : id }) as Track;
+  // a link that never opens: the download waits until it is stopped
+  const hang: LinksSource = () => ({ open: () => new Promise(() => undefined) });
+
+  it('keeps loading the current and the next song, stops the rest, and knows the songs in the decks', async () => {
+    const next = remoteSongBlobUrl('dev1/b', { links: hang });
+    let state = 'loading';
+    next.then(
+      () => (state = 'done'),
+      (e: { code?: string }) => (state = e.code ?? 'failed'),
+    );
+    followPlayer({ track: song('a'), queue: [song('a'), song('b')], index: 0 });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(state).toBe('loading'); // the next one (crossfade) may load
+    expect(deckSongs()).toEqual(['dev1/a']);
+    followPlayer({ track: song('c', 'local'), queue: [song('c', 'local')], index: 0 });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(state).toBe('aborted');
+    // the remote song before stays pinned (still fading out) until another song follows
+    expect(deckSongs()).toEqual(['dev1/a']);
+    followPlayer({ track: song('d'), queue: [song('d')], index: 0 });
+    expect(deckSongs()).toEqual(['dev1/d']);
+  });
+});

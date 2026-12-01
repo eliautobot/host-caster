@@ -6,7 +6,8 @@
 // way (doc.trackerSealed), and an older app's push without it keeps the stored list too.
 // Every stored version is kept, sealed, in sync_doc_revisions (the last SYNC_DOC_REVISIONS), so an admin can put an
 // account back the way it was (restoreDocRevision). A push that says it is a device's first one (`join`) is refused when
-// it would replace most of the account (./syncGuard.js).
+// it would replace most of the account (./syncGuard.js). A stored push tells the account's other open devices to pull
+// now ({t:'sync'} on the Your devices hub, app.deviceHub.synced).
 import { requireUser } from '../auth/session.js';
 import { HttpError } from '../errors.js';
 import { putSecret } from './secrets.js';
@@ -210,6 +211,8 @@ export async function syncRoutes(app) {
     const known = app.db.prepare('SELECT 1 FROM sync_doc_revisions WHERE user_id = ? AND rev = ?');
     if (previous && !known.get(user.id, current.rev)) recordRevision(app, user.id, current.rev, previous.json, current.updatedAt);
     recordRevision(app, user.id, rev, json, t);
+    // the account's other open devices pull now (Your devices hub; devices without it keep focus and 5-minute rounds)
+    app.deviceHub?.synced(user.id, req.auth?.sessionId);
     return { rev, updatedAt: t };
   });
 }

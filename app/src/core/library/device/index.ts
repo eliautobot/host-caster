@@ -1,21 +1,23 @@
 // Find music on this device (opt-in): look, show what was found per folder, add the songs as references to the files
 // where they are, and (switch "Keep my music up to date") look again when the app opens or comes back: new songs are
-// added, deleted ones removed, nothing else is touched. Device songs never sync to other devices.
+// added, deleted ones removed, moved or renamed ones keep their row (id, likes, plays, share id), nothing else is
+// touched. Device songs never sync to other devices.
 import { db, getBlob, kvGet, kvSet, putBlob, saveTracks } from '../../db';
+import { defaultSongId, freshSongId } from '../../devices/remoteTracks';
 import { onForeground } from '../../native/links';
 import type { Draft, Track } from '../../types';
 import { createEmitter } from '../../util/emitter';
-import { DuplicateIndex } from '../dedupe';
+import { DuplicateIndex, hereTracks } from '../dedupe';
 import { hash53, titleFromFileName } from '../text';
 import { deleteTracks } from '../tracks';
 import { notMusic } from './filters';
-import { fileSig, isDuplicateSong, planDeviceSync, refPlatform, rememberSong, type DevicePlan, type SkippedFile } from './plan';
+import { dropStaleSkips, fileSig, isDuplicateSong, movedFrom, planDeviceSync, refPlatform, rememberSong, type DevicePlan, type SkippedFile } from './plan';
 import { devicePlatform, scannerFor } from './scanners';
 import { DEFAULT_DEVICE_SETTINGS, type DeviceAccess, type DeviceMusicSettings, type DevicePlatform, type DeviceRoot, type DeviceSong } from './types';
 
 export * from './types';
 export { devicePlatform, webFoldersSupported } from './scanners';
-export { planDeviceSync, refPlatform, type DevicePlan } from './plan';
+export { movedFrom, planDeviceSync, refPlatform, type DevicePlan } from './plan';
 export { notMusic, musicOnly, MIN_SONG_MS } from './filters';
 
 const SETTINGS_KEY = 'devicemusic:settings';
@@ -69,7 +71,7 @@ class DeviceMusic {
     this.loaded ??= (async () => {
       const platform = devicePlatform();
       const settings = { ...DEFAULT_DEVICE_SETTINGS, ...(await kvGet<DeviceMusicSettings>(SETTINGS_KEY))?.value };
-      this.skipped = (await kvGet<Record<string, SkippedFile>>(SKIPPED_KEY))?.value ?? {};
+      this.skipped = dropStaleSkips((await kvGet<Record<string, SkippedFile>>(SKIPPED_KEY))?.value ?? {});
       this.set({ platform, settings });
       await this.refresh();
     })();
@@ -170,11 +172,16 @@ class DeviceMusic {
         const plan = planDeviceSync(library, this.scanned, { platform: scanner.platform, excluded: this._state.settings.excluded, skipped: this.skipped });
         this.set({ phase: 'adding', plan, progress: { done: 0, total: plan.add.length + plan.update.length }, error: undefined });
         const result = { added: 0, removed: 0, updated: 0, skipped: 0 };
-        if (plan.remove.length) {
-          await deleteTracks(plan.remove.map((t) => t.id));
-          result.removed = plan.remove.length;
+        // files that moved or were renamed: the row stays (id, likes, plays, playlists, its id on other devices)
+        for (const { track, song } of plan.move) {
+          await db.tracks.update(track.id, movedTrack(track, song));
+          result.updated++;
         }
-        const index = new DuplicateIndex(await db.tracks.toArray());
+        // files that are gone leave at the end: a renamed file (desktop, web) is known only once its tags are read
+        const leaving = new Map(plan.remove.map((t) => [t.id, t]));
+        const index = new DuplicateIndex(hereTracks(await db.tracks.toArray()).filter((t) => !leaving.has(t.id)));
+        // share ids rows keep (a file moved away from a place keeps the id that place gave it)
+        const taken = new Set(library.map((t) => t.shareId).filter((x): x is string => Boolean(x)));
         const covers = new Map<string, string | undefined>();
         let drafts: Draft<Track>[] = [];
         let done = 0;
@@ -187,20 +194,36 @@ class DeviceMusic {
             result.skipped++;
             continue;
           }
+          // a renamed file: its tags, size and length are those of a file that is gone
+          const was = s.needsTags && leaving.size ? movedFrom([...leaving.values()], song) : undefined;
+          if (was) {
+            leaving.delete(was.id);
+            await db.tracks.update(was.id, movedTrack(was, song, await this.cover(song, covers)));
+            index.add(was);
+            result.updated++;
+            continue;
+          }
           const why = notMusic(song) ? 'short' : s.needsTags && isDuplicateSong(index, songMeta(song)) ? 'duplicate' : undefined;
           if (why) {
-            this.skipped[s.ref] = { sig: fileSig(s), why };
+            this.skipped[s.ref] = { sig: fileSig(s), why, v: 2 };
             result.skipped++;
             continue;
           }
           if (s.needsTags) rememberSong(index, songMeta(song));
-          drafts.push(toDraft(song, await this.cover(song, covers)));
+          const draft = toDraft(song, await this.cover(song, covers));
+          // a new file where a moved one was: an id of its own on the other devices
+          if (taken.has(defaultSongId(draft))) taken.add((draft.shareId = freshSongId({ id: '', ...draft }, taken)));
+          drafts.push(draft);
           if (drafts.length >= BATCH) {
             result.added += (await saveTracks(drafts)).length;
             drafts = [];
           }
         }
         if (drafts.length) result.added += (await saveTracks(drafts)).length;
+        if (leaving.size) {
+          await deleteTracks([...leaving.keys()]);
+          result.removed = leaving.size;
+        }
         for (const { track, song: s } of plan.update) {
           const song = await this.withTags(s).catch(() => undefined);
           step();
@@ -291,6 +314,31 @@ class DeviceMusic {
 }
 
 const songMeta = (s: DeviceSong) => ({ title: s.title ?? titleFromFileName(s.name), artist: s.artist ?? 'Unknown artist', album: s.album ?? 'Unknown album', durationMs: s.durationMs });
+
+/**
+ * The changes for a row whose file moved or was renamed: the new place and file details (tags too when they are known);
+ * id, likes, plays and added at stay, and its share id is kept (the one its old place gave it when it had none yet), so
+ * the other devices keep the song under the same id.
+ */
+export function movedTrack(track: Track, s: DeviceSong, artworkId?: string): Partial<Track> {
+  const d = toDraft(s, artworkId ?? track.artworkId);
+  const changes: Partial<Track> = { ref: s.ref, file: d.file, shareId: track.shareId ?? defaultSongId(track), updatedAt: Date.now() };
+  if (s.title) {
+    Object.assign(changes, {
+      title: d.title,
+      artist: d.artist,
+      album: d.album,
+      albumArtist: d.albumArtist,
+      year: d.year,
+      genre: d.genre,
+      trackNo: d.trackNo,
+      discNo: d.discNo,
+      durationMs: d.durationMs || track.durationMs,
+      artworkId: d.artworkId,
+    });
+  }
+  return changes;
+}
 
 export function toDraft(s: DeviceSong, artworkId: string | undefined): Draft<Track> {
   return {

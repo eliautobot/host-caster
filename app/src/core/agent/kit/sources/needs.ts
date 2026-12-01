@@ -1,6 +1,6 @@
 // What the built-in tools need, as availability answers with the exact place to turn each thing on, and the shared
 // checks for writes (made of the listener's own words; a waiting proposal per turn at most twice).
-import { isQuestionNotOrder } from '../../question';
+import { isQuestionNotOrder, isAbilityRemark } from '../../question';
 import { OK, off, type AgentEnv, type Availability, type RunInfo } from '../types';
 
 export const FIX = {
@@ -87,7 +87,9 @@ export const NOT_NAMED = 'The listener has not named that one: ask which one the
  */
 export function askedNotOrdered(run: Pick<RunInfo, 'said'>, object: string): boolean {
   const parts = run.said.split(/(?<=[.?!])\s+/).map((p) => p.trim()).filter(Boolean);
-  return parts.length > 0 && parts.every((p) => isQuestionNotOrder(p, object));
+  const asks = parts.filter((p) => isQuestionNotOrder(p, object));
+  // a remark next to the question ("I think you can") is no order either
+  return asks.length > 0 && parts.every((p) => asks.includes(p) || isAbilityRemark(p));
 }
 
 export const ASKED_NOT_ORDERED = 'They asked a question (whether you can), not for something to be done: answer it and ask what they want. Nothing was changed.';

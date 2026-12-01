@@ -142,6 +142,8 @@ export async function syncItemRoutes(app) {
     const user = requireUser(req);
     const items = validItems(req.body);
     const res = pushItems(app, user.id, items);
+    // something new stored: the account's other open devices pull now (like a doc push, routes/sync.js)
+    if (res.cursor > res.before) app.deviceHub?.synced(user.id, req.auth?.sessionId);
     return { ...res, max: app.config.syncMaxItems };
   });
 }

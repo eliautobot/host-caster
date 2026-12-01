@@ -13,12 +13,24 @@ export const DEFAULT_SETTINGS = Object.freeze({
   checkUpdates: true,
   /** "Later" on an update: { versionCode, until } */
   updateSnooze: null,
+  /**
+   * "Keep running in the tray when I close the window": closing hides the window and Host-Caster keeps playing and
+   * sharing music with the person's other devices (tray.js). Needs a tray this desktop shows.
+   */
+  keepInTray: true,
+  /** the one-time note on the first close to the tray was shown */
+  trayNoticeShown: false,
 });
+
+/** Settings the page changes through the tray bridge (hostcasterDesktop.tray), not setSettings. */
+export const TRAY_KEYS = Object.freeze(['keepInTray', 'trayNoticeShown']);
 
 const VALID = {
   chatgptPlan: (v) => typeof v === 'boolean',
   checkUpdates: (v) => typeof v === 'boolean',
   updateSnooze: (v) => v === null || (typeof v === 'object' && Number.isInteger(v.versionCode) && Number.isFinite(v.until)),
+  keepInTray: (v) => typeof v === 'boolean',
+  trayNoticeShown: (v) => typeof v === 'boolean',
 };
 
 export function createSettings(file) {

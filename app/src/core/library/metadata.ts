@@ -50,8 +50,20 @@ export async function readSongMetaFromHead(head: Uint8Array, file: { name: strin
     console.warn('[hostcaster] could not read tags of', file.name, err);
   }
   const song = songMetaFrom(meta, file.name);
-  if (!song.durationMs) song.durationMs = await probeDuration(url);
+  // From the first bytes alone a WAV or AIFF counts only the audio it saw and an Ogg (Vorbis, Opus) guesses from its
+  // first pages (a 3 min WAV read as 12 s and left out as too short, a 6 min Opus as 56 s): the decoder measures them.
+  if (!song.durationMs || (head.length < file.size && headOnlyGuess(meta, file))) {
+    const probed = await probeDuration(url);
+    if (probed > 0) song.durationMs = probed;
+  }
   return song;
+}
+
+/** containers whose duration the first bytes cannot tell */
+function headOnlyGuess(meta: IAudioMetadata | undefined, file: { name: string; mime: string }): boolean {
+  const container = (meta?.format.container ?? '').toLowerCase();
+  if (/wav|aiff|ogg|opus|vorbis/.test(container)) return true;
+  return /\.(wav|wave|aif|aiff|ogg|oga|opus)$/i.test(file.name) || /audio\/(wav|x-wav|wave|aiff|x-aiff|ogg|opus)/.test(file.mime);
 }
 
 function songMetaFrom(meta: IAudioMetadata | undefined, name: string): SongMeta {

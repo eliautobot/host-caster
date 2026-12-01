@@ -14,6 +14,7 @@ import { usePlayerView } from '../player/usePlayerView';
 import { OnAirStrip } from '../radio/OnAirStrip';
 import { YouTubeHiddenChip } from '../player/YouTubeHiddenChip';
 import { ServiceVideoSlot } from './services/ServiceVideoSlot';
+import { OnDevice } from '../devices/OnDevice';
 import type { ScreenProps } from '.';
 import './NowPlaying.css';
 
@@ -87,6 +88,7 @@ export default function NowPlaying({ query }: ScreenProps) {
               ) : (
                 <p className="aw-np__subtitle aw-truncate">{v.subtitle}</p>
               )}
+              <OnDevice track={t} variant="np" />
             </div>
             {t && (
               <IconButton

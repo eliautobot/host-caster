@@ -9,10 +9,13 @@ import { usePlayerErrors } from './hooks';
 import { useArtColor } from './useArtColor';
 import { usePlayerView } from './usePlayerView';
 import { YouTubeHiddenChip } from './YouTubeHiddenChip';
+import { useOnDeviceSuffix } from '../devices/OnDevice';
 import './player.css';
 
 export function MiniPlayer() {
   const v = usePlayerView();
+  // a song from another of your devices: "Artist · On <device name>"
+  const onDevice = useOnDeviceSuffix(v.track);
   usePlayerErrors();
   const color = useArtColor(v.art, v.station?.color ?? 'var(--accent)');
   const pct = !v.other && v.p.durationMs && !v.p.live ? (v.p.positionMs / v.p.durationMs) * 100 : 0;
@@ -34,7 +37,10 @@ export function MiniPlayer() {
               {v.r.onAir && <span className="aw-mini__live" aria-label="On air" />}
               <span className="aw-truncate">{v.title}</span>
             </span>
-            <span className="aw-mini__subtitle aw-truncate">{v.subtitle}</span>
+            <span className="aw-mini__subtitle aw-truncate">
+              {v.subtitle}
+              {onDevice}
+            </span>
           </span>
         </button>
         <IconButton

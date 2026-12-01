@@ -56,3 +56,16 @@ describe('titles: no day, time or dangling word is left behind', () => {
     expect(cleanTitle('add a Google task to test Host-Caster tasks by Friday', 'Add a Google task to test Host-Caster tasks by Friday', 'task')).toBe('Test Host-Caster tasks')
   })
 })
+
+describe('titles: talk about the hosts is never a thing to do', () => {
+  it('refuses a title made only of a remark ("You think you can")', () => {
+    const said = 'Are you sure you can add? I think you can.'
+    expect(cleanTitle('You think you can', said, 'task')).toBeUndefined()
+    expect(cleanTitle('I think you can', said, 'task')).toBeUndefined()
+  })
+  it('keeps real titles that use those words', () => {
+    expect(cleanTitle('Think about the vacation', 'think about the vacation', 'task')).toBe('Think about the vacation')
+    expect(cleanTitle('Buy batteries', 'Buy batteries.', 'task')).toBe('Buy batteries')
+    expect(cleanTitle('Call the bank', 'I think you can call the bank', 'task')).toBe('Call the bank')
+  })
+})

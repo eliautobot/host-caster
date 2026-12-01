@@ -57,7 +57,7 @@ export async function latestAsked(): Promise<string[]> {
  * question; a named older one means only that one. Nothing recorded (another device): the newest one only.
  */
 async function targets(args: Record<string, unknown>, run: RunInfo): Promise<ActionRecord[]> {
-  const waiting = await waitingActions(run.startedAt);
+  const waiting = await waitingActions(run.waitingIds ?? run.startedAt);
   const asked = new Set(await latestAsked());
   const question = waiting.filter((a) => asked.has(a.id));
   const id = str(args.action_id, 60);

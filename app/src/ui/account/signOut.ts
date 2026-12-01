@@ -1,6 +1,7 @@
 // Signing out from the app: stop what plays, sign out (the account's data leaves this device, core/api/auth.ts), then
 // start again on a clean first run and say so once the app is back.
 import { auth } from '@/core/api';
+import { devices } from '@/core/devices';
 import { player } from '@/core/player';
 import { radio } from '@/core/radio';
 import { FLASH_KEY } from './flash';
@@ -9,6 +10,8 @@ import { FLASH_KEY } from './flash';
 export async function signOutHere(): Promise<boolean> {
   radio.stop();
   player.forget();
+  // Your devices: this device leaves the account's devices while the session still works (best effort)
+  await devices.leave();
   return auth.signOut();
 }
 

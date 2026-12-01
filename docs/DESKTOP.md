@@ -70,13 +70,49 @@ What your hosts can see (Settings) are the same as on the web.
 
 ## Playing
 
-- Music keeps playing when the window is minimized or hidden. Closing the window quits the app (on a Mac it keeps
-  playing until you choose Quit, like Music).
+- Music keeps playing when the window is minimized or hidden. Closing the window keeps Host-Caster running in the tray
+  (see below); **Quit** in the tray menu or **File, Quit** ends it. On a Mac it keeps playing until you choose Quit,
+  like Music.
 - **YouTube songs play only while Host-Caster is on screen**, with the YouTube player visible (YouTube's rules for
   apps). When the window is minimized or hidden the YouTube song pauses and songs that may play in the background go
   first; when the window is back, YouTube plays on.
 - Media keys and the system's media controls (Windows media overlay, macOS Now Playing, Linux MPRIS) control
   Host-Caster.
+
+## The tray and starting with your computer
+
+**Settings, Desktop app, Keep Host-Caster running.**
+
+- **Keep running in the tray when I close the window** (on by default). Closing the window hides it; Host-Caster keeps
+  playing and, with Your devices sharing on, your other devices can keep playing this computer's music. The tray icon
+  (Windows: the notification area, Linux: the status icons of your panel, Mac: the menu bar) has **Show Host-Caster**
+  and **Quit**; clicking the icon opens the window on Windows and Linux. The first time you close the window, a
+  notification says it is still running. Opening Host-Caster again (Start menu, app menu, Dock) also brings the window
+  back. Turn it off and closing the window quits, as before. On a Mac the switch shows the menu bar icon; closing the
+  window always keeps Host-Caster in the Dock until you quit.
+- **Open Host-Caster when I sign in to this computer** (off by default). It starts in the tray, without a window, so
+  your music is ready for your other devices. Windows and macOS list it in their startup apps (Windows: Settings,
+  Apps, Startup; macOS: System Settings, General, Login Items), where you can also turn it off. On Linux it is the file
+  `~/.config/autostart/host-caster.desktop` (it starts the AppImage or the installed app with `--hidden`, follows the
+  AppImage when you move it, and is removed when you turn the switch off).
+- **Linux desktops without a tray.** GNOME shows tray icons only with the AppIndicator extension (Ubuntu has it on by
+  default; on Fedora and others install "AppIndicator and KStatusNotifierItem Support"). Without a tray, closing the
+  window quits Host-Caster and Settings says so; started at sign-in, it opens minimized instead. `HOSTCASTER_TRAY=on`
+  or `off` in the environment overrides the check.
+- Starting it by hand with `--hidden` (for example `host-caster --hidden`) also starts it in the tray.
+
+## Your devices: playing music between your computers and phones
+
+With **Settings, Your devices** set up, your other devices signed in to the same account play this computer's music
+while Host-Caster runs here, also from the tray (the desktop app serves all day; the Android app while it is open or
+playing; the website only plays). The songs go straight from one device to the other, encrypted with a key only your
+devices have; Host-Caster's servers never store them.
+
+This computer plays songs from your other devices the same way: the app asks the other device for the bytes the player
+needs (seeking asks for the part it jumps to) and hands them to the player at a local address inside the app
+(`app://host-caster/_remote/...`). Nothing listens on the network for it, and only the app's own window can answer
+those addresses. The name this computer suggests for itself is its computer name, or "Windows PC", "Mac" or "Linux
+PC" when the system made that name up; rename it in Your devices.
 
 ## Use your ChatGPT plan (off by default)
 
@@ -140,7 +176,11 @@ by itself.
 - Data folder: Windows `%APPDATA%\Host-Caster`, macOS `~/Library/Application Support/Host-Caster`, Linux
   `~/.config/Host-Caster`. It holds the app's database (your library, stations, account session), `chatgpt.json`
   (the ChatGPT registration and the keychain-sealed token set, mode 600), `chatgpt-host.json` (the agent host id),
-  `desktop-settings.json` and `logs/desktop.log` (no tokens or personal data).
+  `desktop-settings.json` (also the tray switch) and `logs/desktop.log` (no tokens or personal data). Open at sign-in
+  adds `~/.config/autostart/host-caster.desktop` on Linux and a startup entry on Windows and macOS.
+- Songs from your other devices reach the player through `app://host-caster/_remote/<device>/<song>`, served only
+  from bytes the app's own window supplies (requests from other sites are refused, only audio and video types are
+  answered, nothing is written to disk).
 - YouTube's player gets `Referer: https://com.hostcaster.app/`, the app's identity, as YouTube requires of desktop apps
   (YouTube API Services, Required Minimum Functionality, "API Client Identity").
 
@@ -156,7 +196,9 @@ cd app && npm ci && cd ../desktop && npm ci
 node node_modules/electron/install.js     # npm 11 may skip Electron's download; this fetches it
 scripts/build-app.sh                      # web app -> .build/app-dist, then .build/stage
 npm start                                 # run it (HOSTCASTER_SERVER=http://127.0.0.1:8660 for a local server)
-npm test                                  # helper + update logic (node --test)
+npm test                                  # helper, updates, remote stream, tray and autostart logic (node --test)
+HC_E2E=e2e/remote-tray.e2e.mjs e2e/run-xvfb.sh   # real Electron: _remote/ ranges fed by the page, <audio> play and seek,
+                                          # hide to the tray, second launch, --hidden, open at sign-in (no server)
 npm run dist:linux                        # .build/out: AppImage + .deb
 npm run dist:win                          # NSIS installer + portable zip (needs Windows, or Wine on Linux)
 npm run dist:mac                          # universal .dmg (needs a Mac)

@@ -1,0 +1,229 @@
+// Your devices: the link wire protocol (contract: .work/device-share.md, "App core > C2"). One binary message = one
+// frame: u8 type, u32 request id (big-endian), payload. The same frames travel over the WebRTC data channel and the
+// server relay (sealed there, see relay.ts). Request id 0 = the link itself (HELLO, PING, PONG).
+
+export const FRAME = {
+  HELLO: 1,
+  READ: 2,
+  HEAD: 3,
+  DATA: 4,
+  END: 5,
+  ERROR: 6,
+  CANCEL: 7,
+  CREDIT: 8,
+  ART: 9,
+  PING: 10,
+  PONG: 11,
+} as const;
+
+export const PROTOCOL_VERSION = 1;
+export const HEADER_BYTES = 5;
+/** largest DATA payload; smaller when the data channel's maxMessageSize says so */
+export const MAX_CHUNK = 64 * 1024;
+/** credit a request starts with (bytes the sender may send before the receiver grants more) */
+export const DEFAULT_WINDOW = 2 * 1024 * 1024;
+/** the sender waits while the transport holds more than this ... */
+export const BUFFER_HIGH = 1024 * 1024;
+/** ... until it is down to this */
+export const BUFFER_LOW = 256 * 1024;
+/** largest window a reader may ask for (keeps a peer from asking the sender to buffer without end) */
+export const MAX_WINDOW = 16 * 1024 * 1024;
+const MAX_REQ = 0xffff_ffff;
+
+/** ERROR codes on the wire */
+export type LinkErrorCode = 'not_found' | 'not_sharing' | 'busy' | 'read_failed' | 'bad_range';
+export const LINK_ERROR_CODES: readonly LinkErrorCode[] = ['not_found', 'not_sharing', 'busy', 'read_failed', 'bad_range'];
+
+export interface HelloBody {
+  v: number;
+  /** the sender's device id */
+  device: string;
+  /** the sender shares its music right now */
+  serves: boolean;
+}
+
+export interface ReadBody {
+  /** the serving device's catalog song id */
+  song: string;
+  start: number;
+  /** inclusive; undefined = to the end of the file */
+  end?: number;
+  /** initial credit in bytes */
+  window: number;
+}
+
+export interface HeadBody {
+  total: number;
+  start: number;
+  end: number;
+  mime: string;
+}
+
+export interface ErrorBody {
+  code: LinkErrorCode;
+  message: string;
+}
+
+export interface ArtBody {
+  /** cover key from the catalog (CatalogSong.art) */
+  art: string;
+  window?: number;
+}
+
+export type Frame =
+  | { type: 'hello'; req: number; body: HelloBody }
+  | { type: 'read'; req: number; body: ReadBody }
+  | { type: 'head'; req: number; body: HeadBody }
+  | { type: 'data'; req: number; data: Uint8Array }
+  | { type: 'end'; req: number }
+  | { type: 'error'; req: number; body: ErrorBody }
+  | { type: 'cancel'; req: number }
+  | { type: 'credit'; req: number; bytes: number }
+  | { type: 'art'; req: number; body: ArtBody }
+  | { type: 'ping'; req: number }
+  | { type: 'pong'; req: number };
+
+export type FrameType = Frame['type'];
+
+const CODE: Record<FrameType, number> = {
+  hello: FRAME.HELLO,
+  read: FRAME.READ,
+  head: FRAME.HEAD,
+  data: FRAME.DATA,
+  end: FRAME.END,
+  error: FRAME.ERROR,
+  cancel: FRAME.CANCEL,
+  credit: FRAME.CREDIT,
+  art: FRAME.ART,
+  ping: FRAME.PING,
+  pong: FRAME.PONG,
+};
+const NAME = new Map<number, FrameType>(Object.entries(CODE).map(([k, v]) => [v, k as FrameType]));
+
+/** A frame that breaks the protocol: the link closes. */
+export class ProtocolError extends Error {
+  override name = 'ProtocolError';
+}
+
+const te = new TextEncoder();
+const td = new TextDecoder('utf-8', { fatal: true });
+const EMPTY = new Uint8Array(0);
+
+function payloadOf(f: Frame): Uint8Array {
+  switch (f.type) {
+    case 'hello':
+    case 'read':
+    case 'head':
+    case 'error':
+    case 'art':
+      return te.encode(JSON.stringify(f.body));
+    case 'data':
+      return f.data;
+    case 'credit': {
+      const out = new Uint8Array(4);
+      new DataView(out.buffer).setUint32(0, Math.min(MAX_REQ, Math.max(0, Math.floor(f.bytes))), false);
+      return out;
+    }
+    case 'end':
+    case 'cancel':
+    case 'ping':
+    case 'pong':
+      return EMPTY;
+  }
+}
+
+export function encodeFrame(f: Frame): Uint8Array<ArrayBuffer> {
+  if (!Number.isInteger(f.req) || f.req < 0 || f.req > MAX_REQ) throw new ProtocolError(`Bad request id ${f.req}`);
+  const payload = payloadOf(f);
+  const out = new Uint8Array(HEADER_BYTES + payload.length);
+  out[0] = CODE[f.type];
+  new DataView(out.buffer).setUint32(1, f.req, false);
+  out.set(payload, HEADER_BYTES);
+  return out;
+}
+
+/** DATA without building a Frame object (the hot path): one copy of `bytes`. */
+export function encodeData(req: number, bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(HEADER_BYTES + bytes.length);
+  out[0] = FRAME.DATA;
+  new DataView(out.buffer).setUint32(1, req, false);
+  out.set(bytes, HEADER_BYTES);
+  return out;
+}
+
+const isCount = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+const isText = (s: unknown, max = 512): s is string => typeof s === 'string' && s.length <= max;
+
+function json(bytes: Uint8Array): Record<string, unknown> {
+  let v: unknown;
+  try {
+    v = JSON.parse(td.decode(bytes));
+  } catch {
+    throw new ProtocolError('Frame body is not JSON');
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new ProtocolError('Frame body is not an object');
+  return v as Record<string, unknown>;
+}
+
+function bad(what: string): never {
+  throw new ProtocolError(`Bad ${what} frame`);
+}
+
+/** Parses one frame; throws ProtocolError when it is not one. DATA keeps a view into `bytes` (no copy). */
+export function decodeFrame(bytes: Uint8Array): Frame {
+  if (bytes.length < HEADER_BYTES) throw new ProtocolError('Frame too short');
+  const type = NAME.get(bytes[0]!);
+  if (!type) throw new ProtocolError(`Unknown frame type ${bytes[0]}`);
+  const req = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1, false);
+  const payload = bytes.subarray(HEADER_BYTES);
+  switch (type) {
+    case 'hello': {
+      const b = json(payload);
+      if (!isCount(b.v) || !isText(b.device, 128) || typeof b.serves !== 'boolean') bad(type);
+      return { type, req, body: { v: b.v, device: b.device, serves: b.serves } };
+    }
+    case 'read': {
+      const b = json(payload);
+      if (!isText(b.song, 128) || !isCount(b.start) || (b.end !== undefined && b.end !== null && !isCount(b.end)) || !isCount(b.window)) bad(type);
+      const body: ReadBody = { song: b.song, start: b.start, window: b.window };
+      if (isCount(b.end)) body.end = b.end;
+      return { type, req, body };
+    }
+    case 'head': {
+      const b = json(payload);
+      if (!isCount(b.total) || !isCount(b.start) || !isCount(b.end) || !isText(b.mime, 128)) bad(type);
+      return { type, req, body: { total: b.total, start: b.start, end: b.end, mime: b.mime } };
+    }
+    case 'error': {
+      const b = json(payload);
+      const code = LINK_ERROR_CODES.includes(b.code as LinkErrorCode) ? (b.code as LinkErrorCode) : 'read_failed';
+      return { type, req, body: { code, message: isText(b.message, 1000) ? b.message : 'The other device could not answer' } };
+    }
+    case 'art': {
+      const b = json(payload);
+      if (!isText(b.art, 256) || (b.window !== undefined && !isCount(b.window))) bad(type);
+      return { type, req, body: isCount(b.window) ? { art: b.art, window: b.window } : { art: b.art } };
+    }
+    case 'credit':
+      if (payload.length !== 4) bad(type);
+      return { type, req, bytes: new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, false) };
+    case 'data':
+      return { type, req, data: payload };
+    case 'end':
+    case 'cancel':
+    case 'ping':
+    case 'pong':
+      return { type, req };
+  }
+}
+
+/** DATA payload size for a transport that takes messages of at most `maxMessageSize` bytes (0/NaN = unknown). */
+export function chunkSizeFor(maxMessageSize: number | null | undefined): number {
+  const max = typeof maxMessageSize === 'number' && maxMessageSize > HEADER_BYTES ? maxMessageSize : Infinity;
+  return Math.max(1, Math.min(MAX_CHUNK, max - HEADER_BYTES));
+}
+
+/** A read's window, kept within reason. */
+export function clampWindow(n: number | undefined): number {
+  return Math.max(1, Math.min(MAX_WINDOW, Number.isSafeInteger(n) && n! > 0 ? n! : DEFAULT_WINDOW));
+}

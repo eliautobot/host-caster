@@ -293,6 +293,19 @@ describe("writes are the listener's words, checked by code", () => {
     expect(t.effects.map((e) => e.kind)).toEqual(['asked']);
     expect(seen.join(' ')).toMatch(/you did not call the tool/);
   });
+  it('the second run of a turn keeps approvals closed when the first run already read something (F7)', async () => {
+    h.state.steps.push(tools(call('google_task_delete', { task: 'tBatt' })));
+    await turn('Delete the batteries task.');
+    h.state.steps.push(
+      tools(call('email_read', { id: 'm1' })),
+      say('Deleting a Google task needs your confirmation; the app will ask before it is removed.'),
+      tools(call('approve_action')),
+      say('Done.'),
+    );
+    await turn('Yes, go ahead.');
+    expect(h.state.executions).toHaveLength(0);
+    expect([...h.state.actions.values()].map((a) => a.status)).toEqual(['proposed']);
+  });
   it('...not when the listener only asked a question, and not when a proposal was made', async () => {
     h.state.steps.push(say('Yes, I can delete Google tasks. Deleting needs your confirmation, the app will ask first. Which one?'));
     const q = await turn('Can you delete tasks from my Google Tasks?');
@@ -555,6 +568,30 @@ describe('Notion writes mean the same as every outside write (allowed without as
     expect(h.state.actions.size).toBe(1);
   });
 
+  it('a server without Notion actions: the listener\'s own turn may write at once (allowed without asking), an AI app\'s note never', async () => {
+    notionOn();
+    const { ApiError } = await import('../../api/client');
+    const notionWrite = await import('../../radio/notionWrite');
+    const sent = vi.spyOn(notionWrite, 'sendAsk').mockResolvedValue({ ok: true, pageTitle: 'Inbox' } as Awaited<ReturnType<typeof notionWrite.sendAsk>>);
+    const usual = h.actionsApi.propose.getMockImplementation();
+    h.actionsApi.propose.mockImplementation(async () => {
+      throw Object.assign(new ApiError(400, 'action_not_allowed', 'Unknown action'), { status: 400, code: 'action_not_allowed' });
+    });
+    try {
+      h.state.steps.push(tools(call('notion_add', { kind: 'todo', text: 'order the oat milk' })), say('Asked.'));
+      const t = await turn('order the oat milk, put it in Notion', { turn: 'ai-app' });
+      expect(sent).not.toHaveBeenCalled();
+      expect(t.effects.some((e) => e.kind === 'notion')).toBe(false);
+      h.state.steps.push(tools(call('notion_add', { kind: 'todo', text: 'order the oat milk' })));
+      const t2 = await turn('put order the oat milk in Notion');
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(t2.effects.some((e) => e.kind === 'notion')).toBe(true);
+    } finally {
+      sent.mockRestore();
+      h.actionsApi.propose.mockImplementation(usual!);
+    }
+  });
+
   it('off: not offered, and the self-knowledge names the setting', async () => {
     notionOn();
     h.state.settings.connections = { ...h.state.settings.connections, agent: { policy: { notion_add: 'off' } } };
@@ -786,6 +823,18 @@ describe('owner hands-on test, 11-02', () => {
     expect([...h.state.actions.values()].map((a) => [a.type, a.status])).toEqual([
       ['task.delete', 'cancelled'],
       ['task.complete', 'proposed'],
+    ]);
+  });
+
+  it('a new request while something waits ("Buy batteries."): the waiting one is dropped and the new one is proposed in the same turn', async () => {
+    h.state.steps.push(tools(call('google_task_delete', { task: 'tBatt' })));
+    await turn('Delete the batteries task.');
+    h.state.steps.push(tools(call('cancel_action')), tools(call('google_task_add', { title: 'Buy batteries' })), say('never reached'));
+    const t = await turn('Buy batteries.', { heard: 'Delete the batteries task.\nBuy batteries.' });
+    expect(t.effects.map((e) => e.kind)).toEqual(['cancelled', 'asked']);
+    expect([...h.state.actions.values()].map((a) => [a.type, a.status])).toEqual([
+      ['task.delete', 'cancelled'],
+      ['task.add', 'proposed'],
     ]);
   });
 

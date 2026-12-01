@@ -10,6 +10,8 @@ server adds:
   search (section 3).
 - **Feeds without CORS trouble**: ICS calendars and RSS news fetched by the server.
 - **A server music library**: a folder of music on the server, streamed to every device.
+- **Your devices**: play the music on your computer from your phone (and back), end-to-end encrypted; the songs stay
+  on your devices (section 9).
 - **AI apps**: ChatGPT, Claude, Grok and other assistants can send notes and segments to your hosts (MCP).
 
 One small Node.js process does all of it and serves the web app too. Data lives in one SQLite file.
@@ -30,7 +32,7 @@ YouTube with your own Google sign-in: [YOUTUBE.md](YOUTUBE.md). Your ChatGPT pla
 6. [X sign-in](#6-x-sign-in)
 7. [Email and password accounts](#7-email-and-password-accounts)
 8. [Phone apps and your server](#8-phone-apps-and-your-server)
-9. [Music library on the server](#9-music-library-on-the-server)
+9. [Music library on the server](#9-music-library-on-the-server) and [Your devices](#your-devices-music-on-your-other-devices)
 10. [AI apps (ChatGPT, Claude, Grok, Meta AI) and Notion](#10-ai-apps)
 11. [Backups, updates and moving](#11-backups-updates-and-moving)
 12. [Security notes](#12-security-notes)
@@ -125,6 +127,11 @@ All settings are environment variables (or lines in `.env`). Only `PUBLIC_URL` m
 | `AGENT_WEB_SEARCHES_PER_DAY` | `40` | Web searches per account in 24 hours (part of the lookups above). `0` turns web search off. |
 | `ACTIONS_PER_DAY` | `50` | Things the hosts may do in a person's Google account (after their yes) per 24 hours. Past it: `429 actions_limit`. |
 | `ACTION_PROPOSALS_PER_DAY` | `200` | Suggestions the hosts may make per account in 24 hours. Past it: `429 proposals_limit`. |
+| `ICE_SERVERS` | Google and Cloudflare STUN | How a person's devices find a direct way to each other (Your devices, section 9): `stun:` addresses, comma separated, a JSON array of `{ "urls", "username", "credential" }` for a TURN server with fixed credentials, or `none`. |
+| `TURN_URLS`, `TURN_SECRET` | empty | Your own TURN server (coturn with `use-auth-secret`): its `turn:`/`turns:` addresses and its `static-auth-secret`. Each device gets credentials that expire after `TURN_TTL` seconds (`86400`). |
+| `DEVICE_RELAY` | `on` | When no direct connection works, this server passes the (encrypted) songs between a person's devices. `off` = direct or TURN only. |
+| `DEVICE_RELAY_MB_PER_DAY` | `0` (no limit) | Relayed MB per account and day (UTC). Past it the devices are told the relay is full until tomorrow. |
+| `DEVICES_MAX` | `20` | Devices per account. |
 | `SPOTIFY_CLIENT_ID` | empty | A Spotify app id offered to the apps (PKCE, no secret), so people skip that step. See [PROVIDERS.md](PROVIDERS.md#7-spotify-step-by-step). |
 | `APP_SCHEME` | `hostcaster` | Deep link scheme of the phone apps. |
 | `APP_DIST` | `../app/dist` | Where the built web app is. |
@@ -183,6 +190,18 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;          # music streams and Range requests
+    }
+
+    # Your devices: the devices' WebSocket (section 9)
+    location = /api/devices/socket {
+        proxy_pass http://127.0.0.1:8660;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
     }
 }
 ```
@@ -267,6 +286,49 @@ changed files are picked up when the server starts (or with `POST /api/library/r
 Folder images named `cover.jpg` or `folder.jpg` are used when a file has no art. Everyone who has an account on
 the server sees this one library.
 
+### Your devices: music on your other devices
+
+People can play the songs on one of their own devices from another one (the music on their PC from their phone, for
+example): Settings, **Your devices**. The songs never go to the server. The first device makes a key that only
+the person's devices hold; each new device is approved from one that has it (the two show the same code) or with the
+recovery key. The server only introduces the devices to each other, keeps each device's song list sealed with that key
+(it cannot read titles, artists or file names) and sees which devices an account has, whether they are online and
+how many songs they share. The desktop app shares while it runs (also in the tray), the Android app while it is open
+or playing; the website only plays.
+
+What the server enforces, so a stolen sign-in alone cannot take a person's devices over:
+- **Approving needs both devices online.** The new device and the approving one exchange a few small pairing
+  messages through the server (only between a waiting and an approved device of the same account, 30 a minute per
+  device); the code both screens show comes from secrets each device picked, so the server cannot steer it.
+- **Only an approved device manages the others**: approving or turning a device away, removing or renaming another
+  device and making a new recovery key. Any device may rename or remove itself.
+- **A device that signs in again proves it is the same device** (a one-time challenge answered with its own key)
+  before its place in the list, and its copy of the key, move to the new sign-in.
+- **Start over** (when every device and the recovery key are lost) works from any signed-in device. The other devices
+  do not follow by themselves: each says which device reset Your devices and waits for the person to connect it
+  again.
+- The devices take the time from the server for the messages they seal, so a computer whose clock is a few minutes
+  off still connects (and says so when it is far off).
+
+Devices connect to each other directly (WebRTC). Behind strict networks that fails; then they need a TURN server
+(`TURN_URLS` + `TURN_SECRET`, or the JSON form of `ICE_SERVERS`) or this server's relay (`DEVICE_RELAY`, on by
+default): the relay passes only encrypted bytes. To cap what one account may relay, set `DEVICE_RELAY_MB_PER_DAY`.
+
+The devices keep a WebSocket open to `/api/devices/socket`. **A reverse proxy must pass WebSocket upgrades** on that
+path: Caddy and `tailscale serve` do it by themselves; nginx needs the `Upgrade` and `Connection` headers (section 4).
+The server pings each socket every 25 seconds, so proxy read timeouts of a minute or more are fine.
+
+A TURN server with coturn, for example (`/etc/turnserver.conf`):
+
+```
+use-auth-secret
+static-auth-secret=<the same value as TURN_SECRET>
+realm=turn.example.com
+```
+
+and `TURN_URLS=turn:turn.example.com:3478,turns:turn.example.com:5349` (open UDP and TCP 3478, TCP 5349 and the relay
+port range on that machine).
+
 ## 10. AI apps
 
 Settings, Connections, **AI apps**: make a connection and copy its URL (`PUBLIC_URL/mcp/<secret>`). Paste it into
@@ -326,6 +388,11 @@ blocks, and Undo moves only the block they added to Notion's trash. Disconnect r
   refused unless you allow them (`ALLOW_PRIVATE_FETCH`, `FETCH_ALLOW`); cloud metadata addresses are always refused.
   On a home server where everyone is trusted, `FETCH_ALLOW=192.168.0.0/16` lets people use the AI box on your LAN.
 - Deleting an account (Settings, Account) removes everything the server keeps for it and revokes Google and X access.
+- Your devices: the server never has the key that locks a person's song lists, the messages their devices send each
+  other or the songs they pass; it keeps the devices' names, platforms, last seen times, song counts and relayed bytes
+  per day. Devices talk only to other approved devices of the same account (a waiting device only to an approved
+  one, to pair). Only an approved device approves, removes or renames the others; a device that signs in again
+  proves it holds its own key first. Signing out, removing a device or deleting the account closes its connections.
 - At `LOG_LEVEL=info` the log has every request path and IP address. The secret in AI app URLs and one-time
   sign-in codes are logged as `***`; keep logs private anyway (or use `LOG_LEVEL=warn`).
 
@@ -341,5 +408,7 @@ blocks, and Undo moves only the block they added to Notion's trash. Disconnect r
 | A feed or local AI says "blocked address" | It is on a private network; allow it with `FETCH_ALLOW` (section 12). |
 | The phone app cannot find the server | Open `PUBLIC_URL/api/health` in the phone's browser; it must answer `{"ok":true,...}`. |
 | Server library is empty | Check `MUSIC_DIR` (or `MUSIC_PATH`) and the logs; files need a known audio extension. |
+| Your devices shows every other device as offline | The proxy does not pass WebSocket upgrades on `/api/devices/socket` (section 4, nginx). Check: `curl -i -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' PUBLIC_URL/api/devices/socket` must answer `401` with `ticket_invalid` (the server saw the upgrade), not `400` or `404`. <!-- gitleaks:allow (RFC 6455 sample key) --> |
+| Songs from another device do not start on some networks | No direct connection: add a TURN server (`TURN_URLS`, `TURN_SECRET`) or keep `DEVICE_RELAY` on. |
 
 Logs: `docker compose logs -f` or your service manager. Health: `GET /api/health`.

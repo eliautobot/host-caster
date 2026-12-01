@@ -1,5 +1,5 @@
 // Component gallery for design work: #/dev/components (not in the nav).
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { Heart, Mic, Play, Plus, Search, Settings2, Shuffle, Trash2 } from 'lucide-react';
 import { useHosts } from '@/state/hosts';
 import {
@@ -33,9 +33,13 @@ import { Page } from '../layout/Page';
 import type { ScreenProps } from '.';
 
 const row = { display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' } as const;
+
+/** Your devices with a stand-in (every state on the real screens): debug and dev builds only, left out of releases */
+const DevicesGallery =
+  import.meta.env.DEV || import.meta.env.VITE_HOSTCASTER_DEBUG === '1' ? lazy(() => import('../devices/dev/DevicesGallery')) : undefined;
 const stack = { display: 'grid', gap: 16 } as const;
 
-export default function DevComponents(_: ScreenProps) {
+export default function DevComponents({ query }: ScreenProps) {
   const hosts = useHosts((s) => s.hosts);
   const [on, setOn] = useState(true);
   const [vol, setVol] = useState(0.6);
@@ -48,6 +52,11 @@ export default function DevComponents(_: ScreenProps) {
   return (
     <Page title="Components" subtitle="Host-Caster design system" back="/">
       <div style={stack}>
+        {DevicesGallery && (
+          <Suspense fallback={null}>
+            <DevicesGallery initial={query.devices} />
+          </Suspense>
+        )}
         <SectionHeader title="Buttons" />
         <div style={row}>
           <Button variant="primary" icon={Play}>Primary</Button>

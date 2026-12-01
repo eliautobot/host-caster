@@ -32,9 +32,11 @@ export interface CanDo {
   brain: boolean;
 }
 
-export async function hostsCanDo(music?: MusicHooks): Promise<CanDo> {
+/** `stationId`: the station this device plays (the UI's tuned one); without it the last one started on any device */
+export async function hostsCanDo(music?: MusicHooks, stationId?: string): Promise<CanDo> {
   const settings = await getSettings();
-  const station = settings.activeStationId ? await getStation(settings.activeStationId).catch(() => undefined) : undefined;
+  const id = stationId ?? settings.activeStationId;
+  const station = id ? await getStation(id).catch(() => undefined) : undefined;
   const lead = station ? await stationHost(station).catch(() => undefined) : undefined;
   const env = await loadEnv({ turn: 'call', hasBrain: Boolean(lead), music, ctx: { connections: settings.connections, units: 'metric', headlines: [], purpose: 'call-in' } });
   const groups = new Map<string, CanDoTool[]>();

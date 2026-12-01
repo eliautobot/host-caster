@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
-import { Check, Download, Ellipsis, ListEnd, ListMusic, Pencil, Trash2 } from 'lucide-react';
+import { Check, Download, Ellipsis, ListEnd, ListMusic, Lock, MonitorSmartphone, Pencil, Trash2 } from 'lucide-react';
+import { isLockedPlaylist, LOCKED_NOTE } from '@/core/api/syncLock';
 import { formatTotal, playlistFileName, playlistToM3U, plural, removeFromPlaylist, removePlaylist, reorderPlaylist } from '@/core/library';
 import type { Track } from '@/core/types';
 import { useLibrary } from '@/state/library';
@@ -14,6 +15,7 @@ import { dialogs } from '../library/dialogs';
 import { addToQueue } from '../library/play';
 import { TrackList } from '../library/TrackList';
 import type { ScreenProps } from '.';
+import './playlist.css';
 
 /** One playlist (owner: player agent): play, reorder, remove songs, rename, export M3U, delete. */
 export default function Playlist({ params }: ScreenProps) {
@@ -41,6 +43,8 @@ export default function Playlist({ params }: ScreenProps) {
     return { tracks: out, indexMap: map };
   }, [playlist, all]);
   const missing = playlist ? playlist.trackIds.length - tracks.length : 0;
+  // locked with the Your devices key and this device does not hold it: it keeps its own copy (core/api/syncLock.ts)
+  const locked = playlist ? isLockedPlaylist(playlist) : false;
 
   if (!playlist) {
     return (
@@ -77,6 +81,12 @@ export default function Playlist({ params }: ScreenProps) {
             {total > 0 && `, ${formatTotal(total)}`}
             {/* files added on another device stay there; synced songs arrive with the next sync */}
             {missing > 0 && ` · ${plural(missing, 'song')} on another device`}
+            {/* with no songs here the empty state says it (and offers Your devices) */}
+            {locked && tracks.length > 0 && (
+              <span className="aw-playlist-locked">
+                <Lock size={13} aria-hidden="true" /> {LOCKED_NOTE}
+              </span>
+            )}
           </>
         }
         cover={<PlaylistCover playlist={playlist} fluid radius={14} />}
@@ -137,6 +147,18 @@ export default function Playlist({ params }: ScreenProps) {
             : undefined
         }
         empty={
+          locked ? (
+            <EmptyState
+              icon={Lock}
+              title="Locked"
+              description="Connect this device to Your devices to see these songs and playlists."
+              actions={
+                <Button variant="primary" icon={MonitorSmartphone} onClick={() => navigate('/settings/devices')}>
+                  Your devices
+                </Button>
+              }
+            />
+          ) : (
           <EmptyState
             icon={ListMusic}
             title="Nothing in here yet"
@@ -147,6 +169,7 @@ export default function Playlist({ params }: ScreenProps) {
               </Button>
             }
           />
+          )
         }
       />
     </Page>

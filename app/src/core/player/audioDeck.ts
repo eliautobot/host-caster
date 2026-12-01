@@ -1,12 +1,14 @@
 // The HTML audio adapter: local files, music on the device, the server library, internet streams and Subsonic URLs.
 // Each deck owns two elements: one routed through the Web Audio graph (same-origin/blob URLs) and one plain element
 // for cross-origin URLs (radio streams send no CORS headers; routing them would play silence).
+import { offlineText, remoteAvailable, remoteFailText } from '../devices/remoteInfo';
 import { resolveTrackUrl } from '../services/resolve';
 import type { AdapterEvents, PlayerAdapter, Track } from '../types';
 import { createEmitter } from '../util/emitter';
+import { DeviceOfflineError } from './errors';
 import { isRoutableUrl, rampParam, type AudioGraph } from './graph';
 
-const PLAYABLE = new Set<Track['source']>(['local', 'server', 'stream', 'subsonic', 'device']);
+const PLAYABLE = new Set<Track['source']>(['local', 'server', 'stream', 'subsonic', 'device', 'remote']);
 const LOAD_TIMEOUT_MS = 20_000;
 
 function makeElement(): HTMLAudioElement {
@@ -55,7 +57,12 @@ export class AudioDeck implements PlayerAdapter {
     this.track = track;
     el.src = url;
     el.load();
-    await waitForMetadata(el, track.source === 'stream');
+    await waitForMetadata(el, track.source === 'stream', track);
+  }
+
+  /** Songs on another of the person's devices (Your devices): a cheap check ahead, the device is online. */
+  async probe(track: Track): Promise<void> {
+    if (track.source === 'remote' && !remoteAvailable(track.ref)) throw new DeviceOfflineError(offlineText(track.ref));
   }
 
   async play(): Promise<void> {
@@ -154,7 +161,7 @@ function clamp(x: number) {
   return Math.max(0, Math.min(1, Number.isFinite(x) ? x : 0));
 }
 
-function waitForMetadata(el: HTMLAudioElement, live: boolean): Promise<void> {
+function waitForMetadata(el: HTMLAudioElement, live: boolean, track?: Track): Promise<void> {
   if (el.readyState >= 1) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const done = (fn: () => void) => {
@@ -164,15 +171,18 @@ function waitForMetadata(el: HTMLAudioElement, live: boolean): Promise<void> {
       fn();
     };
     const ok = () => done(resolve);
-    const bad = () => done(() => reject(new Error(mediaErrorText(el.error))));
+    const bad = () => done(() => reject(new Error(mediaErrorText(el.error, track?.source === 'remote' ? track : undefined))));
     // live streams can take a while to send the first bytes; let play() keep waiting
-    const timer = setTimeout(() => done(live ? resolve : () => reject(new Error('The song took too long to load'))), LOAD_TIMEOUT_MS);
+    const slow = () => new Error(track?.source === 'remote' ? remoteFailText(track.ref) : 'The song took too long to load');
+    const timer = setTimeout(() => done(live ? resolve : () => reject(slow())), LOAD_TIMEOUT_MS);
     el.addEventListener('loadedmetadata', ok);
     el.addEventListener('error', bad);
   });
 }
 
 function mediaErrorText(err: MediaError | null, track?: Track): string {
+  // a song on another device: the bytes did not come (its device went offline or the connection broke)
+  if (track?.source === 'remote' && err?.code !== 3) return remoteFailText(track.ref);
   const name = track ? `"${track.title}"` : 'This song';
   switch (err?.code) {
     case 2:

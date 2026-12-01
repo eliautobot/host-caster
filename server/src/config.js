@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseIceServers, parseTurnUrls } from './devices/ice.js';
 
 /** The hosted service's code (src/online) is not part of every copy (the public source leaves it out). */
 export const HAS_ONLINE_EDITION = existsSync(new URL('./online/index.js', import.meta.url));
@@ -121,6 +122,35 @@ function providerUrls(env) {
   };
 }
 
+/** a number from env, else `fallback`; never below `min` */
+const num = (value, fallback, min = 0) => {
+  const n = Number(value);
+  return value !== undefined && value !== '' && Number.isFinite(n) ? Math.max(min, n) : fallback;
+};
+
+/**
+ * Your devices (devices/): who connects the account's devices (STUN/TURN), whether this server relays when a direct
+ * connection fails and how much per account and day, how many devices an account may have. Self-hosted relays
+ * through itself by default; the online edition only when its operator turns it on.
+ */
+export function devicesFrom(env, online) {
+  const turnSecret = env.TURN_SECRET ?? '';
+  return Object.freeze({
+    iceServers: Object.freeze(parseIceServers(env.ICE_SERVERS)),
+    turnUrls: Object.freeze(parseTurnUrls(env.TURN_URLS, turnSecret)),
+    turnSecret,
+    /** seconds a minted TURN credential stays valid */
+    turnTtl: Math.floor(num(env.TURN_TTL, 86400, 60)),
+    relay: bool(env.DEVICE_RELAY, !online),
+    /** relayed MB (1 MB = 1,048,576 bytes) per account and UTC day; 0 = no limit */
+    relayMbPerDay: num(env.DEVICE_RELAY_MB_PER_DAY, online ? 1024 : 0),
+    max: Math.floor(num(env.DEVICES_MAX, 20, 1)),
+    /** test knobs: the hub's ping period (2 missed pongs close a socket) and a socket ticket's life */
+    pingMs: Math.floor(num(env.DEVICES_PING_MS, 25_000, 20)),
+    ticketTtlMs: Math.floor(num(env.DEVICES_TICKET_TTL_MS, 60_000, 10)),
+  });
+}
+
 /**
  * @param {Record<string, string | undefined>} env
  */
@@ -225,6 +255,8 @@ export function loadConfig(env = process.env) {
       backoffMs: Object.freeze(backoffFrom(env.ACTIONS_BACKOFF_MS)),
       retryAfterCapMs: 3000,
     }),
+    /** Your devices: STUN/TURN for the links between an account's devices, the relay, devices per account */
+    devices: devicesFrom(env, online.enabled),
     appScheme: env.APP_SCHEME ?? 'hostcaster',
     /** optional; the Spotify integration in the client uses PKCE and only needs the public client id */
     spotifyClientId: env.SPOTIFY_CLIENT_ID ?? '',

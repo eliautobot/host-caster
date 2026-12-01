@@ -1,0 +1,62 @@
+/* Songs on the account's other devices, where every song list and the player show them (owner: UI builder).
+   Small on purpose: TrackList and the player chrome load it. */
+
+/* a song whose device is offline: dimmed, says so, does not start */
+.aw-track.is-offline .aw-track__main {
+  cursor: default;
+}
+.aw-track.is-offline .aw-track__lead,
+.aw-track.is-offline .aw-track__title,
+.aw-track.is-offline .aw-track__album,
+.aw-track.is-offline .aw-track__dur {
+  opacity: 0.45;
+}
+.aw-track.is-offline .aw-track__sub {
+  color: var(--text-3);
+}
+.aw-track__offline {
+  color: var(--text-2);
+  font-weight: var(--weight-medium);
+}
+
+/* "On <device name>" under the artist (Now Playing, player bar, mini player) */
+.aw-onremote {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text-2);
+}
+.aw-onremote svg {
+  flex: none;
+  width: 0.95em;
+  height: 0.95em;
+}
+.aw-onremote__dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+.aw-onremote.is-offline .aw-onremote__dot {
+  background: var(--text-3);
+}
+.aw-onremote__text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.aw-onremote--np {
+  margin-top: 6px;
+  padding: 3px 10px 3px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  background: color-mix(in srgb, var(--surface-3) 70%, transparent);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+.aw-onremote--bar {
+  font-size: var(--text-xs);
+}

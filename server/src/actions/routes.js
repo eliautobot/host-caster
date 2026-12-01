@@ -130,9 +130,11 @@ export async function actionRoutes(app) {
       const b = req.body ?? {};
       if (!VIAS.includes(b.via)) throw new HttpError(400, 'invalid_request', `via must be one of ${VIAS.join(', ')} (an AI app never confirms)`);
       if (b.via === 'auto') {
-        // "allowed without asking" (the listener's own Settings choice) is for level 2 only: never when others see it
+        // "allowed without asking" (the listener's own Settings choice) is for level 2 only: never when others see it,
+        // and only for what the listener asked in a call-in, call or chat: a proposal an AI app made needs a yes or a tap
         const current = getRow(app, user.id, id);
         if (current && current.level !== 2) throw new HttpError(400, 'invalid_request', 'Others will see this one, so it needs a yes or a tap');
+        if (current && current.origin === 'ai-app') throw new HttpError(400, 'invalid_request', 'An AI app asked for this one, so it needs a yes or a tap');
       }
       const { row, token } = confirmRow(app, user.id, id, { payloadHash: b.payloadHash, via: b.via, tokenTtlMs: caps.tokenTtlMs, perDay: caps.perDay });
       return token ? { token, action: toAction(app, row) } : { action: toAction(app, row) };

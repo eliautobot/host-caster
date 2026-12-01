@@ -10,6 +10,7 @@ import { resolveScreen, screens, type ScreenMatch } from '../screens';
 import { UpdateNotice } from '../update/UpdateNotice';
 import { CallLayer } from '../call/CallLayer';
 import { JoinQuestion } from '../account/JoinQuestion';
+import { DevicesLayer } from '../devices/DevicesLayer';
 import { Sidebar } from './Sidebar';
 import { TabBar } from './TabBar';
 import './layout.css';
@@ -107,6 +108,7 @@ export function AppShell() {
       <CallLayer />
       <UpdateNotice />
       <JoinQuestion />
+      <DevicesLayer />
       <Toaster />
     </div>
   );

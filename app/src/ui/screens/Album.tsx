@@ -10,12 +10,15 @@ import { CollectionHero } from '../library/CollectionHero';
 import { dialogs } from '../library/dialogs';
 import { addToQueue } from '../library/play';
 import { TrackList } from '../library/TrackList';
+import { useCopies } from '../library/copies';
 import type { ScreenProps } from '.';
 
 /** An album from your library (owner: player agent). */
 export default function Album({ params }: ScreenProps) {
-  const tracks = useLibrary((s) => s.tracks);
+  const library = useLibrary((s) => s.tracks);
   const ready = useLibrary((s) => s.ready);
+  // Your devices: a song here and on another device is listed once (this device's copy)
+  const { tracks, alsoOn } = useCopies(library);
   const album = useMemo(() => groupAlbums(tracks).find((a) => a.id === params.id), [tracks, params.id]);
   const [menu, setMenu] = useState(false);
   const moreBtn = useRef<HTMLButtonElement>(null);
@@ -64,7 +67,7 @@ export default function Album({ params }: ScreenProps) {
           </>
         }
       />
-      <TrackList tracks={album.tracks} numbered label={`Songs on ${album.title}`} from={`Album · ${album.title}`} />
+      <TrackList tracks={album.tracks} alsoOn={alsoOn} numbered label={`Songs on ${album.title}`} from={`Album · ${album.title}`} />
     </Page>
   );
 }

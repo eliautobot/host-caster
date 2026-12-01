@@ -1,0 +1,280 @@
+// Your devices: playing a song that is on another of the person's devices, and the links behind it.
+// remoteSongUrl(track) (resolveTrackUrl, case 'remote') checks the device is online and the link opens (so the player
+// gets a clear error early), then picks where the media element reads from: the desktop app's bridge
+// (app://host-caster/_remote/...), the Android app's bridge (/_hostcaster_remote_/<token>/...), the service worker
+// (/_hc_remote/... on the web), else a blob of the whole song downloaded first.
+// startLinks(ctx) runs the links once this device has the account key (devices index), stopLinks() at sign-out.
+import { DeviceOfflineError, PlaybackError } from '../player/errors';
+import type { PlayerState, Track } from '../types';
+import type { ArtFetcher } from './catalog';
+import { androidBridgeAvailable, androidRemoteUrl, startAndroidBridge } from './bridges/android';
+import { desktopBridgeAvailable, desktopRemoteUrl, startDesktopBridge } from './bridges/desktop';
+import { startSwBridge, swBridgeReady, swRemoteUrl } from './bridges/sw';
+import { currentLinks, setLinks, type LinkContext } from './link/context';
+import { LinkError, LinkManager, type LinkInfo } from './link/links';
+import { webrtcConnector } from './link/peer';
+import { BLOB_MAX_BYTES, abortRemoteBlobs, dropRemoteBlobs, fetchArt, handleRangeRequest, remoteSongBlobUrl, setBlobPins } from './receive';
+import { offlineText, remoteDeviceName, setRemoteLookup, unreachableText } from './remoteInfo';
+import { parseRemoteRef } from './remoteTracks';
+import { Server } from './serve';
+import type { DeviceHub, DevicesState } from './types';
+
+export type { LinkContext } from './link/context';
+
+let server: Server | undefined;
+let bridgeStops: (() => void)[] = [];
+
+/** Starts the links (answering other devices when this one shares) and the bridges. Again = restart. */
+export function startLinks(ctx: LinkContext): LinkManager {
+  stopLinks();
+  const approved = ctx.approved ? (id: string) => ctx.approved!(id) : undefined;
+  server = new Server({ sharing: () => ctx.sharing(), song: (id) => ctx.localSong(id), art: (a) => ctx.localArt(a), approved });
+  const links = new LinkManager({ hub: ctx.hub, sharing: () => ctx.sharing(), respond: server.respond, direct: webrtcConnector(), approved });
+  links.start();
+  server.onActive((n) => ctx.onStreams?.(n));
+  setLinks({ ctx, links });
+  setRemoteLookup({ name: (id) => ctx.deviceName(id), available: (id) => ctx.isOnline(id) || links.hasLink(id) });
+  const handle = (r: Parameters<typeof handleRangeRequest>[0], s: Parameters<typeof handleRangeRequest>[1], signal: AbortSignal) => handleRangeRequest(r, s, signal);
+  bridgeStops = [startDesktopBridge(handle), startAndroidBridge(handle), startSwBridge(handle)].filter((s): s is () => void => Boolean(s));
+  return links;
+}
+
+export function stopLinks(): void {
+  for (const stop of bridgeStops) stop();
+  bridgeStops = [];
+  currentLinks()?.links.stop();
+  setLinks(undefined);
+  setRemoteLookup(undefined);
+  dropRemoteBlobs();
+  server = undefined;
+}
+
+/** What wireLinks needs of the devices service (C1, core/devices/service.ts). */
+export interface LinkHost {
+  readonly state: DevicesState;
+  readonly hub: DeviceHub;
+  on(event: 'change', cb: (s: DevicesState) => void): () => void;
+  localSong(songId: string): Promise<Track | undefined>;
+  localArt(art: string): Promise<Blob | undefined>;
+  isOnline(deviceId: string): boolean;
+  deviceName(deviceId: string): string | undefined;
+  setArtFetcher(fn: ArtFetcher | undefined): void;
+  setActiveStreams(n: number): void;
+}
+
+/** this device shares right now: it has the key, its sharing switch is on and it is a desktop or Android app */
+export const sharingIn = (s: DevicesState): boolean => s.phase === 'ready' && Boolean(s.me?.serves) && s.canServe;
+
+/**
+ * `deviceId` is an approved device of the account in `s` (the list the server gave last). A list that is not loaded
+ * yet (empty) says yes: the server still refuses signals from devices it does not know.
+ */
+export const approvedIn = (s: DevicesState, deviceId: string): boolean =>
+  s.devices.length === 0 || s.devices.some((d) => d.id === deviceId && d.status === 'approved');
+
+/** the ids of the approved devices, to see when the list changed */
+const approvedKey = (s: DevicesState): string =>
+  s.devices
+    .filter((d) => d.status === 'approved')
+    .map((d) => d.id)
+    .sort()
+    .join(',');
+
+/**
+ * Runs the links while this device has the account key (phase 'ready'): starts them, gives the catalog code its cover
+ * fetcher, reports songs being sent, and closes serving links when sharing goes off. Returns the unsubscribe.
+ */
+export function wireLinks(host: LinkHost): () => void {
+  let running = false;
+  let sharing = false;
+  let peers = '';
+  const away = watchAway(host);
+  const sync = (s: DevicesState) => {
+    const ready = s.phase === 'ready' && Boolean(s.me);
+    if (ready && !running) {
+      running = true;
+      peers = approvedKey(s);
+      startLinks({
+        hub: host.hub,
+        sharing: () => sharingIn(host.state),
+        approved: (id) => approvedIn(host.state, id),
+        localSong: (id) => host.localSong(id),
+        localArt: (a) => host.localArt(a),
+        deviceName: (id) => host.deviceName(id),
+        isOnline: (id) => host.isOnline(id),
+        onStreams: (n) => host.setActiveStreams(n),
+      });
+      host.setArtFetcher((id, art) => fetchArt(id, art));
+    } else if (!ready && running) {
+      running = false;
+      host.setArtFetcher(undefined);
+      stopLinks();
+      host.setActiveStreams(0);
+    }
+    const now = sharingIn(s);
+    if (running && sharing && !now) sharingChanged();
+    sharing = now;
+    // a device was removed or denied (the hub's 'devices' event, then the service's refresh): its links close
+    const key = approvedKey(s);
+    if (running && key !== peers) currentLinks()?.links.peersChanged();
+    peers = key;
+  };
+  sync(host.state);
+  const off = host.on('change', sync);
+  return () => {
+    off();
+    away();
+    if (running) stopLinks();
+    running = false;
+  };
+}
+
+/** a device must be gone this long (no presence, no open link) before its songs leave the queue: a server restart or
+ * a reconnecting socket is not "offline" */
+export const AWAY_MS = 20_000;
+const AWAY_CHECK_MS = 5_000;
+
+/**
+ * Songs of a device that went away leave what plays next (one note), so the player and the hosts' next break never
+ * count on them; a station builds them back in when the device is online again (radio/queue.ts).
+ */
+export function watchAway(
+  host: Pick<LinkHost, 'state' | 'isOnline'>,
+  opts: { leaveOut?: (deviceId: string, reason: string) => void; back?: (deviceId: string) => void; now?: () => number } = {},
+): () => void {
+  const since = new Map<string, number>();
+  const left = new Set<string>();
+  const now = opts.now ?? Date.now;
+  const leaveOut = opts.leaveOut ?? ((deviceId: string, reason: string) => void leaveOutDevice(deviceId, reason));
+  const back = opts.back ?? (() => void stationBack());
+  const check = () => {
+    const s = host.state;
+    if (s.phase !== 'ready') return;
+    const t = now();
+    for (const d of s.devices) {
+      if (d.id === s.me?.id) continue;
+      if (host.isOnline(d.id) || currentLinks()?.links.hasLink(d.id)) {
+        since.delete(d.id);
+        // its songs left the queue while it was gone: the station takes them back
+        if (left.delete(d.id)) back(d.id);
+        continue;
+      }
+      const from = since.get(d.id) ?? t;
+      since.set(d.id, from);
+      if (t - from >= AWAY_MS && !left.has(d.id)) {
+        left.add(d.id);
+        leaveOut(d.id, `${d.name} is offline`);
+      }
+    }
+  };
+  const timer = setInterval(check, AWAY_CHECK_MS);
+  return () => clearInterval(timer);
+}
+
+async function stationBack(): Promise<void> {
+  const { radio } = await import('../radio');
+  await radio.refreshQueue().catch(() => undefined);
+}
+
+async function leaveOutDevice(deviceId: string, reason: string): Promise<void> {
+  const { player } = await import('../player');
+  player.leaveOut((t) => t.source === 'remote' && parseRemoteRef(t.ref)?.deviceId === deviceId, reason);
+}
+
+/** this device's sharing switch changed: serving links close when it went off */
+export function sharingChanged(): void {
+  currentLinks()?.links.sharingChanged();
+}
+
+/** songs being sent to other devices right now */
+export function activeStreams(): number {
+  return server?.active ?? 0;
+}
+
+/** The media element's URL for a remote song. Throws a PlaybackError ('failed') with words people understand. */
+export async function remoteSongUrl(track: Track): Promise<string> {
+  const ref = parseRemoteRef(track.ref);
+  if (!ref) throw new PlaybackError(`"${track.title}" is not on one of your devices`, 'failed');
+  const cur = currentLinks();
+  if (!cur) throw new PlaybackError(`Connect this device in Settings, Your devices, to play music from ${remoteDeviceName(track.ref)}`, 'failed');
+  const { ctx, links } = cur;
+  if (!ctx.isOnline(ref.deviceId) && !links.hasLink(ref.deviceId)) throw new DeviceOfflineError(offlineText(track.ref));
+  try {
+    await links.ensure(ref.deviceId);
+  } catch (err) {
+    const code = err instanceof LinkError ? err.code : 'unreachable';
+    if (code === 'offline') throw new DeviceOfflineError(offlineText(track.ref));
+    if (code === 'not_sharing') throw new PlaybackError(`${remoteDeviceName(track.ref)} is not sharing its music right now`, 'failed');
+    throw new PlaybackError(unreachableText(track.ref), 'failed');
+  }
+  if (desktopBridgeAvailable()) return desktopRemoteUrl(ref.deviceId, ref.songId);
+  if (androidBridgeAvailable()) return androidRemoteUrl(ref.deviceId, ref.songId);
+  if (await swBridgeReady()) return swRemoteUrl(ref.deviceId, ref.songId);
+  await watchPlayer();
+  try {
+    return await remoteSongBlobUrl(track.ref);
+  } catch (err) {
+    const code = (err as { code?: unknown }).code;
+    if (code === 'offline') throw new DeviceOfflineError(offlineText(track.ref));
+    if (code === 'aborted') throw new PlaybackError(`"${track.title}" stopped loading`, 'failed');
+    if (code === 'too_big')
+      throw new PlaybackError(
+        `"${track.title}" is too big to play in this browser (over ${Math.round(BLOB_MAX_BYTES / (1024 * 1024))} MB). The Host-Caster app plays it, or open Host-Caster at its https address.`,
+        'failed',
+      );
+    throw new PlaybackError(code === 'not_found' ? `"${track.title}" is not on ${remoteDeviceName(track.ref)} any more` : unreachableText(track.ref), 'failed');
+  }
+}
+
+/** remote songs the decks hold: [the current one, the one before it (still fading out)] */
+let deckRefs: (string | undefined)[] = [];
+let watching: Promise<void> | undefined;
+
+/**
+ * The whole-song fallback follows the player: a download for a song the player moved away from stops (only the
+ * current song and the one after it may load), and the songs loaded in a deck are never revoked to make room.
+ */
+function watchPlayer(): Promise<void> {
+  watching ??= import('../player')
+    .then(({ player }) => {
+      setBlobPins(deckSongs);
+      player.on('state', followPlayer);
+      followPlayer(player.state);
+    })
+    .catch(() => undefined);
+  return watching;
+}
+
+/** @internal the remote songs the decks hold (tests) */
+export const deckSongs = (): string[] => deckRefs.filter((r): r is string => Boolean(r));
+
+/** @internal exported for the tests */
+export function followPlayer(s: Pick<PlayerState, 'track' | 'queue' | 'index'>): void {
+  const cur = s.track?.source === 'remote' ? s.track.ref : undefined;
+  if (cur !== deckRefs[0]) deckRefs = [cur, deckRefs[0]];
+  const next = s.queue[s.index + 1];
+  const wanted = new Set([cur, next?.source === 'remote' ? next.ref : undefined]);
+  abortRemoteBlobs((ref) => wanted.has(ref));
+}
+
+/** Every link, for the debug hooks and the e2e (transport direct|relay, bytes, active requests). */
+export function linkStats(): LinkInfo[] {
+  return currentLinks()?.links.stats() ?? [];
+}
+
+/** Debug: every new link goes through the server relay (true) or tries direct first again (false). */
+export function forceRelay(on: boolean): void {
+  currentLinks()?.links.forceRelay(on);
+}
+
+// e2e hooks (debug builds only): window.__hostcaster.devices.{linkStats, forceRelay, activeStreams}
+if (typeof window !== 'undefined' && import.meta.env.VITE_HOSTCASTER_DEBUG === '1') {
+  const w = window as unknown as { __hostcaster?: Record<string, unknown> };
+  const g = (w.__hostcaster ??= {});
+  g.devices = Object.assign((g.devices as object | undefined) ?? {}, {
+    linkStats,
+    forceRelay,
+    activeStreams,
+    relayForced: () => currentLinks()?.links.relayForced ?? false,
+  });
+}

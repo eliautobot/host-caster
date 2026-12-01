@@ -26,8 +26,10 @@ export interface SyncBase {
   settingsAt?: number;
   /** tombstones as last seen on the server */
   deleted: Record<string, number>;
-  /** hash of the doc last pushed or pulled */
+  /** hash of the doc last pushed or pulled (as this device keeps it: playlist names opened, or locked) */
   hash?: string;
+  /** locked lists: the Your devices key id the server's playlist names were sealed with by this device (undefined: plain) */
+  sealedWith?: string;
 }
 
 const TOMBSTONE_TTL = 90 * 24 * 3600_000;
@@ -87,12 +89,19 @@ function mergeTombstones(...lists: (Record<string, number> | undefined)[]): Reco
 }
 
 /**
- * Both sides hold the record: the newer edit wins, but a starter record nobody edited never beats an edited one (a new
- * device seeds the starter hosts and station "now", later than the edits made on the first device).
+ * Both sides hold the record: a starter record nobody edited never beats an edited one (a new device seeds the starter
+ * hosts and station "now", later than the edits made on the first device). Else, when only one side changed it since
+ * this device last synced (`synced` = its stamp then), that side's edit wins whatever the clocks say: a device whose
+ * clock runs a few seconds behind never loses an edit to the copy it started from. Both changed: the newer edit wins.
  */
-function pickEdited<T extends Rec>(l: T, r: T): T {
+function pickEdited<T extends Rec>(l: T, r: T, synced?: number): T {
   const lSeed = isUntouchedSeed(l);
   if (lSeed !== isUntouchedSeed(r)) return lSeed ? r : l;
+  if (synced !== undefined) {
+    const localSame = at(l) === synced;
+    const remoteSame = at(r) === synced;
+    if (localSame !== remoteSame) return localSame ? r : l;
+  }
   return at(l) > at(r) ? l : r;
 }
 
@@ -118,7 +127,7 @@ function mergeCollection<T extends Rec>(
     const r = R.get(id);
     const dead = tombs[`${c}:${id}`];
     let keep: T | undefined;
-    if (l && r) keep = join ? pickJoined(l, r, join) : pickEdited(l, r);
+    if (l && r) keep = join ? pickJoined(l, r, join) : pickEdited(l, r, base?.[id]);
     else if (l && join) {
       // a device joining an account that already has a doc: its untouched starter records stay out (the account
       // either never had them or deleted them, maybe longer ago than tombstones live), and so does anything the

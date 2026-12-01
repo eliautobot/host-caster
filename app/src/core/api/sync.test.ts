@@ -12,16 +12,25 @@ interface FakeServer {
   secrets: Map<string, string>;
   puts: number;
   conflicts: number;
+  /** GET /api/sync calls */
+  gets: number;
+  /** set: a GET answers what the server held when it came, once this resolves (a round that read before a change) */
+  hold?: Promise<void>;
 }
 
 function installServer(): FakeServer {
-  const s: FakeServer = { rev: 0, doc: null, secrets: new Map(), puts: 0, conflicts: 0 };
+  const s: FakeServer = { rev: 0, doc: null, secrets: new Map(), puts: 0, conflicts: 0, gets: 0 };
   vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
     const path = new URL(url, 'http://x').pathname;
     const method = init.method ?? 'GET';
     const body = init.body ? JSON.parse(String(init.body)) : undefined;
     const json = (status: number, b: unknown) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
-    if (path === '/api/sync' && method === 'GET') return json(200, { rev: s.rev, doc: s.doc });
+    if (path === '/api/sync' && method === 'GET') {
+      s.gets++;
+      const now = { rev: s.rev, doc: structuredClone(s.doc) };
+      if (s.hold) await s.hold;
+      return json(200, now);
+    }
     if (path === '/api/sync' && method === 'PUT') {
       if (body.rev !== s.rev) {
         s.conflicts++;
@@ -136,6 +145,58 @@ describe('sync engine', () => {
     await sync.start();
     expect((await listHosts()).map((h) => h.id)).not.toContain(SEED_IDS.jules);
     expect(server.doc!.hosts.some((h) => h.id === SEED_IDS.jules)).toBe(false);
+  });
+
+  it('a nudge (another device stored something) pulls its change soon, without focus or the 5-minute round', async () => {
+    await sync.start();
+    const maya = server.doc!.hosts.find((h) => h.id === SEED_IDS.maya)!;
+    server.doc = { ...server.doc!, hosts: server.doc!.hosts.map((h) => (h.id === maya.id ? { ...h, name: 'Maya Nudged', updatedAt: Date.now() + 1000 } : h)) };
+    server.rev++;
+    sync.nudged();
+    await vi.waitFor(async () => expect((await getHost(SEED_IDS.maya))?.name).toBe('Maya Nudged'), { timeout: 3000, interval: 50 });
+    // it took the change and had nothing of its own to send back
+    expect(server.puts).toBe(1);
+  });
+
+  it('nudges close together make one pull, and pulls for nudges are at least 3 s apart', async () => {
+    await sync.start();
+    const before = server.gets;
+    for (let i = 0; i < 5; i++) sync.nudged();
+    await vi.waitFor(() => expect(server.gets).toBe(before + 1), { timeout: 2000, interval: 20 });
+    const firstAt = Date.now();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(server.gets).toBe(before + 1);
+    sync.nudged();
+    sync.nudged();
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(server.gets, 'not before the gap').toBe(before + 1);
+    await vi.waitFor(() => expect(server.gets).toBe(before + 2), { timeout: 3000, interval: 20 });
+    expect(Date.now() - firstAt).toBeGreaterThanOrEqual(2500);
+  });
+
+  it('a nudge while a round runs (that round read the server before the change) pulls again after it', async () => {
+    await sync.start();
+    let release!: () => void;
+    server.hold = new Promise<void>((r) => (release = r));
+    const round = sync.syncNow();
+    await vi.waitFor(() => expect(server.hold && server.gets).toBeGreaterThan(1), { timeout: 2000, interval: 10 });
+    // the running round got the old doc; meanwhile another device stores a change and the nudge comes
+    const maya = server.doc!.hosts.find((h) => h.id === SEED_IDS.maya)!;
+    server.doc = { ...server.doc!, hosts: server.doc!.hosts.map((h) => (h.id === maya.id ? { ...h, name: 'Maya Later', updatedAt: Date.now() + 1000 } : h)) };
+    server.rev++;
+    sync.nudged();
+    await new Promise((r) => setTimeout(r, 600));
+    server.hold = undefined;
+    release();
+    await round;
+    await vi.waitFor(async () => expect((await getHost(SEED_IDS.maya))?.name).toBe('Maya Later'), { timeout: 5000, interval: 50 });
+  });
+
+  it('signed out: a nudge does nothing', async () => {
+    api.configure({ session: undefined });
+    sync.nudged();
+    await new Promise((r) => setTimeout(r, 600));
+    expect(server.gets).toBe(0);
   });
 
   it('signed out = local only: start does nothing', async () => {

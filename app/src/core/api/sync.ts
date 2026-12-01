@@ -1,10 +1,13 @@
 // Sync engine (owner: server agent). Signed in: pull on start, debounced push of the user doc on every local change,
-// pull again on focus and every few minutes; 409 = someone else pushed first -> pull, three-way merge, push again.
+// pull again on focus, every few minutes and when the server says another device stored something (`sync.nudged`, from
+// the Your devices hub); 409 = someone else pushed first -> pull, three-way merge, push again.
 // API keys never travel in the doc: they go to the server's secrets and the doc carries secretRef.
 // Songs, playlist lists and unplayable marks sync as their own records after the doc (./syncItems.ts).
 // Every device knows which account its data belongs to (core/db/account.ts): another account's data is removed before
 // a round, never merged; data that never belonged to an account joins once (the person is asked when it would add
 // their own work to an account that already has data).
+// Locked lists (./syncLock.ts): while this device holds the Your devices key, playlist names go up sealed; without it,
+// a sealed playlist keeps this device's own copy of its name here and goes back to the server as the server had it.
 import { liveQuery, type Subscription } from 'dexie';
 import { clearAccountData, dataOwner, setDataOwner } from '../db/account';
 import { db } from '../db/db';
@@ -17,6 +20,7 @@ import { api, ApiError, isOffline, request } from './client';
 import { isSyncedTrack } from './itemMerge';
 import { COLLECTIONS, docHash, isDestructiveJoin, localTombstones, mergeDocs, planJoin, stampsOf, type JoinAdds, type JoinMode, type SyncBase } from './merge';
 import { resetItemState, syncItemsRound, watchItemChanges } from './syncItems';
+import { keepSeals, onSyncKeysChanged, syncKeys, unlockRows, viewDoc, wireDoc, type SyncKeys } from './syncLock';
 
 const BASE_KEY = 'sync:base';
 const KEYS_KEY = 'sync:secret-hashes';
@@ -25,6 +29,10 @@ const JOIN_KEY = 'sync:join';
 const SESSION_KEY = 'api:session';
 const PUSH_DELAY = 2000;
 const PULL_EVERY = 5 * 60_000;
+/** another device stored synced data (Your devices hub {t:'sync'}): pull after this, so its doc and songs both landed */
+const NUDGE_DELAY = 400;
+/** pulls for nudges at most this often (two devices whose merges kept differing could never ping-pong faster) */
+const NUDGE_GAP = 3000;
 
 /** Settings fields that follow the account; the rest (serverUrl) stays on this device. */
 const SYNCED_SETTINGS = ['theme', 'activeStationId', 'connections', 'onboarded', 'createdAt', 'updatedAt'] as const;
@@ -47,6 +55,8 @@ export interface SyncState {
   /** songs the account had no room for in the last round (they stay on this device), and its limit */
   songsRefused?: number;
   songsMax?: number;
+  /** playlists and songs locked with the Your devices key that this device cannot open (it shows the Locked note) */
+  locked?: number;
 }
 
 const events = createEmitter<{ state: SyncState; notice: SyncNotice }>();
@@ -144,7 +154,9 @@ async function applyLocal(merged: SyncDoc, local: SyncDoc): Promise<void> {
       const keep = new Set(mergedRecs.map((r) => r.id));
       const gone = [...localById.keys()].filter((id) => !keep.has(id));
       if (gone.length) await table.bulkDelete(gone);
-      const changed = mergedRecs.filter((r) => localById.get(r.id)?.updatedAt !== r.updatedAt || !localById.has(r.id));
+      // a playlist locked (or opened) on the server since keeps its time: the seal decides too
+      const sealOf = (r: object | undefined) => (c === 'playlists' ? (r as { nameSealed?: string } | undefined)?.nameSealed : undefined);
+      const changed = mergedRecs.filter((r) => localById.get(r.id)?.updatedAt !== r.updatedAt || !localById.has(r.id) || sealOf(localById.get(r.id)) !== sealOf(r));
       if (!changed.length) continue;
       const existing = new Map((await table.bulkGet(changed.map((r) => r.id))).filter(Boolean).map((r) => [r!.id, r!]));
       const rows = changed.map((r) => {
@@ -173,7 +185,7 @@ const baseFor = async (userId: string): Promise<SyncBase | undefined> => {
   return b && b.userId === userId ? b : undefined;
 };
 
-async function saveBase(userId: string, rev: number, doc: SyncDoc): Promise<void> {
+async function saveBase(userId: string, rev: number, doc: SyncDoc, sealedWith?: string): Promise<void> {
   const base: SyncBase = {
     userId,
     rev,
@@ -182,6 +194,7 @@ async function saveBase(userId: string, rev: number, doc: SyncDoc): Promise<void
     settingsAt: doc.settings?.updatedAt,
     deleted: doc.deleted ?? {},
     hash: docHash(doc),
+    ...(sealedWith ? { sealedWith } : {}),
   };
   await kvSet(BASE_KEY, base);
   // this device's data now belongs to the account (and a finished join needs no answer any more)
@@ -191,6 +204,8 @@ async function saveBase(userId: string, rev: number, doc: SyncDoc): Promise<void
 
 let running: Promise<void> | undefined;
 let again = false;
+/** a round asked for while one ran wanted a pull (focus, a nudge): the next one pulls */
+let againPull = false;
 let applying = false;
 
 /** One full round: the doc, then songs, playlist lists and unplayable marks. */
@@ -199,11 +214,26 @@ async function cycle(forcePull: boolean): Promise<void> {
   if (!userId || !api.available) return;
   // a round while the question waits keeps it on screen (nothing of this device goes anywhere before the answer)
   setState({ status: state.status === 'choice' ? 'choice' : 'syncing', error: undefined });
-  const rev = await docRound(userId, forcePull);
+  // locked lists: K(sync) while this device holds the Your devices key
+  const keys = await syncKeys();
+  const rev = await docRound(userId, forcePull, keys);
   // waiting for the person's answer: nothing of this device goes to the account meanwhile, songs included
   if (rev === undefined) return;
-  const items = await syncItemsRound(userId);
-  setState({ status: 'idle', join: undefined, lastSyncedAt: Date.now(), rev, songsRefused: items?.refused || undefined, songsMax: items?.max });
+  const items = await syncItemsRound(userId, keys);
+  const locked = (await db.playlists.filter((p) => Boolean(p.nameSealed)).count()) + (items?.locked ?? 0);
+  setState({ status: 'idle', join: undefined, lastSyncedAt: Date.now(), rev, songsRefused: items?.refused || undefined, songsMax: items?.max, locked: locked || undefined });
+}
+
+/** Playlists this device kept locked and can open now that it holds the key: their names in plain here. */
+async function unlockLocal(keys: SyncKeys): Promise<void> {
+  const opened = await unlockRows(await db.playlists.filter((p) => Boolean(p.nameSealed)).toArray(), keys);
+  if (!opened.length) return;
+  applying = true;
+  try {
+    for (const p of opened) await db.playlists.update(p.id, { name: p.name, description: p.description, remoteKey: p.remoteKey, nameSealed: undefined });
+  } finally {
+    applying = false;
+  }
 }
 
 /** Removes this device's account data (another account's, or the person chose to keep only their account). */
@@ -228,9 +258,10 @@ async function joinChoice(userId: string): Promise<JoinChoice | undefined> {
  * The doc: push local changes; on conflict (or when asked) pull, merge, apply, push. Returns the server rev, or
  * undefined while the person decides whether this device's data joins the account.
  */
-async function docRound(userId: string, forcePull: boolean): Promise<number | undefined> {
+async function docRound(userId: string, forcePull: boolean, keys?: SyncKeys): Promise<number | undefined> {
   let pull = forcePull;
   let join: JoinMode | undefined;
+  if (keys) await unlockLocal(keys);
   for (let attempt = 0; attempt < 4; attempt++) {
     // data of another account never goes into this one: it leaves this device first (that account keeps it)
     const owner = await dataOwner();
@@ -242,24 +273,27 @@ async function docRound(userId: string, forcePull: boolean): Promise<number | un
       events.emit('notice', 'other-account');
     }
     const base = await baseFor(userId);
-    let { doc: local, keys } = await readLocalDoc();
+    let { doc: local, keys: apiKeys } = await readLocalDoc();
     if (!base) pull = true;
+    // the key came or went since the last round: the server's playlists are read again (opened, or kept locked)
+    const lockChanged = keys?.keyId !== base?.sealedWith;
+    if (lockChanged) pull = true;
 
     let remote: { rev: number; doc: SyncDoc | null } | undefined;
     if (pull) remote = await request<{ rev: number; doc: SyncDoc | null }>('GET', '/api/sync');
-    if (remote && base && remote.rev === base.rev) remote = undefined; // nothing new on the server
+    if (remote && base && remote.rev === base.rev && !lockChanged) remote = undefined; // nothing new on the server
     // a doc from an older app may still give hosts the built-in brain: they get none (and the clean doc is pushed back)
-    const remoteDoc = remote?.doc ? migrateDocBrains(remote.doc) : null;
-    const joining = !base && remoteDoc !== null;
+    const rawDoc = remote?.doc ? migrateDocBrains(remote.doc) : null;
+    const joining = !base && rawDoc !== null;
 
     // data that never belonged to an account meets an account with data: ask once when it holds the person's own work
     if (joining && !owner && !join) {
       const choice = await joinChoice(userId);
       if (choice === 'account') {
         await clearForAccount();
-        ({ doc: local, keys } = await readLocalDoc());
+        ({ doc: local, keys: apiKeys } = await readLocalDoc());
       } else if (!choice) {
-        const plan = planJoin(local, remoteDoc, await countSyncedSongs());
+        const plan = planJoin(local, rawDoc, await countSyncedSongs());
         if (plan.kind === 'ask') {
           setState({ status: 'choice', join: plan.adds });
           return undefined;
@@ -267,13 +301,15 @@ async function docRound(userId: string, forcePull: boolean): Promise<number | un
       }
     }
 
-    let target = remote
-      ? mergeDocs(base, local, remoteDoc, Date.now(), { join })
-      : { ...local, deleted: { ...(base?.deleted ?? {}), ...localTombstones(base, local) } };
+    // the account's doc as this device keeps it: playlist names opened with the key, or locked with its own copy
+    const view = rawDoc ? await viewDoc(rawDoc, local, keys) : undefined;
+    const remoteDoc = view?.doc ?? null;
+    const merged = (j: JoinMode | undefined) => (remoteDoc ? keepSeals(mergeDocs(base, local, remoteDoc, Date.now(), { join: j }), remoteDoc) : mergeDocs(base, local, null, Date.now(), { join: j }));
+    let target = remote ? merged(join) : { ...local, deleted: { ...(base?.deleted ?? {}), ...localTombstones(base, local) } };
     // last line of defence: a join never replaces most of an account (its records all stay; new ones still join)
-    if (joining && join !== 'account' && join !== 'add-new' && isDestructiveJoin(remoteDoc, target)) {
+    if (joining && join !== 'account' && join !== 'add-new' && isDestructiveJoin(remoteDoc!, target)) {
       join = 'add-new';
-      target = mergeDocs(base, local, remoteDoc, Date.now(), { join });
+      target = merged(join);
       events.emit('notice', 'kept-account');
     }
     const rev = remote?.rev ?? base?.rev ?? 0;
@@ -286,16 +322,17 @@ async function docRound(userId: string, forcePull: boolean): Promise<number | un
         applying = false;
       }
     }
-    await uploadKeys(keys, target);
+    await uploadKeys(apiKeys, target);
     const hash = docHash(target);
-    const serverHas = remote ? remote.doc && docHash(remote.doc) === hash : base?.hash === hash;
+    // with the key, a playlist the server holds in plain (or sealed with an older key) goes up sealed
+    const serverHas = !view?.sealDue && (remote ? remoteDoc && docHash(remoteDoc) === hash : base?.hash === hash);
     if (serverHas) {
-      await saveBase(userId, rev, target);
+      await saveBase(userId, rev, target, keys?.keyId);
       return rev;
     }
     try {
-      const res = await request<{ rev: number }>('PUT', '/api/sync', { rev, doc: target, ...(joining ? { join: true } : {}) });
-      await saveBase(userId, res.rev, target);
+      const res = await request<{ rev: number }>('PUT', '/api/sync', { rev, doc: await wireDoc(target, keys), ...(joining ? { join: true } : {}) });
+      await saveBase(userId, res.rev, target, keys?.keyId);
       return res.rev;
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -315,7 +352,9 @@ async function docRound(userId: string, forcePull: boolean): Promise<number | un
 
 function run(forcePull: boolean): Promise<void> {
   if (running) {
+    // the running round may have read the server before this change: one more round after it, pulling if asked
     again = true;
+    againPull ||= forcePull;
     return running;
   }
   running = cycle(forcePull)
@@ -327,8 +366,10 @@ function run(forcePull: boolean): Promise<void> {
     .finally(() => {
       running = undefined;
       if (again) {
+        const pull = againPull;
         again = false;
-        schedule();
+        againPull = false;
+        schedule(PUSH_DELAY, pull);
       }
     });
   return running;
@@ -338,12 +379,22 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 let pullTimer: ReturnType<typeof setInterval> | undefined;
 let watch: Subscription | undefined;
 let unwatchItems: (() => void) | undefined;
+let unwatchKeys: (() => void) | undefined;
 let lastFingerprint = '';
+let pendingPull = false;
+/** when the pull for the latest nudge runs (or ran) */
+let nudgeAt = 0;
 
-function schedule(delay = PUSH_DELAY): void {
+/** A round in `delay` ms (a later call moves it); `pull` = it reads the server's doc even with nothing to push. */
+function schedule(delay = PUSH_DELAY, pull = false): void {
   if (state.status === 'off') return;
+  pendingPull ||= pull;
   clearTimeout(timer);
-  timer = setTimeout(() => void run(false), delay);
+  timer = setTimeout(() => {
+    const p = pendingPull;
+    pendingPull = false;
+    void run(p);
+  }, delay);
 }
 
 const onFocus = () => {
@@ -388,6 +439,8 @@ export const sync = {
     unwatchItems ??= watchItemChanges(() => {
       if (!applying) schedule();
     });
+    // this device got the Your devices key (or lost it): open, lock or seal the lists soon
+    unwatchKeys ??= onSyncKeysChanged(() => schedule(500));
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onFocus);
     offWindow ??= desktop?.onWindowState((s) => {
       if (s.focused) void run(true);
@@ -402,12 +455,16 @@ export const sync = {
    */
   async stop(keepBase = false): Promise<void> {
     clearTimeout(timer);
+    pendingPull = false;
+    nudgeAt = 0;
     clearInterval(pullTimer);
     pullTimer = undefined;
     watch?.unsubscribe();
     watch = undefined;
     unwatchItems?.();
     unwatchItems = undefined;
+    unwatchKeys?.();
+    unwatchKeys = undefined;
     lastFingerprint = '';
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onFocus);
     offWindow?.();
@@ -420,7 +477,7 @@ export const sync = {
       await resetItemState();
       await setDataOwner(undefined);
     }
-    setState({ status: 'off', join: undefined, rev: undefined, lastSyncedAt: undefined, error: undefined, songsRefused: undefined, songsMax: undefined });
+    setState({ status: 'off', join: undefined, rev: undefined, lastSyncedAt: undefined, error: undefined, songsRefused: undefined, songsMax: undefined, locked: undefined });
   },
 
   /**
@@ -458,6 +515,20 @@ export const sync = {
   /** Pull + push right now. */
   syncNow(): Promise<void> {
     return run(true);
+  },
+
+  /**
+   * Another device of the account stored synced data (the server says so on the Your devices hub, {t:'sync'}): pull
+   * soon instead of at the next focus or 5-minute round. Nudges close together make one pull, at most one per
+   * NUDGE_GAP.
+   */
+  nudged(): void {
+    if (state.status === 'off' || !api.session) return;
+    const now = Date.now();
+    // the pull for an earlier nudge is still to come: it takes this one too
+    if (nudgeAt > now) return;
+    nudgeAt = Math.max(now + NUDGE_DELAY, nudgeAt + NUDGE_GAP);
+    schedule(nudgeAt - now, true);
   },
 
   /** Low-level calls, kept for callers that want them. */

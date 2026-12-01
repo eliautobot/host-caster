@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Download, HardDrive, KeyRound, Monitor, RefreshCw } from 'lucide-react';
-import { desktop, desktopOsName, helperFetch } from '@/core/native';
-import { checkForDesktopUpdate, setDesktopSettings, snoozeDesktopUpdate, useDesktop } from '@/state/desktop';
+import { AppWindow, Download, HardDrive, KeyRound, Monitor, RefreshCw } from 'lucide-react';
+import { desktop, desktopOsName, helperFetch, type DesktopTraySettings } from '@/core/native';
+import { checkForDesktopUpdate, loadDesktopTray, setDesktopSettings, setDesktopTray, snoozeDesktopUpdate, useDesktop } from '@/state/desktop';
 import { navigate } from '@/state/router';
 import { Button, Toggle, toast } from '../../components';
 import { ChatGPTMark } from '../../radio/settings/chatgpt/ChatGPTMark';
@@ -33,7 +33,76 @@ function useHelperUp(): boolean | undefined {
   return up;
 }
 
-/** Settings -> Desktop app (desktop app only): updates, the ChatGPT plan on this computer, local AI. */
+/**
+ * "Keep running in the tray when I close the window" (default on) and "Open Host-Caster when I sign in to this
+ * computer" (default off). While it runs, also in the tray, music keeps playing and the person's other devices can
+ * play this computer's music.
+ */
+function TrayCard() {
+  const tray = useDesktop((s) => s.tray);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void loadDesktopTray();
+  }, []);
+  if (!desktop?.tray) return null;
+  const mac = desktop.platform === 'darwin';
+  const where = mac ? 'menu bar' : 'tray';
+  const noTray = tray ? !tray.trayAvailable : false;
+
+  const change = async (patch: Partial<Pick<DesktopTraySettings, 'keepInTray' | 'openAtLogin'>>) => {
+    setBusy(true);
+    try {
+      await setDesktopTray(patch);
+    } catch (err) {
+      toast.error('Could not change that', err instanceof Error ? err.message : undefined);
+      await loadDesktopTray();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <SectionCard
+      icon={AppWindow}
+      tone="neutral"
+      title="Keep Host-Caster running"
+      status={`While Host-Caster runs, also in the ${where}, your music keeps playing and your other devices can play this computer's music.`}
+    >
+      <Toggle
+        label={`Keep running in the ${where} when I close the window`}
+        description={
+          noTray
+            ? 'This desktop shows no tray icons, so closing the window quits Host-Caster.'
+            : mac
+              ? 'The menu bar icon opens it again. Off: it stays in the Dock until you quit.'
+              : 'Closing the window hides it. Open it again from the tray icon; Quit there closes Host-Caster.'
+        }
+        checked={noTray ? false : (tray?.keepInTray ?? true)}
+        disabled={!tray || noTray || busy}
+        onChange={(keepInTray) => void change({ keepInTray })}
+      />
+      {noTray && <Hint>On GNOME, the AppIndicator extension adds tray icons. Then this switch works.</Hint>}
+      {tray?.openAtLoginAvailable !== false && (
+        <Toggle
+          label="Open Host-Caster when I sign in to this computer"
+          description={
+            noTray || (tray && !tray.keepInTray && !mac)
+              ? 'It starts minimized, ready to play and to share your music.'
+              : `It starts in the ${where}, ready to play and to share your music.`
+          }
+          checked={tray?.openAtLogin ?? false}
+          disabled={!tray || busy}
+          onChange={(openAtLogin) => void change({ openAtLogin })}
+        />
+      )}
+      {tray?.openAtLogin && tray.openAtLoginNeedsApproval && (
+        <Hint>Allow Host-Caster in System Settings, General, Login Items. Until then it does not open by itself.</Hint>
+      )}
+    </SectionCard>
+  );
+}
+
+/** Settings -> Desktop app (desktop app only): updates, running in the tray, the ChatGPT plan on this computer, local AI. */
 export default function DesktopSettings() {
   const settings = useDesktop((s) => s.settings);
   const update = useDesktop((s) => s.update);
@@ -103,6 +172,8 @@ export default function DesktopSettings() {
           onChange={(checkUpdates) => void setDesktopSettings({ checkUpdates })}
         />
       </SectionCard>
+
+      <TrayCard />
 
       <SectionCard
         icon={KeyRound}

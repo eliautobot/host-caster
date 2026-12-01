@@ -15,6 +15,8 @@ import { skippedNotice, standInNotice } from './notice';
 import { deviceStandIn, loadLineup, prepareBreak, warmUpBrains, type PreparedBreak } from './prepare';
 import { speak } from '../voice/voice';
 import { extendQueue, stationQueue } from './queue';
+import { StationDevices } from './devicesBack';
+import { DeviceOfflineError } from '../player/errors';
 import { isMood, isSongRequest, nextInboxRequest, queueRequest, queueTrack, requestQuery, type SongRequest } from './requests';
 import type { MusicHooks } from '../agent/kit/types';
 import type { NotionWrite } from './notionAsk';
@@ -96,6 +98,10 @@ class Radio {
   private headsUpLines = new Map<string, { text: string; clip: Promise<VoiceClip> }>();
   /** a live call is on (core/call): nothing airs, the break on air stops */
   private inCall = false;
+  /** Your devices: devices the station left out, and whether the music stopped only because one went offline */
+  private away = new StationDevices({ onBack: () => void this.refreshQueue().catch(() => undefined) });
+  private refreshing?: Promise<void>;
+  private refreshAgain = false;
   private airing?: AbortController;
 
   get state(): RadioState {
@@ -154,6 +160,7 @@ class Radio {
     }
     const session = ++this.session;
     this.station = station;
+    if (!q.anyApp && !q.live) this.away.built(q);
     this.songsSinceBreak = 0;
     this.openingDone = false;
     this.airedSinceTrack = false;
@@ -181,8 +188,49 @@ class Radio {
     await player.play();
   }
 
+  /**
+   * Builds what plays next again from the station, keeping the song on now (Your devices: a device the station left out,
+   * or whose songs had left the queue while it was offline, is back). When the music had stopped only because a device
+   * went offline, it plays again; a station the person paused stays paused. Nothing for a stream or any-app station, or
+   * off air.
+   */
+  refreshQueue(): Promise<void> {
+    if (this.refreshing) {
+      this.refreshAgain = true;
+      return this.refreshing;
+    }
+    this.refreshing = (async () => {
+      do {
+        this.refreshAgain = false;
+        await this.refreshOnce();
+      } while (this.refreshAgain);
+    })().finally(() => (this.refreshing = undefined));
+    return this.refreshing;
+  }
+
+  private async refreshOnce(): Promise<void> {
+    const station = this.station;
+    if (!this._state.onAir || !station || this.live || this.anyAppMode) return;
+    const session = this.session;
+    const q = await stationQueue(station);
+    if (session !== this.session || q.live || q.anyApp || !q.tracks.length) return;
+    this.away.built(q);
+    const queue = extendQueue(q.tracks, station.shuffle);
+    if (this.away.halted) {
+      // it stopped only because a device went offline, while on air: it starts again by itself
+      this.away.halted = false;
+      await player.load(queue, 0);
+      if (session === this.session) await player.play();
+      return;
+    }
+    const current = player.state.track?.id;
+    player.clearUpcoming();
+    await player.addToQueue(queue.filter((t) => t.id !== current));
+  }
+
   stop(): void {
     this.session++;
+    this.away.stop();
     this.offs.forEach((off) => off());
     this.offs = [];
     this.timers.forEach((t) => clearTimeout(t));
@@ -351,6 +399,12 @@ class Radio {
       player.on('trackstart', (t) => live() && this.onTrackStart(t)),
       player.on('nearend', (t) => live() && this.onNearEnd(t)),
       player.on('breakskip', () => live() && this.noteSkippedBreak()),
+      // Your devices: songs of a device that went offline left (or did not start); the station takes them back later
+      player.on('leftout', () => live() && this.away.offline()),
+      player.on('skipped', (e) => live() && e.track.source === 'remote' && this.away.offline(e.track)),
+      player.on('error', (err) => live() && err instanceof DeviceOfflineError && this.away.offline(player.state.track)),
+      player.on('trackend', () => live() && this.away.ended()),
+      player.on('state', (st) => live() && this.away.state(st.status)),
     );
   }
 

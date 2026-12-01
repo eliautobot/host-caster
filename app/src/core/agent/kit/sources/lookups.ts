@@ -1,6 +1,8 @@
 // The look-ups (read only) as kit tools: the 14 the hosts always had (agent/tools.ts runs them), plus the
 // listener's Google Tasks and their music library. Each says why it is not offered and where to turn it on.
 import { listTracks } from '../../../db/library';
+import { remoteAvailable, remoteDeviceName } from '../../../devices/remoteInfo';
+import { collapseCopies } from '../../../library/copies';
 import type { CalendarEvent, Track } from '../../../types';
 import { invites } from '../../../actions/callin';
 import { getCalendar } from '../../../context/sources';
@@ -187,16 +189,38 @@ const musicSearchTool: AgentTool = {
   name: 'music_search',
   title: 'Search the music library',
   group: 'Music',
-  description: "Find songs in the listener's music library by title, artist or album (for a song request).",
+  description:
+    "Find songs in the listener's music library by title, artist or album (for a song request). Each song once; `where` is 'here' (this device) or the name of the listener's other device it is on, and `available: false` means that device is offline, so it cannot play now.",
   parameters: obj({ query: s('song, artist or album words') }, ['query']),
   kind: 'read',
   keywords: ['song', 'songs', 'artist', 'album', 'music', 'play'],
   available: () => OK,
   async run(args) {
-    const songs = searchSongs(str(args.query, 120), await listTracks());
-    return { ok: true, content: { songs: songs.map((t) => ({ track_id: t.id, title: t.title, artist: t.artist, ...(t.album ? { album: t.album } : {}) })) }, what: `Music: "${str(args.query, 40)}" (${songs.length} found)` };
+    const songs = searchSongs(str(args.query, 120), musicSearchPool(await listTracks()));
+    return { ok: true, content: { songs: songs.map((t) => musicSearchEntry(t)) }, what: `Music: "${str(args.query, 40)}" (${songs.length} found)` };
   },
 };
+
+/**
+ * Your devices: a song that is here and on another device is one entry (this device's copy), and a song on several
+ * other devices one too (a device that is online first).
+ */
+export function musicSearchPool(tracks: readonly Track[], available: (ref: string) => boolean = remoteAvailable): Track[] {
+  return collapseCopies(tracks, { available }).tracks;
+}
+
+/** One music_search result: where the song is ('here' or the other device's name) and whether it can play now. */
+export function musicSearchEntry(t: Track, available: (ref: string) => boolean = remoteAvailable) {
+  const remote = t.source === 'remote';
+  return {
+    track_id: t.id,
+    title: t.title,
+    artist: t.artist,
+    ...(t.album ? { album: t.album } : {}),
+    where: remote ? remoteDeviceName(t.ref) : 'here',
+    available: remote ? available(t.ref) : true,
+  };
+}
 
 export function lookupTools(): AgentTool[] {
   return [...(Object.keys(TOOL_SPECS) as ToolName[]).map(lookupTool), calendarDayTool, googleTasksTool, musicSearchTool];

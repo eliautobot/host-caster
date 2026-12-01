@@ -78,8 +78,9 @@ Signing in is optional. When you do, the server keeps the following in one SQLit
 | `users` | Your name, email, photo address, and a password hash if you use a password. |
 | `identities` | Each Google or X link: provider, account id, granted permissions, profile (name, email, photo) and the sign-in tokens (encrypted). |
 | `sessions` | One row per signed-in device: a hash of the session token, web or app, the browser or app name, created, last seen and expiry times. |
-| `sync_docs` | Your synced data as one document: hosts, stations, brains and voices (without keys), playlists (names only, no songs), About me and settings (including private calendar links you added). |
+| `sync_docs` | Your synced data as one document: hosts, stations, brains and voices (without keys), playlists (names only, no songs; once you use Your devices, the names and descriptions are locked with your devices' key, section 2a), About me and settings (including private calendar links you added). |
 | `sync_doc_revisions` | The last 20 versions of that document (`SYNC_DOC_REVISIONS`), each encrypted, with its time and size, so a sync that went wrong can be undone. Older ones are deleted on every sync; all go with your account. |
+| `sync_items` | Your synced songs (YouTube, Spotify, internet streams, server music library songs: tags, liked, a cover link; never files), the order of the songs in each playlist, and songs that cannot play. Once you use Your devices, what is in them is locked with your devices' key (section 2a): the server keeps each record's id (a song's service and its id there, like a YouTube video id; a playlist's id), when it changed and whether it was deleted, never titles, artists or playlist names. Deleted ones are kept as markers for 180 days. |
 | `secrets` | API keys for brains and voices, and your IMAP mailbox login (encrypted). |
 | `inbox` | Notes, segments, song requests and dates sent by AI apps, until the radio uses them (used items are cleaned up after about a week). |
 | `connector_tokens` | Your AI app connections: name, a hash of the token, the token itself (encrypted, so you can copy the URL again), last used time. |
@@ -90,6 +91,9 @@ Signing in is optional. When you do, the server keeps the following in one SQLit
 | `actions` | Only once your hosts suggested something for your Google account (section 12): what kind of action, its status (suggested, done, failed, undone) and when. The details (the event or task, your words, the result) are encrypted; the one-time confirmation is kept only as a hash. Kept 90 days. |
 | `auth_flows` | Short-lived sign-in steps (a few minutes). |
 | `server_tracks` | The server music library: file paths and tags. Shared by everyone on that server. |
+| `devices` | Only once you use Your devices (section 2a): each of your devices' name, kind (computer, phone, browser), public key, whether you approved it, whether it shares its music, when it was last online, and its song list locked with your devices' key: how many songs and how big the list is, never what is in it. |
+| `device_keys` | Only once you use Your devices: a fingerprint of your devices' key and that key locked with your recovery key (the server cannot open it). |
+| `device_relay_usage` | Only when the server relays songs between your devices: how many bytes a day, to apply the daily limit. |
 
 Next to the database: `DATA_DIR/secret.key` (the encryption key, unless set with `SECRET_KEY`) and `DATA_DIR/art`
 (covers from the server music library).
@@ -99,6 +103,49 @@ contents of your Notion pages. When the hosts need your calendar, mail or Notion
 Google, your mailbox or Notion at that moment and passes them to your device; the device caches them. Notion page
 summaries also stay in the server's memory for up to 10 minutes (never on disk). An item on Your list can hold a
 short line taken from an email or an event (section 12); it syncs encrypted.
+
+### 2a. Your devices
+
+Your devices lets your own signed-in devices play each other's music. Your song files never go to the server and are
+never stored there.
+
+- **A key only your devices have.** Your first device makes a key; a new device gets it only when you approve it on a
+  device that already has it, or when you type your recovery key. The server never has this key.
+- **Approving checks the two devices talk to each other.** Both devices must be online. They exchange numbers through
+  the server in a way that commits each side before it sees the other's, then both show the same 6-digit code (like
+  `482 913`). Approve only when the codes match: someone in the middle (also whoever runs the server) gets one blind
+  guess in a million at making them match. The new device takes the key only from the device it compared codes with;
+  an approval it cannot check is refused ("That approval could not be checked. Approve again."). Removing a device,
+  renaming another one, approving or denying, and a new recovery key need a device that is already approved.
+- **A device never takes a new key by itself.** If your devices are reset ("Start over", from any device) or the
+  server names another key, each device that had the old key says "Your devices was reset from <device>. If this
+  wasn't you, change your password." and stays disconnected until you connect it again on that device.
+- **What it locks:** each device's song list (titles, artists, albums, file names), the covers, the messages your
+  devices send each other to connect, and every song on its way. Songs go straight from one of your devices to
+  another; when a network blocks that and the server relays them, it only passes on bytes it cannot read and keeps
+  nothing. The person who runs the server (us, for the hosted service) cannot see which songs you have or play.
+- **What the server sees:** your devices' names and kinds, when they are online, whether they share, how many songs
+  each shares and how big its locked list is. Its log has the usual request lines (no song names).
+- **Your synced lists are locked too.** Once your account has the key, a device that holds it locks your synced songs,
+  your playlists (names, descriptions and songs, including songs that are files on one of your devices) and the songs
+  that cannot play before they go to the server; your other connected devices open them. What the server still sees:
+  each record's id (a song's service and its id there, like a YouTube video id; a playlist's id), when it changed,
+  and how many there are. A device that is signed in but not connected keeps its own copy and shows "Locked"; what
+  it adds goes to the server as before until a connected device locks it. Older copies of your synced document that
+  the server keeps to undo a bad sync (the last 20, encrypted with the server's key) can hold playlist names from
+  before the lock until newer ones replace them.
+- **Losing the key:** without any approved device and without the recovery key, the lists cannot be opened by anyone.
+  "Start over" makes a new key; your devices connect again and share their lists again. Your files are not touched.
+- **Remove vs. sign out.** Removing a device (from any approved device, or itself) deletes it and its list on the
+  server, closes its connection, and the other devices drop its songs; the removed device forgets the key. Signing out
+  with the Sign out button removes the device the same way (when the server can be reached) and forgets the key, the
+  device's own key pair and the other devices' songs and covers here. A session that ends by itself (it expired, or
+  you used Sign out other devices) forgets the key and the other devices' songs and covers on that device, but keeps
+  its own key pair, so signing in again with the same account takes the same device and the same key back (never
+  another key). Deleting your account removes all of it from the server and from the device you do it on.
+- **Backups never carry it.** A backup file you export holds neither the key, nor a device's own key pair, nor the
+  songs or covers of your other devices (also with "include keys"). Importing a backup keeps this device's own key
+  and connection, so a backup can neither copy a device nor bring back an old key.
 
 **Keys:** when you sign in, the app uploads your brain and voice keys to the server (encrypted) so your other
 devices can use them. Keys for **Host-Caster server** connections then leave the device; **This device** connections
@@ -139,6 +186,13 @@ When a host writes a break, the brain you picked for that host gets one request 
 - the last few breaks, so the hosts do not repeat themselves;
 - your words when you call in;
 - when hosts look things up (section 10), what each lookup found goes to that host's brain too.
+
+**Song names.** The songs before and after a break, the song playing during a call, and the matches when you ask for a
+song go with their title and artist, so the hosts can introduce them. Your library itself is never sent, and no song
+file ever goes to an AI brain.
+
+**The song on air** goes to your Host-Caster server only while you have an AI app connection (section 8), so an AI app
+can ask what is playing; it keeps only the latest one.
 
 Designing a host from a description and a host's test line also send a short request. Nothing else is sent: no song
 files, no keys of other providers, no history beyond the last breaks.
@@ -386,3 +440,4 @@ IP addresses, so keep them private and short, or set `LOG_LEVEL=warn`. Host-Cast
 
 Backup files you export (**Settings, Data & storage, Backup**) hold your hosts, stations, library, history,
 what your hosts remember, Your list and settings, your music service sign-ins, and, if you choose, your songs and API keys. Keep them somewhere private.
+They never hold Your devices' key, a device's own key pair or the songs and covers of your other devices (section 2a).

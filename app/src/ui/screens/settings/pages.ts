@@ -2,7 +2,7 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from 'react';
 import { AudioLines, BrainCircuit, Database, Palette, Plug, UserRound, Contact, type LucideIcon } from 'lucide-react';
 import { Headphones, ListMusic } from 'lucide-react';
-import { BookHeart, Eye, Monitor, Smartphone } from 'lucide-react';
+import { BookHeart, Eye, Monitor, MonitorSmartphone, Smartphone } from 'lucide-react';
 import { desktopOsName, isDesktop, isNative, sellsPlans } from '@/core/native';
 import { CreditCard, ShieldCheck } from 'lucide-react';
 import { api, isOnline } from '@/core/api';
@@ -26,6 +26,9 @@ const adminScreen = import.meta.glob<{ default: ComponentType }>('./Admin.tsx')[
 export const settingsPages: SettingsPageDef[] = [
   { id: 'account', title: 'Account', description: 'Sign in, sync and your server', icon: UserRound, group: 'You',
     screen: lazy(() => import('./Account')) },
+  // Your devices: the account's own devices play each other's music (owner: UI builder; ui/devices)
+  { id: 'devices', title: 'Your devices', description: 'Play the music on your other devices', icon: MonitorSmartphone,
+    group: 'You', screen: lazy(() => import('./Devices')) },
   // online edition (the hosted Host-Caster service)
   { id: 'plan', title: 'Plan and usage', description: sellsPlans ? 'Your plan, included AI and billing' : 'Your plan and included AI', icon: CreditCard, group: 'You',
     screen: lazy(() => import('./Plan')), visible: isOnline },

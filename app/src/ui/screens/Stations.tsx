@@ -1,6 +1,5 @@
 import { Plus, RadioTower } from 'lucide-react';
-import { useSettings } from '@/state/settings';
-import { useStations } from '@/state/stations';
+import { useStations, useTunedStationId } from '@/state/stations';
 import { navigate } from '@/state/router';
 import { Button, EmptyState } from '../components';
 import { Page } from '../layout/Page';
@@ -11,7 +10,7 @@ import './parts/cards.css';
 
 export default function Stations(_: ScreenProps) {
   const { stations, ready } = useStations();
-  const activeId = useSettings((s) => s.settings.activeStationId);
+  const activeId = useTunedStationId();
   return (
     <Page
       title="Stations"

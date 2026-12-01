@@ -10,6 +10,14 @@ const listen = (channel) => (cb) => {
   return () => ipcRenderer.removeListener(channel, h);
 };
 
+/** Just the bytes of a chunk: a view into a larger buffer would send the whole buffer over IPC. */
+const ownBytes = (b) => {
+  if (b instanceof ArrayBuffer) return new Uint8Array(b);
+  if (!ArrayBuffer.isView(b)) return null;
+  const u8 = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  return b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? u8 : u8.slice();
+};
+
 if (boot) {
   contextBridge.exposeInMainWorld(
     'hostcasterDesktop',
@@ -40,6 +48,31 @@ if (boot) {
         scan: () => ipcRenderer.invoke('desktop:music-scan'),
       },
       onUpdate: listen('desktop:update'),
+      // songs from the person's other devices: the media element's range requests for app://host-caster/_remote/...
+      // come in as onRequest; the page answers with head, chunks (Uint8Array, no base64) and end or fail
+      // (main/remoteStream.js)
+      remote: Object.freeze({
+        onRequest: listen('hc:remote'),
+        head: (req, info) =>
+          ipcRenderer.send('hc:remote:head', String(req), {
+            total: Number(info?.total),
+            start: Number(info?.start),
+            end: Number(info?.end),
+            mime: String(info?.mime ?? ''),
+          }),
+        chunk: (req, bytes) => ipcRenderer.send('hc:remote:chunk', String(req), ownBytes(bytes)),
+        end: (req) => ipcRenderer.send('hc:remote:end', String(req)),
+        fail: (req, code, message) => ipcRenderer.send('hc:remote:fail', String(req), String(code ?? ''), String(message ?? '')),
+        onConsumed: listen('hc:remote:consumed'),
+        onCancel: listen('hc:remote:cancel'),
+      }),
+      // "Keep running in the tray when I close the window", "Open Host-Caster when I sign in to this computer"
+      tray: Object.freeze({
+        get: () => ipcRenderer.invoke('desktop:tray'),
+        set: (patch) => ipcRenderer.invoke('desktop:tray-set', patch),
+      }),
+      /** the name this computer suggests in Your devices ("Linux PC", or the computer's own name) */
+      deviceName: () => boot.deviceName,
     }),
   );
 }

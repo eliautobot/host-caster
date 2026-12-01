@@ -67,6 +67,10 @@ export function usePlayerErrors(): void {
     });
     // a song that cannot play here was left out; the music already moved on, so a short note is enough
     const offSkip = player.on('skipped', ({ track, reason }) => toast({ title: `Skipped ${track.title}`, description: reason, duration: 4000 }));
+    // a device of Your devices went offline: its songs left the queue (one note for all of them)
+    const offLeft = player.on('leftout', ({ count, reason }) =>
+      toast({ title: `${reason}`, description: `${count === 1 ? 'Its song was' : `Its ${count.toLocaleString()} songs were`} left out of what plays next.`, duration: 6000 }),
+    );
     // phone apps: the YouTube mini window opens Now Playing; a YouTube song that waited long off screen is offered
     setYouTubeMiniOpen(() => navigate('/now-playing'));
     const offWait = player.on('state', (s) => {
@@ -99,6 +103,7 @@ export function usePlayerErrors(): void {
     return () => {
       offError();
       offSkip();
+      offLeft();
       offWait();
       setYouTubeMiniOpen(undefined);
     };

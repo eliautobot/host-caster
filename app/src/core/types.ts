@@ -14,8 +14,12 @@ export type Draft<T extends BaseRecord> = Omit<T, 'id' | 'createdAt' | 'updatedA
 // ---------------------------------------------------------------------------------------------------------------------
 // Library
 
-/** 'device': a song file that stays where it is on this device (found by Find music on this device); never synced */
-export type TrackSource = 'local' | 'server' | 'spotify' | 'youtube' | 'stream' | 'subsonic' | 'device';
+/**
+ * 'device': a song file that stays where it is on this device (found by Find music on this device); never synced.
+ * 'remote': a song on another of the account's devices (Your devices, core/devices): ref '<deviceId>/<songId>', id
+ * 'rmt-<deviceId>-<songId>'; never synced, account data.
+ */
+export type TrackSource = 'local' | 'server' | 'spotify' | 'youtube' | 'stream' | 'subsonic' | 'device' | 'remote';
 
 export interface Track extends BaseRecord {
   title: string;
@@ -41,6 +45,11 @@ export interface Track extends BaseRecord {
   discNo?: number;
   /** imported files: where it came from (M3U matching, duplicate detection, export) */
   file?: TrackFile;
+  /**
+   * Your devices: this song's id in the catalog this device shares, when it is not the id of where its file is: stored
+   * when the file moves or is renamed (it keeps the id it was published under) and kept for the row. Never synced.
+   */
+  shareId?: string;
 }
 
 export interface TrackFile {
@@ -78,6 +87,11 @@ export interface Playlist extends BaseRecord {
   source: PlaylistSource;
   /** imported from a service ('youtube:LL', 'spotify:<id>'): another device's import fills this playlist again */
   remoteKey?: string;
+  /**
+   * Locked synced lists (core/api/syncLock.ts): name, description and remoteKey sealed with K(sync). On the server the
+   * record has name ''; here only while this device cannot open it (it shows its own copy or "Locked playlist").
+   */
+  nameSealed?: string;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -789,6 +803,8 @@ export interface PlayerEvents {
   error: Error;
   /** a song that cannot play here (embedding off, removed, region) was left out; the player moved on */
   skipped: { track: Track; reason: string };
+  /** upcoming songs left out at once (Your devices: the device they are on went offline); one note for all of them */
+  leftout: { count: number; reason: string };
   /** the listener pressed Next on a song (memory: skipped early or not) */
   userskip: { track: Track; positionMs: number; durationMs: number };
   /** the listener pressed Next while the hosts talked (memory: which segments they skip) */
@@ -876,6 +892,8 @@ export interface ServerConfig {
   /** 'online' = the hosted Host-Caster service (accounts, plans, included AI); default 'selfhosted' */
   edition?: 'selfhosted' | 'online';
   online?: OnlineInfo;
+  /** Your devices: the server passes songs between a person's devices when a direct link fails (older servers: none) */
+  devices?: { relay: boolean };
 }
 
 export interface PlanInfo {

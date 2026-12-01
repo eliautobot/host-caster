@@ -2,7 +2,7 @@
 import { db, getBlob, putBlob, saveTracks } from '../db';
 import type { Draft, Track } from '../types';
 import { createEmitter } from '../util/emitter';
-import { DuplicateIndex, fingerprint } from './dedupe';
+import { DuplicateIndex, fingerprint, hereTracks } from './dedupe';
 import { sortPicked, type PickedFile } from './files';
 import { readSongMeta } from './metadata';
 import { importPlaylistText } from './playlists';
@@ -70,7 +70,8 @@ class Importer {
     const { audio, playlists } = sortPicked(files);
     this.set({ ...IDLE, running: true, total: audio.length, errors: [] });
     void navigator.storage?.persist?.().catch(() => undefined);
-    const index = new DuplicateIndex(await db.tracks.toArray());
+    // songs on another device (Your devices) do not count: the file added here is this device's own copy
+    const index = new DuplicateIndex(hereTracks(await db.tracks.toArray()));
     let next = 0;
     const worker = async () => {
       while (next < audio.length && !this._state.storageFull) {

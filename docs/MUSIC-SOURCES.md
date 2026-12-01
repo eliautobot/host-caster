@@ -38,8 +38,24 @@ no copy and no extra storage.
 **Keep my music up to date** (on by default) looks again when the app opens or comes back: new songs are added,
 deleted ones are taken out of the library, nothing else changes. Songs already in your library (an imported copy or the
 same song from another source) are not added twice. Like your files, these songs stay on that device and do not sync
-to your other devices; a playlist keeps their place on the others. **Remove from library** in the same place takes them
+to your other devices (with Your devices sharing on, your other devices can play them from here); a playlist keeps
+their place on the others. **Remove from library** in the same place takes them
 all out again (the files stay).
+
+## Your other devices
+
+Signed in, **Settings, Your devices** connects your own computers and phones: each one that shares (the desktop app
+all day, also from the tray; the Android app while it is open or playing) lists its files and music folders, and your
+other devices play them from there, with seeking, as if they were here. The website plays them too (it does not share
+its own). The songs are streamed device to device, end-to-end encrypted, and never uploaded or stored on the server;
+the first device makes a key, you approve each new device (or use your recovery key). They show in Library under
+**Your devices** and with the other songs (filter: Your devices), stations play them, and a song on a device that is
+offline is left out until it is back (a station takes it back by itself; one that stopped only because that device
+went offline starts again). A song that is on this device and on another one shows once ("Also on ..."), and this
+device's copy plays. A song you like or play on another device's music keeps its like and play count here, also when
+that device stops sharing for a while; the like stays on the device where you gave it. Moving or renaming a file in a
+music folder keeps it the same song everywhere (likes, plays, playlists); turning device music off and on again can
+make it a new song on your other devices. Details: docs/SELF-HOSTING.md (Your devices) and docs/PRIVACY.md (2a).
 
 ## Server library
 

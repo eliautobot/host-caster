@@ -86,8 +86,10 @@ export interface RunInfo {
   said: string;
   /** what the listener said in this conversation (their own words only): writes must be made of these */
   heard: string;
-  /** epoch ms the turn started: a proposal made before it was read back to the listener */
+  /** epoch ms the turn started (this device's clock) */
   startedAt: number;
+  /** the proposals already waiting for a yes when the turn started (their read-back was heard); no clocks compared */
+  waitingIds?: readonly string[];
   effects: Effect[];
   /** the listener's policy for the tool being run */
   policy: Policy;

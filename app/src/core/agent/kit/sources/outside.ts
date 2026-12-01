@@ -478,7 +478,9 @@ const notionAdd: AgentTool = {
     return offer('notion.add', { kind, text }, run, run.policy, async () => {
       // a server without Notion actions writes straight away, only where the listener allowed it without asking
       if (run.policy !== 'auto') return fail('This Host-Caster server cannot ask first for Notion notes yet: set "Add to Notion" to "Without asking", or update the server.', 'Notion (server too old)');
-      const w = await sendAsk({ kind, text }, run.env.turn === 'ai-app' ? 'app' : 'call');
+      // an outside write never runs from an AI app's note: only the listener's own turn may write at once
+      if (!isListenerTurn(run.env.turn)) return fail('This Host-Caster server cannot ask first for Notion notes yet, and a note from an AI app never writes by itself. Nothing was added.', 'Notion (server too old)');
+      const w = await sendAsk({ kind, text }, 'call');
       return w.ok
         ? { ok: true, content: { status: 'added', page: w.pageTitle, text }, what: `Notion: added to ${w.pageTitle ?? 'the page'}`, effect: { kind: 'notion', write: w } }
         : fail(`Not added to Notion: ${w.problem ?? 'it did not work'}.`, 'Notion (not added)');

@@ -68,4 +68,46 @@ describe('backup', () => {
     await expect(importBackup(broken)).rejects.toThrow();
     expect((await listHosts()).length).toBe(3);
   });
+
+  it('Your devices never goes in a backup, and an import keeps this device\'s identity and key (no clone, no old key)', async () => {
+    const now = Date.now();
+    const ident = { userId: 'u1', deviceId: 'dev-b', privateJwk: { kty: 'EC', d: 'PRIVATE-JWK-XYZ' }, publicKey: 'PUB-B' };
+    await kvSet('devices:identity', ident);
+    await kvSet('devices:key', { userId: 'u1', keyId: 'kid-1', key: 'AMK-SECRET-XYZ' });
+    await kvSet('devices:published', { userId: 'u1', rev: 5, hash: 'h' });
+    await kvSet('devices:pulled:dev-a', { keyId: 'kid-1', rev: 9 });
+    await kvSet('weather:now', { t: 20 });
+    const own = await putBlob(new Blob([new Uint8Array([1])], { type: 'image/png' }));
+    await saveTracks([{ ...track('blob-x'), id: 'own-1', artworkId: own.id }]);
+    await db.tracks.put({ ...track('dev-a/s1'), id: 'rmt-dev-a-s1', title: 'Their Song', source: 'remote', artworkId: 'rart-c1', createdAt: now, updatedAt: now } as Track);
+    await db.blobs.put({ id: 'rart-c1', blob: new Blob([new Uint8Array([7])]), mime: 'image/jpeg', size: 1, createdAt: now, updatedAt: now });
+
+    for (const keys of [false, true]) {
+      const text = await (await exportBackup({ songs: true, keys })).file.text();
+      expect(text).not.toContain('AMK-SECRET-XYZ');
+      expect(text).not.toContain('PRIVATE-JWK-XYZ');
+      expect(text).not.toContain('devices:');
+      expect(text).not.toContain('Their Song');
+      expect(text).not.toContain('rart-c1');
+      expect(text).toContain('weather:now');
+    }
+    const file = (await exportBackup({ songs: false, keys: false })).file;
+
+    // a file from another device of the account that does carry them (an older build) changes nothing of this device
+    const foreign = (await file.text()).replace(
+      '"records":[\n',
+      `"records":[\n${JSON.stringify({ t: 'kv', r: { id: 'devices:key', value: { userId: 'u1', keyId: 'kid-OLD', key: 'OLD' } } })},\n${JSON.stringify({ t: 'kv', r: { id: 'devices:identity', value: { ...ident, deviceId: 'dev-other', publicKey: 'PUB-OTHER' } } })},\n${JSON.stringify({ t: 'tracks', r: { ...track('dev-a/s2'), id: 'rmt-dev-a-s2', source: 'remote' } })},\n${JSON.stringify({ t: 'blob', r: { id: 'rart-c2', mime: 'image/jpeg', size: 1, createdAt: 1, updatedAt: 1 }, b64: 'Bw==' })},\n`,
+    );
+    expect(foreign).toContain('kid-OLD');
+    await importBackup(new Blob([foreign], { type: 'application/json' }));
+    expect((await db.kv.get('devices:identity'))?.value).toEqual(ident);
+    expect((await db.kv.get('devices:key'))?.value).toMatchObject({ keyId: 'kid-1', key: 'AMK-SECRET-XYZ' });
+    // what it pulled and published goes (the songs of the other devices come back with the next pull)
+    expect(await db.kv.get('devices:published')).toBeUndefined();
+    expect(await db.kv.get('devices:pulled:dev-a')).toBeUndefined();
+    expect(await db.tracks.where('source').equals('remote').count()).toBe(0);
+    expect(await db.blobs.get('rart-c1')).toBeUndefined();
+    expect(await db.blobs.get('rart-c2')).toBeUndefined();
+    expect(await db.tracks.get('own-1')).toBeDefined();
+  });
 });

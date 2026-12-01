@@ -16,9 +16,16 @@ const TABLES = ['hosts', 'stations', 'brains', 'voices', 'playlists', 'tracks', 
 type TableName = (typeof TABLES)[number];
 /**
  * kv rows that belong to this device's session, never to a backup: the session, sync state and which account the data
- * belongs to (restored data is asked about on the next sign-in like any data that never joined the account)
+ * belongs to (restored data is asked about on the next sign-in like any data that never joined the account), and Your
+ * devices (the account music key, this device's private key and what it pulled: a backup never carries them, and an
+ * import neither clones a device nor brings an old key back)
  */
-const PRIVATE_KV = /^(api:session|sync:|auth:|account:)/;
+const PRIVATE_KV = /^(api:session|sync:|auth:|account:|devices:)/;
+/** kept from this device through an import: the session, and this device's Your devices identity and key */
+const KEEP_ON_IMPORT = (id: string) => (PRIVATE_KV.test(id) && !/^(sync|account|devices):/.test(id)) || /^devices:(identity|key)$/.test(id);
+/** songs of the person's other devices (Your devices) and their covers: they live on those devices, never in a backup */
+const isRemoteTrack = (r: Record<string, unknown>) => r.source === 'remote';
+const isRemoteArt = (id: string) => id.startsWith('rart-');
 /** kv rows that are credentials (music service sign-ins): only in a backup made with keys */
 const CREDENTIAL_KV = /^(spotify:(tokens|pending)|subsonic:auth)$/;
 
@@ -57,6 +64,7 @@ export async function exportBackup(opts: { songs: boolean; keys: boolean; appVer
   for (const t of TABLES) {
     let rows = (await (db[t] as Table).toArray()) as Record<string, unknown>[];
     if (t === 'kv') rows = rows.filter((r) => !PRIVATE_KV.test(String(r.id)) && (opts.keys || !CREDENTIAL_KV.test(String(r.id))));
+    if (t === 'tracks') rows = rows.filter((r) => !isRemoteTrack(r));
     if ((t === 'brains' || t === 'voices') && !opts.keys) {
       rows = rows.map((r) => {
         const { apiKey: _k, ...rest } = r as unknown as Brain | VoiceProvider;
@@ -74,6 +82,7 @@ export async function exportBackup(opts: { songs: boolean; keys: boolean; appVer
   const blobParts: string[] = [];
   for (const id of blobIds) {
     if (audioIds.has(id) && !opts.songs) continue;
+    if (isRemoteArt(id)) continue;
     const rec = (await db.blobs.get(id)) as BlobRecord | undefined;
     if (!rec) continue;
     const { blob, ...meta } = rec;
@@ -144,7 +153,7 @@ export async function importBackup(file: Blob): Promise<BackupFile> {
   // a full read first: a broken file must fail before anything on this device is replaced
   await readBackup(file, async () => undefined);
   const serverUrl = (await db.settings.get('app'))?.serverUrl;
-  const keepKv = (await db.kv.toArray()).filter((r) => PRIVATE_KV.test(r.id) && !/^(sync|account):/.test(r.id));
+  const keepKv = (await db.kv.toArray()).filter((r) => KEEP_ON_IMPORT(r.id));
   const all = [...TABLES.map((t) => db[t] as Table), db.blobs];
   await db.transaction('rw', all, async () => {
     for (const t of all) await t.clear();
@@ -159,11 +168,13 @@ export async function importBackup(file: Blob): Promise<BackupFile> {
   const header = await readBackup(file, async (rec) => {
     if (rec.t === 'blob') {
       const meta = rec.r as Omit<BlobRecord, 'blob'>;
+      if (isRemoteArt(String(meta.id))) return;
       await db.blobs.put({ ...meta, blob: base64ToBlob(rec.b64 ?? '', meta.mime) });
       return;
     }
     if (!(TABLES as readonly string[]).includes(rec.t)) return;
     if (rec.t === 'kv' && PRIVATE_KV.test(String(rec.r.id))) return;
+    if (rec.t === 'tracks' && isRemoteTrack(rec.r)) return;
     (batch[rec.t] ??= []).push(rec.r);
     if (batch[rec.t]!.length >= 500) await flush();
   });

@@ -149,7 +149,8 @@ function describe(plan: BreakPlan, packet: ContextPacket, now: number): string[]
   return out;
 }
 
-export async function hostsView(opts: { fresh?: boolean; now?: number } = {}): Promise<HostsView> {
+/** `stationId`: the station this device plays (the UI's tuned one); without it the last one started on any device */
+export async function hostsView(opts: { fresh?: boolean; now?: number; stationId?: string } = {}): Promise<HostsView> {
   const now = opts.now ?? Date.now();
   const fresh = { fresh: opts.fresh };
   const [settings, profile, stations] = await Promise.all([getSettings(), getProfile(), listStations()]);
@@ -320,7 +321,7 @@ export async function hostsView(opts: { fresh?: boolean; now?: number } = {}): P
   // the next break on the station that is playing (or the first one)
   let next: NextBreakView | undefined;
   let desk: DeskView | undefined;
-  const station = stations.find((s) => s.id === settings.activeStationId) ?? stations[0];
+  const station = stations.find((s) => s.id === (opts.stationId ?? settings.activeStationId)) ?? stations[0];
   if (station) {
     const packet = await within(buildContext(station, {}, { now, budgetMs: 4000 }), BUDGET_MS);
     if (packet) {

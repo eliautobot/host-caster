@@ -169,7 +169,7 @@ test('agent actions: calendar.delete of an own event without guests is undone (r
 });
 
 test('agent actions: who may confirm (never an AI app; auto for level 2; call and chat are the listener)', async (t) => {
-  const { store, propose, confirm, execute } = await setup(t);
+  const { store, call, propose, confirm, execute } = await setup(t);
   const quotes = seeded(store, 'Send the three vendor quotes to Dana');
   const p = (await propose('task.complete', { listId: quotes.listId, taskId: quotes.id, title: quotes.title }, { origin: 'chat' })).json().action;
   assert.equal(p.origin, 'chat');
@@ -182,4 +182,16 @@ test('agent actions: who may confirm (never an AI app; auto for level 2; call an
   assert.equal((await execute(p, auto.json().token)).json().action.status, 'done');
   const bad = await propose('task.add', { title: 'x' }, { origin: 'break' });
   assert.equal(bad.statusCode, 400);
+
+  // a level 2 proposal an AI app made: never 'auto' (the second lock behind the device's listener-turn rule)
+  const fromApp = (await propose('task.add', { title: 'Call the venue' }, { origin: 'ai-app' })).json().action;
+  assert.equal(fromApp.level, 2);
+  const autoApp = await confirm(fromApp, { via: 'auto' });
+  assert.equal(autoApp.statusCode, 400, autoApp.body);
+  assert.match(autoApp.json().error.message, /AI app asked/);
+  const still = (await call('GET', `/api/actions/${fromApp.id}`)).json().action;
+  assert.equal(still.status, 'proposed', 'the row stays proposed');
+  const tapped = await confirm(fromApp, { via: 'tap' });
+  assert.equal(tapped.statusCode, 200, tapped.body);
+  assert.ok(tapped.json().token);
 });

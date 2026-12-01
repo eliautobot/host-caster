@@ -8,6 +8,9 @@ import { speakable } from '../tracker/safety'
 /** words for a kind of thing, never the thing: "Task unspecified" or "New event" is not the listener's title */
 const KIND = new Set(lemmas('task tasks thing things item items stuff something anything event events reminder reminders note notes todo todos list lists google calendar meeting appointment new add put want need please make create remind remember'))
 
+/** words of talk about the hosts, never a thing to do: "You think you can" names nothing */
+const TALK = new Set(lemmas('i you we think thought guess bet believe suppose know hope sure can could would will should might may able possible'))
+
 /** "can you ...", "could you ...", "are you ...": words that ask the hosts something */
 const ASKS_HOSTS = /^(?:can|could|would|will|do|does|did|are|is|should|shall|may|might)\s+(?:you|u|the hosts|y'?all)\b/i
 
@@ -83,5 +86,7 @@ export function cleanTitle(t: unknown, said: string, kind: 'event' | 'task' = 'e
   if (!title || !contentWords(title).length) return undefined
   // a question to the hosts is never the title of a thing to do ("Can you add tasks now")
   if (ASKS_HOSTS.test(title) || /\?\s*$/.test(t)) return undefined
+  // a title made only of talk ("You think you can") names nothing to do
+  if (![...new Set(lemmas(title))].some((w) => !KIND.has(w) && !TALK.has(w))) return undefined
   return grounded(title, said) ? title[0].toUpperCase() + title.slice(1) : undefined
 }

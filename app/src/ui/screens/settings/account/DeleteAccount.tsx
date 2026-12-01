@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { auth, isOnline } from '@/core/api';
+import { devices } from '@/core/devices';
 import { navigate } from '@/state/router';
 import { runAction } from '../../../actions';
 import { Button, TextField, toast } from '../../../components';
@@ -30,7 +31,11 @@ export function DeleteAccountButton() {
             toast.error('Type DELETE to confirm');
             return;
           }
-          const ok = await runAction(() => auth.deleteAccount());
+          const ok = await runAction(async () => {
+            await auth.deleteAccount();
+            // Your devices: the key, this device's identity and the other devices' songs leave this device too
+            await devices.forgetHere();
+          });
           if (ok) {
             setOpen(false);
             toast.success('Account deleted', 'Host-Caster keeps working on this device.');

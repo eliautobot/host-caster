@@ -1,9 +1,13 @@
 // Song requests: "play Dreams by Fleetwood Mac" in a call-in, or request_song from an AI app (MCP inbox). The radio
 // finds the song in the station's queue or the library and plays it next; the hosts confirm it, or say kindly that
 // it is not in the listener's music. Matching is by words, so "can you play some fleetwood mac" also works.
+// Your devices: a song that is a file here plays from here (never from another device), and a song only on a device
+// that is offline is never promised: the answer says where it is.
 import { isQuestionNotOrder } from '../agent/question';
 import { getInbox, markInboxUsed } from '../context/sources';
 import { getSettings, listTracks } from '../db';
+import { remoteAvailable, remoteDeviceName } from '../devices/remoteInfo';
+import { collapseCopies, playableCopy } from '../library/copies';
 import { player } from '../player';
 import type { Track, TrackSummary } from '../types';
 
@@ -12,7 +16,11 @@ export interface SongRequest {
   query: string;
   /** the song that plays next because of it; undefined = not found */
   found?: TrackSummary;
+  /** not queued: the song is only on this other device (Your devices), which is offline right now (its name) */
+  offline?: string;
 }
+
+export { offlineAnswer } from '../devices/remoteInfo';
 
 const INTENT = /\b(play|put on|spin|queue( up)?|request|hear|blast|throw on)\b/i;
 const FILLER =
@@ -63,17 +71,7 @@ export function matchRequest(query: string, tracks: Track[], avoidId?: string): 
   let best: { t: Track; score: number } | undefined;
   for (const t of tracks) {
     if (t.source === 'stream') continue;
-    const title = norm(t.title);
-    const artist = norm(t.artist);
-    let score = 0;
-    if (title.length >= 2 && q.includes(` ${title} `)) score += 10 + title.length / 10;
-    else {
-      // most of the title's words are in the request ("bohemian rhapsody please")
-      const tw = words(t.title);
-      const hit = tw.filter((w) => qWords.has(w)).length;
-      if (tw.length && hit / tw.length >= 0.75 && hit >= Math.min(2, tw.length)) score += 6 + hit;
-    }
-    if (artist.length >= 2 && q.includes(` ${artist} `)) score += 5;
+    let score = requestScore(q, qWords, t);
     if (!score) continue;
     if (t.id === avoidId) score -= 4;
     // a little variety when only the artist matched
@@ -83,6 +81,53 @@ export function matchRequest(query: string, tracks: Track[], avoidId?: string): 
   return best && best.score >= 5 ? best.t : undefined;
 }
 
+/** How well a song matches a request (`q`: the normalized request with a space on each side): title, then artist. */
+function requestScore(q: string, qWords: ReadonlySet<string>, t: Pick<Track, 'title' | 'artist'>): number {
+  const title = norm(t.title);
+  const artist = norm(t.artist);
+  let score = 0;
+  if (title.length >= 2 && q.includes(` ${title} `)) score += 10 + title.length / 10;
+  else {
+    // most of the title's words are in the request ("bohemian rhapsody please")
+    const tw = words(t.title);
+    const hit = tw.filter((w) => qWords.has(w)).length;
+    if (tw.length && hit / tw.length >= 0.75 && hit >= Math.min(2, tw.length)) score += 6 + hit;
+  }
+  if (artist.length >= 2 && q.includes(` ${artist} `)) score += 5;
+  return score;
+}
+
+const byId = (tracks: Track[]): Track[] => {
+  const seen = new Set<string>();
+  return tracks.filter((t) => !seen.has(t.id) && seen.add(t.id));
+};
+
+/**
+ * The song to queue for a request, among `pool` (queue + library). Each song counts once (this device's copy when it has
+ * one, a copy on a device that is online before one that is offline). The best match on a device that is offline is
+ * never queued: another song that matches as well and can play is, else the answer is where it is (`offline`).
+ */
+export function pickRequest(
+  query: string,
+  pool: Track[],
+  avoidId?: string,
+  available: (ref: string) => boolean = remoteAvailable,
+): { track?: Track; offline?: string } {
+  const { tracks } = collapseCopies(byId(pool), { available });
+  const best = matchRequest(query, tracks, avoidId);
+  if (!best) return {};
+  if (best.source !== 'remote' || available(best.ref)) return { track: best };
+  const alt = matchRequest(
+    query,
+    tracks.filter((t) => t.source !== 'remote' || available(t.ref)),
+    avoidId,
+  );
+  const q = ` ${norm(query)} `;
+  const qWords = new Set(words(query));
+  if (alt && requestScore(q, qWords, alt) >= requestScore(q, qWords, best) - 1) return { track: alt };
+  return { offline: remoteDeviceName(best.ref) };
+}
+
 export function summary(t: Track): TrackSummary {
   return { id: t.id, title: t.title, artist: t.artist, album: t.album, durationMs: t.durationMs, source: t.source };
 }
@@ -90,17 +135,27 @@ export function summary(t: Track): TrackSummary {
 /** Finds `query` in the station's queue or the library and plays it next. */
 export async function queueRequest(query: string, currentId?: string): Promise<SongRequest> {
   const pool = [...player.state.queue, ...(await listTracks())];
-  const track = matchRequest(query, pool, currentId);
-  if (!track) return { query };
+  const { track, offline } = pickRequest(query, pool, currentId);
+  if (!track) return offline ? { query, offline } : { query };
   await player.playNext([track]);
   return { query, found: summary(track) };
 }
 
-/** A song the hosts' play_song tool picked by id (from music_search), else by words; plays next. */
-export async function queueTrack(trackId: string | undefined, query: string, currentId?: string): Promise<SongRequest> {
+/**
+ * A song the hosts' play_song tool picked by id (from music_search), else by words; plays next. This device's copy of it
+ * plays when there is one; a song only on devices that are offline is not queued (`offline`).
+ */
+export async function queueTrack(
+  trackId: string | undefined,
+  query: string,
+  currentId?: string,
+  available: (ref: string) => boolean = remoteAvailable,
+): Promise<SongRequest> {
   const pool = [...player.state.queue, ...(await listTracks())];
-  const track = trackId ? pool.find((t) => t.id === trackId) : undefined;
-  if (!track) return query.trim() ? queueRequest(query, currentId) : { query: trackId ?? '' };
+  const asked = trackId ? pool.find((t) => t.id === trackId) : undefined;
+  if (!asked) return query.trim() ? queueRequest(query, currentId) : { query: trackId ?? '' };
+  const track = playableCopy(asked, pool, available);
+  if (!track) return { query: query || asked.title, offline: remoteDeviceName(asked.ref) };
   await player.playNext([track]);
   return { query: query || track.title, found: summary(track) };
 }
@@ -113,5 +168,5 @@ export async function nextInboxRequest(currentId?: string): Promise<SongRequest 
   await markInboxUsed([item.id]);
   const query = requestQuery(`play ${item.text}`) || norm(item.text);
   const r = await queueRequest(query, currentId);
-  return r.found ? r : { query: item.text };
+  return r.found ? r : r.offline ? { query: item.text, offline: r.offline } : { query: item.text };
 }

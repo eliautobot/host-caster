@@ -1,0 +1,13 @@
+/* Playlist screen: the Locked note (a playlist locked with the Your devices key that this device cannot open); it
+   follows the hero's alignment (centred on phones) */
+.aw-playlist-locked {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--text-2);
+}
+
+.aw-playlist-locked svg {
+  display: inline;
+  vertical-align: -2px;
+  margin-right: 4px;
+}

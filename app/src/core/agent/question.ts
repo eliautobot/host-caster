@@ -32,3 +32,14 @@ export function isQuestionNotOrder(said: string, object?: string): boolean {
   if (POLITE.test(s) && object !== undefined && GENERIC.test(tidy(object))) return true;
   return false;
 }
+
+/**
+ * A remark about what the hosts can do, not an order: "I think you can", "you can do it", "I bet you could too".
+ * Next to a question ("Are you sure you can add? I think you can.") the whole turn still only asks.
+ */
+const ABILITY_REMARK =
+  /^(?:(?:i|we)(?:'m| am)? (?:think|thought|guess|bet|believe|suppose|know|hope|sure|pretty sure)(?: that)? )?(?:you|u|the hosts|y'?all) (?:can|could|should|will|would|might|may|do|are)(?: (?:be able to|do (?:it|that|this)|too|now|already|though))*$/;
+
+export function isAbilityRemark(said: string): boolean {
+  return ABILITY_REMARK.test(tidy(said));
+}

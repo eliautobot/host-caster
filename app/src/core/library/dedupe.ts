@@ -14,6 +14,14 @@ export interface DupCandidate {
 
 export const DURATION_TOLERANCE_MS = 2000;
 
+/**
+ * The songs that are in this device's library for duplicate checks: songs on another of the person's devices (source
+ * 'remote', Your devices) are left out, so a file added here is never "already there" because another device has it.
+ */
+export function hereTracks<T extends Pick<Track, 'source'>>(tracks: readonly T[]): T[] {
+  return tracks.filter((t) => t.source !== 'remote');
+}
+
 export function songKey(c: Pick<DupCandidate, 'title' | 'artist' | 'album'>): string {
   return `${norm(c.title)}\u0000${norm(c.artist)}\u0000${norm(c.album)}`;
 }

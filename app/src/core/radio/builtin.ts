@@ -1,5 +1,6 @@
 // The scripted fallback (never a choice): varied, charming lines composed from the same context packet the AI hosts get.
 // No network, no model, and every fact it says comes from the packet.
+import { offlineAnswer } from '../devices/remoteInfo';
 import { lifeEventInfo } from '../context/life';
 import type { BreakLine, ContextPacket, Host, PartOfDay, Station } from '../types';
 import * as B from './builtinLines';
@@ -211,7 +212,9 @@ export function writeBuiltinBreak(
             kind: 'callin',
             text: `${c.pick(from, {})} ${introNamesIt ? c.pick(B.REQUEST_SOON, {}) : c.pick(B.REQUEST_FOUND, { song: r.found.title, by: r.found.artist ? ` by ${r.found.artist}` : '' })}`,
           }
-        : { kind: 'callin', text: `${c.pick(from, {})} ${c.pick(B.REQUEST_MISSING, { query: r.query })}` },
+        : r.offline
+          ? { kind: 'callin', text: `${c.pick(from, {})} ${offlineAnswer(r.offline)}` }
+          : { kind: 'callin', text: `${c.pick(from, {})} ${c.pick(B.REQUEST_MISSING, { query: r.query })}` },
     );
   }
   if (plan.outro && packet.songBefore) {

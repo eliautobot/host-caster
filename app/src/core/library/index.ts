@@ -11,6 +11,7 @@ export {
   type PickedFile,
 } from './files';
 export { DuplicateIndex, fingerprint, songKey } from './dedupe';
+export { collapseCopies, isHereCopy, playableCopy, type Copies } from './copies';
 export { readSongMeta, type SongMeta } from './metadata';
 export {
   exportM3U,

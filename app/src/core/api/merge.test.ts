@@ -32,6 +32,19 @@ describe('mergeDocs', () => {
     expect(names(mergeDocs(base, local, remote))).toEqual(['a:a-local', 'b:b-remote', 'c:c', 'd:d']);
   });
 
+  it('an edit on one side only wins even when its clock is behind (a phone a few seconds slow renames right after)', () => {
+    // the desktop made "a" at 1000 (its clock) and synced; the phone, 2 s slow, renamed it at "998"
+    const base = baseOf(doc([host('a', 1000, 'made'), host('b', 1000)]));
+    // the desktop pulls the phone's rename: its own copy is unchanged since the last sync, so the rename wins
+    expect(names(mergeDocs(base, doc([host('a', 1000, 'made'), host('b', 1000)]), doc([host('a', 998, 'renamed'), host('b', 1000)])))).toEqual(['a:renamed', 'b:b']);
+    // the phone's side: its rename is its only change and the server still holds what it synced: its rename stays
+    expect(names(mergeDocs(base, doc([host('a', 998, 'renamed'), host('b', 1000)]), doc([host('a', 1000, 'made'), host('b', 1000)])))).toEqual(['a:renamed', 'b:b']);
+    // both sides changed it since: the newer edit wins as before
+    expect(names(mergeDocs(base, doc([host('a', 1005, 'desk')]), doc([host('a', 998, 'phone')])))).toEqual(['a:desk']);
+    // no base (no stamp for it): the newer edit wins
+    expect(names(mergeDocs(baseOf(doc([])), doc([host('a', 1000, 'x')]), doc([host('a', 998, 'y')])))).toEqual(['a:x']);
+  });
+
   it('a local deletion becomes a tombstone and removes the remote copy', () => {
     const base = baseOf(doc([host('a', 10), host('b', 10)]));
     const local = doc([host('a', 10)]);

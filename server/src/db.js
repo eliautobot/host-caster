@@ -399,6 +399,70 @@ export const MIGRATIONS = [
       );
     `,
   },
+  {
+    id: 12,
+    name: 'your devices: devices, the account music key state, relay usage',
+    sql: `
+      -- One install of the app signed in to an account (devices/routes.js). status: pending (asked to join, has no key)
+      -- | approved (has the account music key, wrapped_key = that key wrapped for this device's public key; the server
+      -- cannot open it). session_id: the session this install uses now (NULL after it moved away). catalog: the
+      -- device's song list sealed with the account music key (unreadable here), with its rev, song count and size.
+      CREATE TABLE devices (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        session_id TEXT,
+        name TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        wrapped_key TEXT,
+        approved_by TEXT,
+        approved_at INTEGER,
+        serves INTEGER NOT NULL DEFAULT 0,
+        requested_at INTEGER,
+        created_at INTEGER NOT NULL,
+        last_seen_at INTEGER,
+        catalog_rev INTEGER,
+        catalog_count INTEGER,
+        catalog_size INTEGER,
+        catalog_at INTEGER,
+        catalog TEXT
+      );
+      CREATE INDEX devices_user ON devices(user_id);
+      CREATE UNIQUE INDEX devices_session ON devices(session_id) WHERE session_id IS NOT NULL;
+
+      -- The account music key's public fingerprint and the key sealed with the recovery key (never the key itself).
+      CREATE TABLE device_keys (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        key_id TEXT NOT NULL,
+        recovery TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        created_by TEXT
+      );
+
+      -- Bytes the server relayed between an account's devices per UTC day (DEVICE_RELAY_MB_PER_DAY). Goes with the account.
+      CREATE TABLE device_relay_usage (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        day TEXT NOT NULL,
+        bytes INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, day)
+      );
+    `,
+  },
+  {
+    id: 13,
+    name: 'your devices: Start over marks',
+    sql: `
+      -- Start over (DELETE /api/devices/key) marks every device of the account: reset_at = when, reset_by = the device
+      -- that started over (NULL: a session without a device). A device that held the old key shows who reset it and
+      -- waits for the person; the mark goes when the device is approved again. device_keys keeps the mark of the
+      -- Start over that came before the key was made.
+      ALTER TABLE devices ADD COLUMN reset_by TEXT;
+      ALTER TABLE devices ADD COLUMN reset_at INTEGER;
+      ALTER TABLE device_keys ADD COLUMN reset_by TEXT;
+      ALTER TABLE device_keys ADD COLUMN reset_at INTEGER;
+    `,
+  },
 ];
 
 /** Applies pending migrations in order, each in its own transaction. Returns the ids applied. */

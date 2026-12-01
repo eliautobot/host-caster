@@ -160,7 +160,29 @@ export async function reportNowPlaying(np: {
   speaking?: string;
 }): Promise<void> {
   if (!api.available || !api.session) return;
+  // the server keeps the song on air only for an AI app's now_playing: without an AI app connection it never goes there
+  if (!(await aiAppsConnected())) return;
   await request('POST', '/api/now-playing', np).catch(() => undefined);
+}
+
+let aiApps: { value: boolean; at: number } | undefined;
+const AI_APPS_TTL = 10 * 60_000;
+
+/** The account has an AI app connection (asked at most every 10 minutes; a change in Settings asks again). */
+export async function aiAppsConnected(now = Date.now()): Promise<boolean> {
+  if (aiApps && now - aiApps.at < AI_APPS_TTL) return aiApps.value;
+  try {
+    const { connectors: list } = await request<{ connectors: unknown[] }>('GET', '/api/connectors');
+    aiApps = { value: list.length > 0, at: now };
+  } catch {
+    return aiApps?.value ?? false;
+  }
+  return aiApps.value;
+}
+
+/** AI app connections changed (made, removed): ask again before the next song is reported. */
+export function forgetAiApps(): void {
+  aiApps = undefined;
 }
 
 export interface Connector {
@@ -173,9 +195,9 @@ export interface Connector {
 
 export const connectors = {
   list: () => request<{ connectors: Connector[] }>('GET', '/api/connectors'),
-  create: (name: string) => request<Connector>('POST', '/api/connectors', { name }),
+  create: (name: string) => (forgetAiApps(), request<Connector>('POST', '/api/connectors', { name })),
   rename: (id: string, name: string) => request<Connector>('PATCH', `/api/connectors/${encodeURIComponent(id)}`, { name }),
-  remove: (id: string) => request<void>('DELETE', `/api/connectors/${encodeURIComponent(id)}`),
+  remove: (id: string) => (forgetAiApps(), request<void>('DELETE', `/api/connectors/${encodeURIComponent(id)}`)),
 };
 
 export const secrets = {

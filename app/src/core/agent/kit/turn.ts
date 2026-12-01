@@ -2,7 +2,7 @@
 // from the listener's AI app. The toolbox is rebuilt from what is connected and allowed, the system prompt gets the
 // self-knowledge, the model decides from the whole conversation and may chain tools; the effects (proposals,
 // approvals, app changes) come back so the reply can end with code's exact lines.
-import { actionHistory, waitingActions } from '../../actions/engine';
+import { actionHistory, classifyAnswer, waitingActions } from '../../actions/engine';
 import type { ActionRecord } from '../../actions/types';
 import { recentChanges } from './changes';
 import { latestAsked, rememberAsked } from './approval';
@@ -145,7 +145,7 @@ export function kitTools(box: Toolbox, base: Omit<RunInfo, 'step' | 'seenResults
 }
 
 /** WAITING FOR A YES: what the listener already heard read back (the model calls approve_action on a yes). */
-export async function waitingSheet(before: number): Promise<string> {
+export async function waitingSheet(before: number | readonly string[]): Promise<string> {
   const waiting = await waitingActions(before).catch(() => []);
   if (!waiting.length) return '';
   const asked = new Set(await latestAsked());
@@ -199,12 +199,15 @@ export async function agentTurn(input: TurnInput): Promise<TurnResult> {
   const env = await loadEnv({ turn: input.turn, ctx: input.ctx, hasBrain: true, music: input.music });
   const box = await buildToolbox(env);
   const effects: Effect[] = [];
-  const waiting = box.get('approve_action') ? await waitingSheet(startedAt) : '';
+  // what waits for a yes NOW, before the first model step: only these can be answered in this turn (ids, not clocks:
+  // the server's time and this device's may differ)
+  const waitingIds = box.get('approve_action') ? (await waitingActions().catch(() => [])).map((a) => a.id) : [];
+  const waiting = waitingIds.length ? await waitingSheet(waitingIds) : '';
   const lately = await latelySheet(startedAt);
   const keep = input.keep ?? [];
   const plan = planTools(box, { keep });
   const ends: RunEnd[] = [];
-  const kit = kitTools(box, { env, said: input.said, heard: input.heard, startedAt, effects, signal: input.signal }, plan, ends);
+  const kit = kitTools(box, { env, said: input.said, heard: input.heard, startedAt, waitingIds, effects, signal: input.signal }, plan, ends);
   // loaded once, kept for the conversation (append only: the same tools in the same order turn after turn)
   const remember = (names: string[]) => {
     for (const n of names) if (plan.later.has(n) && !keep.includes(n)) keep.push(n);
@@ -217,6 +220,9 @@ export async function agentTurn(input: TurnInput): Promise<TurnResult> {
   // the listener asked for more than one thing ("move it and remind me the day before"): the first step does not end
   // the turn even when its tools finished, so the model can do the rest (one more step, only then)
   const several = SEVERAL.test(input.said);
+  // "Buy batteries." while something waits for a yes: the model drops what waits (cancel_action) and then proposes the
+  // new thing in its next step. Only a plain "no" ends the turn on the cancel alone.
+  const plainNo = classifyAnswer(input.said) === 'no';
   let seen = 0;
   let changeSteps = 0;
   let last: RunEnd[] = [];
@@ -225,6 +231,7 @@ export async function agentTurn(input: TurnInput): Promise<TurnResult> {
     seen = ends.length;
     const finished = names.length > 0 && last.length === names.length && last.every((e) => (e.exact || (e.ok && e.said)) && !e.more);
     if (!finished) return false;
+    if (!plainNo && last.every((e) => e.name === 'cancel_action')) return false;
     // the first step that CHANGED something (a look-up before it does not count) leaves room for the rest of "... and ..."
     changeSteps++;
     return !(several && changeSteps === 1);
@@ -232,8 +239,9 @@ export async function agentTurn(input: TurnInput): Promise<TurnResult> {
   const system = `${input.system}\n\n${selfKnowledge(box, plan)}`;
   const changed = input.last ? changesSince(box, input.last) : '';
   const user = [changed, lately, waiting, input.user].filter(Boolean).join('\n\n');
-  const run = (u: string) =>
+  const run = (u: string, seenAlready = false) =>
     runAgent({
+      seenAlready,
       brain: input.brain,
       system,
       user: u,
@@ -253,7 +261,8 @@ export async function agentTurn(input: TurnInput): Promise<TurnResult> {
   // a change in another account talked about but never proposed ("deleting it needs your confirmation, the app will
   // ask") leaves no Yes/No card, so the listener's yes does nothing: the model gets one more step to call the tool
   if (talkedNotProposed(res.text, effects, box, input) && !input.signal?.aborted && (!input.deadline || input.deadline - Date.now() > 4000)) {
-    const again = await run(`${user}\n\n${NOT_PROPOSED_NOTE(res.text)}`);
+    // the first run's tool results (and its answer, quoted in the note) are in the context: no approval in this run
+    const again = await run(`${user}\n\n${NOT_PROPOSED_NOTE(res.text)}`, res.calls.some((c) => c.name !== FIND_TOOLS));
     res = { ...again, calls: [...res.calls, ...again.calls], steps: res.steps + again.steps, ms: res.ms + again.ms };
   }
   // what the conversation used stays loaded for its next turns

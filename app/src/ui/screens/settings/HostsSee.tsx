@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { AlertTriangle, BellRing, Bot, CalendarDays, CloudSun, Heart, Mail, Newspaper, NotebookPen, RefreshCw, Sparkles, type LucideIcon } from 'lucide-react';
 import { hostsView, type SourceId, type SourceView } from '@/core/radio/hostsView';
 import { navigate } from '@/state/router';
+import { useTunedStationId } from '@/state/stations';
 import { Badge, Button, Card, SkeletonText } from '../../components';
 import { Hint, SectionCard, errorText, timeAgo, useLoad } from './account/parts';
 import HostsLookups from './HostsLookups';
@@ -90,7 +91,8 @@ function SourceCard({ s }: { s: SourceView }) {
 
 export default function HostsSee() {
   const [fresh, setFresh] = useState(0);
-  const view = useLoad(() => hostsView({ fresh: fresh > 0 }), [fresh]);
+  const stationId = useTunedStationId();
+  const view = useLoad(() => hostsView({ fresh: fresh > 0, stationId }), [fresh, stationId]);
   const data = view.data;
   return (
     <div className="aw-acct-stack aw-hostsee">

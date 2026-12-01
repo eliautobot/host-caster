@@ -32,6 +32,15 @@ if (distribution == 'direct' && releaseTaskRequested && !keystoreProps.getProper
     throw new GradleException("A direct build needs the app signing key properties file (not found at ${keystorePath})")
 }
 
+// Test builds next to the real app: a DEBUG build with -PhostcasterAppIdSuffix=.devtest (or HOSTCASTER_APP_ID_SUFFIX)
+// gets the application id com.hostcaster.app.devtest and the name "Host-Caster (test)", so it installs beside the
+// installed Host-Caster with its own data and sign-in and never touches it (every manifest authority and permission
+// uses ${applicationId}). Release builds ignore it.
+def appIdSuffix = ((project.findProperty('hostcasterAppIdSuffix') ?: System.getenv('HOSTCASTER_APP_ID_SUFFIX') ?: '') as String).trim()
+if (appIdSuffix && !(appIdSuffix ==~ /^(\.[a-z][a-z0-9_]*)+$/)) {
+    throw new GradleException("hostcasterAppIdSuffix must look like .devtest, got ${appIdSuffix}")
+}
+
 android {
     namespace = "com.hostcaster.app"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -41,6 +50,9 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode appVersionCode
         versionName appVersion
+        // the launcher and settings name (a test build with hostcasterAppIdSuffix says "Host-Caster (test)")
+        manifestPlaceholders['appLabel'] = '@string/app_name'
+        manifestPlaceholders['activityLabel'] = '@string/title_activity_main'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -59,6 +71,13 @@ android {
         }
     }
     buildTypes {
+        debug {
+            if (appIdSuffix) {
+                applicationIdSuffix appIdSuffix
+                manifestPlaceholders['appLabel'] = 'Host-Caster (test)'
+                manifestPlaceholders['activityLabel'] = 'Host-Caster (test)'
+            }
+        }
         release {
             // R8 shrinks and obfuscates; Capacitor's consumer rules keep the plugins (see proguard-rules.pro)
             minifyEnabled true

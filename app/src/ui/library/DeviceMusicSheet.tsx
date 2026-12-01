@@ -6,6 +6,7 @@ import { Folder, FolderPlus, Music2, RefreshCw, Settings2, Smartphone, X } from 
 import { deviceMusic, type DeviceMusicState } from '@/core/library/device';
 import { onForeground } from '@/core/native/links';
 import { Button, IconButton, Sheet, Toggle, toast } from '../components';
+import { useDevices } from '@/state/devices';
 import { dialogs } from './dialogs';
 import './deviceMusic.css';
 
@@ -312,7 +313,19 @@ function Results({ s }: { s: DeviceMusicState }) {
           description="When you open Host-Caster, new songs are added and deleted ones are removed."
         />
       </div>
-      <p className="aw-devmusic__note">These songs play only on this device. They are not uploaded and do not sync to your other devices.</p>
+      <SharingNote />
     </>
+  );
+}
+
+/** Where these songs can play: here only, or (Your devices sharing on) also on the person's other devices, streamed. */
+function SharingNote() {
+  const sharing = useDevices((d) => d.phase === 'ready' && Boolean(d.me?.serves) && d.canServe);
+  return (
+    <p className="aw-devmusic__note">
+      {sharing
+        ? 'Your songs stay on this device and are never uploaded. Your other devices can play them while this one shares its music (Settings, Your devices).'
+        : 'These songs play only on this device. They are not uploaded and do not sync to your other devices.'}
+    </p>
   );
 }

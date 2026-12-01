@@ -24,6 +24,8 @@ import { EmptyLibrary } from '../library/EmptyLibrary';
 import { AddMusicButton, ImportProgressCard, syncServer, usePickers } from '../library/importUi';
 import { playTracks } from '../library/play';
 import { TrackList } from '../library/TrackList';
+import { useCopies } from '../library/copies';
+import { LibraryDevicesCard } from '../devices/LibraryDevicesCard';
 import type { ScreenProps } from '.';
 import './Library.css';
 
@@ -55,6 +57,7 @@ const SOURCE_LABEL: Record<TrackSource, string> = {
   stream: 'Radio',
   subsonic: 'Subsonic',
   device: 'Device music',
+  remote: 'Your devices',
 };
 
 /** Library (owner: player agent): songs, albums, artists, playlists, liked; import, streams, server library. */
@@ -65,7 +68,8 @@ export default function Library({ query }: ScreenProps) {
   const setTab = (t: LibraryTab) => navigate(t === 'songs' ? '/library' : `/library?tab=${t}`, { replace: true });
   const [q, setQ] = useState('');
   const [sort, setSort] = useState<TrackSort>('added');
-  const [source, setSource] = useState<TrackSource | 'all'>('all');
+  // ?source=server (from Your devices: "This server's library") starts on that source
+  const [picked, setSource] = useState<TrackSource | 'all'>(() => (query.source && query.source in SOURCE_LABEL ? (query.source as TrackSource) : 'all'));
   const { tracks, playlists, ready } = useLibrary();
   const [bytes, setBytes] = useState<number>();
   const pickers = usePickers();
@@ -79,9 +83,14 @@ export default function Library({ query }: ScreenProps) {
   }, [tracks.length]);
 
   const sources = useMemo(() => [...new Set(tracks.map((t) => t.source))], [tracks]);
-  const pool = useMemo(() => (source === 'all' ? tracks : tracks.filter((t) => t.source === source)), [tracks, source]);
+  const source = picked !== 'all' && !sources.includes(picked) ? 'all' : picked;
+  // Your devices: a song here and on another device is one entry (this device's copy, "Also on <device>")
+  const { tracks: once, alsoOn } = useCopies(tracks);
+  const pool = useMemo(() => (source === 'all' ? once : once.filter((t) => t.source === source)), [once, source]);
   const songs = useMemo(() => sortTracks(searchTracks(pool, q), sort), [pool, q, sort]);
-  const liked = useMemo(() => sortTracks(searchTracks(tracks.filter((t) => t.liked), q), 'added'), [tracks, q]);
+  const likedAll = useMemo(() => tracks.filter((t) => t.liked), [tracks]);
+  const { tracks: likedOnce, alsoOn: likedAlsoOn } = useCopies(likedAll);
+  const liked = useMemo(() => sortTracks(searchTracks(likedOnce, q), 'added'), [likedOnce, q]);
   const albums = useMemo(() => groupAlbums(pool).filter((a) => !q || matchesName(`${a.title} ${a.artist}`, q)), [pool, q]);
   const artists = useMemo(() => groupArtists(pool).filter((a) => !q || matchesName(a.name, q)), [pool, q]);
   const lists = useMemo(() => playlists.filter((p) => !q || matchesName(p.name, q)), [playlists, q]);
@@ -111,6 +120,7 @@ export default function Library({ query }: ScreenProps) {
     >
       {pickers.inputs}
       <ImportProgressCard />
+      <LibraryDevicesCard />
       {empty ? (
         <EmptyLibrary pickers={pickers} />
       ) : (
@@ -156,6 +166,7 @@ export default function Library({ query }: ScreenProps) {
               </ListBar>
               <TrackList
                 tracks={songs}
+                alsoOn={alsoOn}
                 from="Your library"
                 empty={<EmptyState size="compact" icon={Search} title="No songs match" description="Try another word." />}
               />
@@ -200,6 +211,7 @@ export default function Library({ query }: ScreenProps) {
               <ListBar tracks={liked} />
               <TrackList
                 tracks={liked}
+                alsoOn={likedAlsoOn}
                 from="Liked songs"
                 to="/library/liked"
                 empty={

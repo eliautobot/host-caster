@@ -1,5 +1,6 @@
 // Prompts for AI hosts. The radio voice: short spoken sentences, facts only from the packet, natural song intros
 // and outros, hosts talking to each other, persona + avoid list, no repeats of recent breaks.
+import { offlineAnswer } from '../devices/remoteInfo';
 import type { BreakLine, ContextPacket, Host, Station, TalkLength } from '../types';
 import { emailDetailFacts, eventDetailFacts, newsDetailFacts } from '../agent/brief';
 import { lifeEventInfo } from '../context/life';
@@ -184,6 +185,8 @@ export function factsSheet(plan: BreakPlan, packet: ContextPacket, station: Stat
     (plan.kind === 'callin' || plan.kind === 'stream') && packet.songBefore ? `PLAYING NOW, quietly under your voices: ${songLabel(packet.songBefore)}.` : '',
     plan.request?.found
       ? `SONG REQUEST ${plan.requestFrom === 'app' ? "from the listener's AI assistant" : 'from the listener'}: ${songLabel(plan.request.found)}. It plays ${plan.kind === 'callin' ? 'after the song that is on now' : 'right after this break'}. Name it ONCE in the whole break, ${requestPlace(plan, packet)}; never name it twice.`
+      : plan.request?.offline
+        ? `SONG REQUEST ${plan.requestFrom === 'app' ? "from the listener's AI assistant" : 'from the listener'}: ${q(plan.request.query)}. It is only on ${plan.request.offline}, another of the listener's devices, which is offline right now, so it cannot play. Say so plainly, like: "${offlineAnswer(plan.request.offline)}"`
       : plan.request
         ? `SONG REQUEST ${plan.requestFrom === 'app' ? "from the listener's AI assistant" : 'from the listener'}: ${q(plan.request.query)}. It is NOT in their music library, so it cannot play. Say so kindly; they can add it to their library.`
         : '',

@@ -22,3 +22,14 @@ export function playbackErrorKind(err: unknown): PlaybackErrorKind {
   const kind = (err as { kind?: unknown } | null)?.kind;
   return kind === 'unplayable' || kind === 'needs-gesture' ? kind : 'failed';
 }
+
+/**
+ * The device a song is on is offline (Your devices). 'failed' when it was asked for; checked ahead, the song is left
+ * out of what comes next without being remembered (the device can come back any time).
+ */
+export class DeviceOfflineError extends PlaybackError {
+  readonly offline = true;
+  constructor(message: string) {
+    super(message, 'failed');
+  }
+}

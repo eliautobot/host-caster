@@ -4,6 +4,7 @@ import { isDesktop, isNative, sellsPlans } from '@/core/native';
 import { usePlan } from '@/state/plan';
 import { dateText, planName } from '../../online/parts';
 import { auth, request, sync } from '@/core/api';
+import { LOCKED_NOTE } from '@/core/api/syncLock';
 import type { ApiIdentity, SignInProvider } from '@/core/types';
 import { navigate } from '@/state/router';
 import { useSession } from '@/state/session';
@@ -30,13 +31,19 @@ function SyncLine() {
     case 'error':
       return <>Sync problem: {s.error}</>;
     case 'idle':
-      return s.songsRefused ? (
+      return (
         <>
-          Synced {timeAgo(s.lastSyncedAt)}. {s.songsRefused.toLocaleString()} songs stay on this device only: your account holds{' '}
-          {(s.songsMax ?? 0).toLocaleString()} synced songs and lists.
+          {s.songsRefused ? (
+            <>
+              Synced {timeAgo(s.lastSyncedAt)}. {s.songsRefused.toLocaleString()} songs stay on this device only: your account holds{' '}
+              {(s.songsMax ?? 0).toLocaleString()} synced songs and lists.
+            </>
+          ) : (
+            <>Synced {timeAgo(s.lastSyncedAt)}</>
+          )}
+          {/* Your devices locks the synced lists; a device without the key keeps its own copy */}
+          {s.locked ? <>{s.songsRefused ? ' ' : '. '}{LOCKED_NOTE}.</> : null}
         </>
-      ) : (
-        <>Synced {timeAgo(s.lastSyncedAt)}</>
       );
     case 'choice':
       return <>Waiting for your answer: add the stations and hosts on this device to your account?</>;

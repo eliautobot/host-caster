@@ -6,7 +6,7 @@ import { generate } from '../ai/generate';
 import { extractJson } from '../ai/json';
 import { api, ApiError } from '../api/client';
 import { notion } from '../api/notion';
-import { getInbox, markInboxUsed } from '../context/sources';
+import { getInbox } from '../context/sources';
 import { getSettings, kvGet, kvSet, listBreaks } from '../db';
 import type { Brain, Host, InboxItem, Station } from '../types';
 import { ASK_SYSTEM, checkAsk, mightAskToWrite, parseAskOffline, spokenProblem, type NotionAsk, type NotionWrite } from './notionAsk';
@@ -72,8 +72,11 @@ export async function takeNotionWrite(said: string, station: Station, signal?: A
   return ask ? sendAsk(ask, 'call') : undefined;
 }
 
-/** The oldest AI-app note or segment that asks to add something to Notion: written once (by ref) and used up. */
-export async function nextInboxNotionWrite(station: Station): Promise<NotionWrite | undefined> {
+/**
+ * The oldest AI-app note or segment that asks to add something to Notion, read into one ask (nothing is written here:
+ * a note from an AI app is only ever proposed, see actions/inbox.ts).
+ */
+export async function nextInboxNotionAsk(station: Station): Promise<{ item: InboxItem; ask: NotionAsk } | undefined> {
   if (!(await connectedHere())) return undefined;
   const settings = await getSettings();
   const items = await getInbox(settings.connections.aiApps?.enabled !== false);
@@ -82,9 +85,7 @@ export async function nextInboxNotionWrite(station: Station): Promise<NotionWrit
   const brain = await stationBrain(station);
   for (const item of candidates.slice(0, 2)) {
     const ask = await understandAsk(item.text, brain);
-    if (!ask) continue;
-    await markInboxUsed([item.id]);
-    return sendAsk(ask, 'app', `inbox:${item.id}`);
+    if (ask) return { item, ask };
   }
   return undefined;
 }

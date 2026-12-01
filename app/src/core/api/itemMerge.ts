@@ -2,6 +2,8 @@
 // any device (YouTube, Spotify, an internet stream, a Subsonic or server library song); files stay on their device.
 // Records are keyed by '<source>:<ref>', never by the local track id: two devices that imported the same video hold
 // different ids for it.
+import { catalogSongId, isRemoteTrack, parseRemoteRef, remoteTrackId } from '../devices/remoteTracks';
+import { REMOTE_TRACK_PREFIX } from '../devices/types';
 import type { Track, TrackSource } from '../types';
 import { stableStringify } from './merge';
 
@@ -16,6 +18,8 @@ export interface SyncItem<D = unknown> {
   data?: D;
   /** members: the server version this list was edited from (0 = none); the server refuses it when that changed */
   base?: number;
+  /** unplayable, never sent: the mark's own time here when the record went up one ms newer (sealed again) */
+  localAt?: number;
 }
 
 export const SYNCED_SOURCES: readonly TrackSource[] = ['youtube', 'spotify', 'stream', 'subsonic', 'server'];
@@ -146,22 +150,66 @@ export function quickHash(value: unknown): string {
 
 // ---- playlist lists -------------------------------------------------------------------------------------------------
 
-/** A song that stays on its device travels as '#<its track id>' (other devices count it, they cannot play it). */
+/**
+ * A song that stays on its device travels as '#<its track id>' (other devices count it, they cannot play it), or, when
+ * that device is in Your devices, as '@<deviceId>/<songId>' (songId: its id in that device's catalog): every device of
+ * Your devices maps it to its own row (the device that has the file: the file; the others: 'rmt-<deviceId>-<songId>').
+ */
 const DEVICE_ONLY = '#';
+const ON_DEVICE = '@';
 
-/** Local track ids -> the list as it syncs (song keys, '#id' for files, unknown ids kept as they are). */
-export function wireMembers(trackIds: string[], byId: Map<string, Pick<Track, 'source' | 'ref'>>): string[] {
+/** A file on this device (it is in this device's catalog when it shares). */
+export const isDeviceFile = (t: Pick<Track, 'source'>): boolean => t.source === 'local' || t.source === 'device';
+
+/** 'rmt-<deviceId>-<songId>' (a remote row that is gone) -> '<deviceId>/<songId>' (song ids hold no '-') */
+function remoteIdRef(id: string): string | undefined {
+  if (!id.startsWith(REMOTE_TRACK_PREFIX)) return undefined;
+  const i = id.lastIndexOf('-');
+  const ref = `${id.slice(REMOTE_TRACK_PREFIX.length, i)}/${id.slice(i + 1)}`;
+  return i > REMOTE_TRACK_PREFIX.length && parseRemoteRef(ref) ? ref : undefined;
+}
+
+/**
+ * Local track ids -> the list as it syncs (song keys; files '@<deviceId>/<songId>' when `deviceId`, this device's id in
+ * Your devices, is known, else '#id'; another device's songs '@'; unknown ids kept as they are).
+ */
+export function wireMembers(trackIds: string[], byId: Map<string, Pick<Track, 'source' | 'ref'> & Partial<Track>>, deviceId?: string): string[] {
   return trackIds.map((id) => {
     const t = byId.get(id);
-    if (t) return isSyncedTrack(t) ? trackKey(t) : `${DEVICE_ONLY}${id}`;
-    // not here: a song key from another device stays a key; a file from another device stays its '#id'
-    return splitKey(id) ? id : `${DEVICE_ONLY}${id}`;
+    if (t) {
+      if (isSyncedTrack(t)) return trackKey(t);
+      if (isRemoteTrack(t) && parseRemoteRef(t.ref)) return `${ON_DEVICE}${t.ref}`;
+      if (deviceId && isDeviceFile(t)) return `${ON_DEVICE}${deviceId}/${catalogSongId(t)}`;
+      return `${DEVICE_ONLY}${id}`;
+    }
+    // not here: a song key from another device stays a key; a song of a device of Your devices stays '@'; a file from
+    // another device stays its '#id'
+    if (splitKey(id)) return id;
+    const ref = remoteIdRef(id);
+    return ref ? `${ON_DEVICE}${ref}` : `${DEVICE_ONLY}${id}`;
   });
 }
 
-/** The synced list -> local track ids (a key with no song here, or another device's file, keeps its place). */
-export function localMembers(keys: string[], idByKey: Map<string, string>): string[] {
-  return keys.map((k) => (k.startsWith(DEVICE_ONLY) ? k.slice(1) : (idByKey.get(k) ?? k)));
+/** This device in Your devices: its id and its own files by catalog song id. */
+export interface DeviceSide {
+  deviceId: string;
+  idBySong: Map<string, string>;
+}
+
+/**
+ * The synced list -> local track ids (a key with no song here, or another device's file, keeps its place). '@' entries
+ * of this device's files become the file's id; those of other devices (or of a file that is gone) 'rmt-<device>-<song>'.
+ */
+export function localMembers(keys: string[], idByKey: Map<string, string>, here?: DeviceSide): string[] {
+  return keys.map((k) => {
+    if (k.startsWith(DEVICE_ONLY)) return k.slice(1);
+    if (k.startsWith(ON_DEVICE)) {
+      const r = parseRemoteRef(k.slice(1));
+      if (!r) return k;
+      return (r.deviceId === here?.deviceId ? here.idBySong.get(r.songId) : undefined) ?? remoteTrackId(r.deviceId, r.songId);
+    }
+    return idByKey.get(k) ?? k;
+  });
 }
 
 /**

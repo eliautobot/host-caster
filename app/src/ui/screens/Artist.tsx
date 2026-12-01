@@ -7,14 +7,17 @@ import { Page } from '../layout/Page';
 import { AlbumCard } from '../library/cards';
 import { CollectionHero } from '../library/CollectionHero';
 import { TrackList } from '../library/TrackList';
+import { useCopies } from '../library/copies';
 import type { ScreenProps } from '.';
 
 const TOP = 5;
 
 /** An artist from your library: top songs and albums (owner: player agent). */
 export default function Artist({ params }: ScreenProps) {
-  const tracks = useLibrary((s) => s.tracks);
+  const library = useLibrary((s) => s.tracks);
   const ready = useLibrary((s) => s.ready);
+  // Your devices: a song here and on another device is listed once (this device's copy)
+  const { tracks, alsoOn } = useCopies(library);
   const artist = useMemo(() => groupArtists(tracks).find((a) => a.id === params.id), [tracks, params.id]);
   const [all, setAll] = useState(false);
   const songs = useMemo(() => (artist ? sortTracks(artist.tracks, 'plays') : []), [artist]);
@@ -49,7 +52,7 @@ export default function Artist({ params }: ScreenProps) {
           ) : undefined
         }
       />
-      <TrackList tracks={shown} label={`Songs by ${artist.name}`} from={`Artist · ${artist.name}`} />
+      <TrackList tracks={shown} alsoOn={alsoOn} label={`Songs by ${artist.name}`} from={`Artist · ${artist.name}`} />
       {artist.albums.length > 0 && (
         <section className="aw-section-gap">
           <SectionHeader title="Albums" />

@@ -1,0 +1,313 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { createEmitter } from '../../util/emitter';
+import type { DeviceHub, DeviceHubEvents, SignalPayload } from '../types';
+import { LinkError, LinkManager } from './links';
+import { memoryPair } from './memory';
+import type { DirectAttempt, DirectConnector, DirectOptions } from './peer';
+import type { Responder } from './session';
+import type { Transport } from './transport';
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** the server's hub as seen by each device: signals arrive opened, relay frames with the sender's id */
+class FakeHub implements DeviceHub {
+  connected = true;
+  iceServers: RTCIceServer[] = [];
+  relay = true;
+  sent: SignalPayload[] = [];
+  relayed = 0;
+  private emitter = createEmitter<DeviceHubEvents>();
+
+  constructor(
+    readonly me: string,
+    private net: Map<string, FakeHub>,
+  ) {
+    net.set(me, this);
+  }
+
+  online(id: string): boolean {
+    return Boolean(this.net.get(id)?.connected);
+  }
+
+  async signal(to: string, payload: SignalPayload): Promise<boolean> {
+    if (!this.connected) return false;
+    this.sent.push(payload);
+    const peer = this.net.get(to);
+    if (!peer?.connected) {
+      setTimeout(() => this.emit('signal-failed', { to, reason: 'offline' }), 0);
+      return true;
+    }
+    const copy = JSON.parse(JSON.stringify(payload)) as SignalPayload;
+    setTimeout(() => peer.emit('opened', { from: this.me, payload: copy }), 0);
+    return true;
+  }
+
+  sendBinary(to: string, data: Uint8Array): boolean {
+    if (!this.connected) return false;
+    const peer = this.net.get(to);
+    if (!this.relay) {
+      setTimeout(() => this.emit('relay-failed', { to, reason: 'off' }), 0);
+      return true;
+    }
+    if (!peer?.connected) return true;
+    this.relayed++;
+    const copy = data.slice();
+    setTimeout(() => peer.emit('binary', { from: this.me, data: copy }), 0);
+    return true;
+  }
+
+  on<K extends keyof DeviceHubEvents>(event: K, cb: (e: DeviceHubEvents[K]) => void): () => void {
+    return this.emitter.on(event, cb);
+  }
+
+  emit<K extends keyof DeviceHubEvents>(event: K, e: DeviceHubEvents[K]): void {
+    this.emitter.emit(event, e);
+  }
+}
+
+/** WebRTC stand-in: offer -> answer -> a memory transport pair; `works: false` never connects */
+function fakeDirect(state: { works: boolean; tries: number }): DirectConnector {
+  const pending = new Map<string, (t: Transport) => void>();
+  return (opts: DirectOptions): DirectAttempt => {
+    let resolve!: (t: Transport) => void;
+    let reject!: (e: Error) => void;
+    const opened = new Promise<Transport>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    opened.catch(() => undefined);
+    const timer = setTimeout(() => reject(new Error('timeout')), opts.timeoutMs);
+    if (opts.initiator) {
+      state.tries++;
+      pending.set(opts.sid, (t) => {
+        clearTimeout(timer);
+        resolve(t);
+      });
+      void opts.send({ kind: 'offer', sid: opts.sid, sdp: 'v=0 fake' });
+    } else {
+      void opts.send({ kind: 'answer', sid: opts.sid, sdp: 'v=0 fake answer' }).then(() => {
+        if (!state.works) return;
+        const [a, b] = memoryPair();
+        clearTimeout(timer);
+        resolve(b);
+        setTimeout(() => pending.get(opts.sid)?.(a), 0);
+      });
+    }
+    return {
+      sid: opts.sid,
+      opened,
+      signal: (p) => {
+        if (p.kind === 'bye') reject(new Error(p.reason === 'not-sharing' ? 'not-sharing' : `bye-${p.reason}`));
+      },
+      close: (reason) => reject(new Error(reason)),
+    };
+  };
+}
+
+const song = Uint8Array.from({ length: 300_000 }, (_, i) => (i * 5 + 1) & 0xff);
+const respond: Responder = (r, out) => {
+  if (r.kind !== 'read') return out.error('not_found', 'no');
+  void (async () => {
+    out.head({ total: song.length, start: 0, end: song.length - 1, mime: 'audio/mpeg' });
+    try {
+      await out.write(song);
+      out.end();
+    } catch {
+      // cancelled
+    }
+  })();
+};
+
+const managers: LinkManager[] = [];
+function world(opts: { direct?: boolean; relay?: boolean; sharing?: boolean; idleMs?: number } = {}) {
+  const net = new Map<string, FakeHub>();
+  const hp = new FakeHub('player', net);
+  const hs = new FakeHub('serving', net);
+  hp.relay = hs.relay = opts.relay ?? true;
+  const state = { works: opts.direct ?? true, tries: 0 };
+  let sharing = opts.sharing ?? true;
+  // devices each side no longer counts as approved
+  const removed = { player: new Set<string>(), serving: new Set<string>() };
+  // one stand-in network for both devices (the offer side waits for the answer side's transport)
+  const direct = fakeDirect(state);
+  const mk = (hub: FakeHub, serves: boolean) =>
+    new LinkManager({
+      hub,
+      sharing: () => serves && sharing,
+      respond,
+      direct,
+      openTimeoutMs: 60,
+      relayTimeoutMs: 500,
+      idleMs: opts.idleMs,
+      approved: (d) => !removed[hub.me as 'player' | 'serving'].has(d),
+    });
+  const player = mk(hp, false);
+  const serving = mk(hs, true);
+  player.start();
+  serving.start();
+  managers.push(player, serving);
+  return { player, serving, hp, hs, state, removed, setSharing: (on: boolean) => (sharing = on) };
+}
+
+afterEach(() => {
+  for (const m of managers.splice(0)) m.stop();
+});
+
+async function readAll(m: LinkManager, device = 'serving'): Promise<{ ok: boolean; bytes: number; code?: string }> {
+  const link = await m.open(device);
+  return new Promise((resolve) => {
+    let bytes = 0;
+    const h = link.read(
+      { song: 's1', start: 0 },
+      {
+        head: () => undefined,
+        data: (b) => {
+          bytes += b.length;
+          h.consumed(b.length);
+        },
+        end: () => resolve({ ok: true, bytes }),
+        error: (code) => resolve({ ok: false, bytes, code }),
+      },
+    );
+  });
+}
+
+describe('LinkManager', () => {
+  it('opens a direct link through sealed signals and reuses it', async () => {
+    const w = world();
+    expect(await readAll(w.player)).toEqual({ ok: true, bytes: song.length });
+    expect(await readAll(w.player)).toEqual({ ok: true, bytes: song.length });
+    expect(w.state.tries).toBe(1);
+    const [stat] = w.player.stats();
+    expect(stat).toMatchObject({ device: 'serving', role: 'player', transport: 'direct', requests: 2 });
+    expect(stat!.bytesIn).toBeGreaterThan(song.length * 2);
+    expect(w.serving.stats()[0]).toMatchObject({ device: 'player', role: 'server', transport: 'direct' });
+    // the offer and answer went as signals; no relay frames
+    expect(w.hp.sent.some((p) => p.kind === 'offer')).toBe(true);
+    expect(w.hs.sent.some((p) => p.kind === 'answer')).toBe(true);
+    expect(w.hp.relayed + w.hs.relayed).toBe(0);
+  });
+
+  it('falls back to the relay when no direct connection opens in time', async () => {
+    const w = world({ direct: false });
+    expect(await readAll(w.player)).toEqual({ ok: true, bytes: song.length });
+    expect(w.player.stats()[0]).toMatchObject({ transport: 'relay', active: 0 });
+    expect(w.hp.sent.map((p) => p.kind)).toContain('relay-hello');
+    expect(w.hs.sent.map((p) => p.kind)).toContain('relay-ack');
+    // the failed direct try was called off
+    expect(w.hp.sent.some((p) => p.kind === 'bye' && p.reason === 'failed')).toBe(true);
+    expect(w.hp.relayed).toBeGreaterThan(0);
+    expect(w.hs.relayed).toBeGreaterThan(5);
+  });
+
+  it('without a direct connection and with the relay off: unreachable', async () => {
+    const w = world({ direct: false, relay: false });
+    await expect(w.player.open('serving')).rejects.toMatchObject({ code: 'unreachable' });
+  });
+
+  it('a device that does not share says so (no relay try)', async () => {
+    const w = world({ sharing: false });
+    await expect(w.player.open('serving')).rejects.toMatchObject({ code: 'not_sharing' });
+    expect(w.hp.sent.some((p) => p.kind === 'relay-hello')).toBe(false);
+  });
+
+  it('an offline device fails at once', async () => {
+    const w = world();
+    w.hs.connected = false;
+    await expect(w.player.open('serving')).rejects.toBeInstanceOf(LinkError);
+    await expect(w.player.open('serving')).rejects.toMatchObject({ code: 'offline' });
+  });
+
+  it('forceRelay switches new links to the relay and back', async () => {
+    const w = world();
+    expect((await readAll(w.player)).ok).toBe(true);
+    expect(w.player.stats()[0]!.transport).toBe('direct');
+    w.player.forceRelay(true);
+    expect(w.player.relayForced).toBe(true);
+    expect((await readAll(w.player)).ok).toBe(true);
+    expect(w.player.stats().map((s) => s.transport)).toEqual(['relay']);
+    await wait(20);
+    // the serving side dropped the old direct link (bye) and keeps one link for this player
+    expect(w.serving.stats().map((s) => s.transport)).toEqual(['relay']);
+    w.player.forceRelay(false);
+    expect((await readAll(w.player)).ok).toBe(true);
+    expect(w.player.stats().map((s) => s.transport)).toEqual(['direct']);
+  });
+
+  it('closes an idle link and tells the other side', async () => {
+    const w = world({ idleMs: 50 });
+    expect((await readAll(w.player)).ok).toBe(true);
+    expect(w.player.stats()).toHaveLength(1);
+    await wait(120);
+    expect(w.player.stats()).toHaveLength(0);
+    expect(w.hp.sent.some((p) => p.kind === 'bye' && p.reason === 'closed')).toBe(true);
+    await wait(20);
+    expect(w.serving.stats()).toHaveLength(0);
+    // a new request opens a new link
+    expect((await readAll(w.player)).ok).toBe(true);
+    expect(w.state.tries).toBe(2);
+  });
+
+  it('a relay that the server stops (relay-failed) or a device that goes offline ends relayed links', async () => {
+    const w = world({ direct: false });
+    expect((await readAll(w.player)).ok).toBe(true);
+    expect(w.player.stats()[0]!.transport).toBe('relay');
+    w.hp.emit('relay-failed', { to: 'serving', reason: 'limit' });
+    expect(w.player.stats()).toHaveLength(0);
+    expect((await readAll(w.player)).ok).toBe(true);
+    w.hp.emit('presence', { online: ['player'] });
+    expect(w.player.stats()).toHaveLength(0);
+  });
+
+  it('a device removed from the account loses its open direct link on the serving side (hub devices event)', async () => {
+    const w = world();
+    expect((await readAll(w.player)).ok).toBe(true);
+    expect(w.serving.stats()).toHaveLength(1);
+    // the server dropped the player; the serving device learns it from the hub, the player never hears it
+    w.removed.serving.add('player');
+    w.hs.emit('devices', undefined);
+    expect(w.serving.stats()).toHaveLength(0);
+    await wait(20);
+    expect(w.player.stats()).toHaveLength(0); // the transport closed under it
+    // a new offer or relay-hello from it is refused
+    await expect(w.player.open('serving')).rejects.toBeInstanceOf(LinkError);
+    w.player.forceRelay(true);
+    await expect(w.player.open('serving')).rejects.toBeInstanceOf(LinkError);
+    expect(w.serving.stats()).toHaveLength(0);
+  });
+
+  it('the player side closes its link to a device that is not approved any more and does not open a new one', async () => {
+    const w = world();
+    expect((await readAll(w.player)).ok).toBe(true);
+    w.removed.player.add('serving');
+    w.player.peersChanged();
+    expect(w.player.stats()).toHaveLength(0);
+    await expect(w.player.open('serving')).rejects.toMatchObject({ code: 'not_allowed' });
+    // approved again (the list came back): links work again
+    w.removed.player.delete('serving');
+    expect((await readAll(w.player)).ok).toBe(true);
+  });
+
+  it('a read in flight ends when its device is removed', async () => {
+    const w = world();
+    const link = await w.player.open('serving');
+    const got = new Promise<string>((resolve) => {
+      link.read({ song: 's1', start: 0, window: 16 * 1024 }, { head: () => undefined, data: () => undefined, end: () => resolve('end'), error: (code) => resolve(code) });
+    });
+    await wait(10);
+    w.removed.serving.add('player');
+    w.hs.emit('devices', undefined);
+    expect(await got).toBe('link_lost');
+  });
+
+  it('sharing turned off closes serving links', async () => {
+    const w = world();
+    expect((await readAll(w.player)).ok).toBe(true);
+    w.setSharing(false);
+    w.serving.sharingChanged();
+    await wait(20);
+    expect(w.serving.stats()).toHaveLength(0);
+    expect(w.player.stats()).toHaveLength(0);
+    await expect(w.player.open('serving')).rejects.toMatchObject({ code: 'not_sharing' });
+  });
+});

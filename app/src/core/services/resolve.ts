@@ -38,6 +38,9 @@ export async function resolveTrackUrl(track: Track): Promise<string> {
       return subsonicStreamUrl(track.ref);
     case 'device':
       return deviceSongUrl(track);
+    case 'remote':
+      // a song on another of the person's devices (Your devices): loaded with the links code on first use
+      return (await import('../devices/stream')).remoteSongUrl(track);
     case 'spotify':
     case 'youtube':
       throw new Error(`${track.source} tracks play through their own adapter`);

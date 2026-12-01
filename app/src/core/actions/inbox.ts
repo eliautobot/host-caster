@@ -11,10 +11,10 @@ import { getProfile, getSettings } from '../db'
 import { kvGet, kvSet } from '../db/kv'
 import { learnFromWords } from '../memory/learn'
 import type { NotionWrite } from '../radio/notionAsk'
-import { nextInboxNotionWrite, stationHost } from '../radio/notionWrite'
+import { nextInboxNotionAsk, stationHost } from '../radio/notionWrite'
 import { parseTrackerCommand } from '../tracker/commands'
 import type { InboxItem, Station } from '../types'
-import { takeActionTurn, type ActionTurn } from './callin'
+import { askNotionFromApp, takeActionTurn, type ActionTurn } from './callin'
 
 export interface InboxTurn {
   action?: ActionTurn
@@ -75,11 +75,24 @@ async function agentInbox(station: Station, items: InboxItem[], now: number): Pr
 export async function nextInboxTurn(station: Station, now = Date.now()): Promise<InboxTurn | undefined> {
   const settings = await getSettings()
   const items = await getInbox(settings.connections.aiApps?.enabled !== false, now)
-  const byAgent = await agentInbox(station, items, now).catch(() => undefined)
+  let failed = false
+  const byAgent = await agentInbox(station, items, now).catch(() => {
+    failed = true
+    return undefined
+  })
   if (byAgent) return byAgent.action || byAgent.notion ? byAgent : undefined
-  // no AI brain: the plain command reader (a Notion note, then Your list)
-  const notion = await nextInboxNotionWrite(station).catch(() => undefined)
-  if (notion) return { notion }
+  // the hosts' turn did not work this time: nothing acts on the note by itself (the hosts can still mention it)
+  if (failed) return undefined
+  // no AI brain: the plain command reader. A Notion ask from an AI app is proposed (read back on air, the listener's
+  // yes), never written by itself, and not at all while "Add to Notion" is off
+  const found = await nextInboxNotionAsk(station).catch(() => undefined)
+  if (found) {
+    await markInboxUsed([found.item.id])
+    if (settings.connections.agent?.policy?.notion_add !== 'off') {
+      const turn = await askNotionFromApp(found.ask, found.item.text, `inbox:${found.item.id}`).catch(() => undefined)
+      if (turn) return { action: turn }
+    }
+  }
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
   for (const item of items.filter((i) => i.kind === 'note' && parseTrackerCommand(i.text, { now: new Date(now), tz })).slice(0, 2)) {
     const turn = await takeActionTurn({ said: item.text, origin: 'ai-app', ref: `inbox:${item.id}`, now }).catch(() => undefined)

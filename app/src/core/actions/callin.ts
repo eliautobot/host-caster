@@ -230,6 +230,11 @@ async function askFor(type: ServerActionType, payload: Record<string, unknown>, 
   return { kind: 'asked', fact: `ACTION WAITING FOR A YES: ${r.action.summary}`, line: `${lead}${askLine(r.action, tz)}`.trim(), action: r.action }
 }
 
+/** A Notion ask from an AI app's note: proposed (read back on air, the listener's yes), never written by itself. */
+export function askNotionFromApp(ask: { kind: 'todo' | 'note'; text: string }, said: string, ref: string): Promise<ActionTurn> {
+  return askFor('notion.add', { kind: ask.kind, text: ask.text }, said, 'ai-app', ref)
+}
+
 export interface ActionTurnInput {
   said: string
   origin: 'call-in' | 'ai-app'

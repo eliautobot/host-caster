@@ -8,7 +8,9 @@
 // news and weather, the message thread, pending actions, research, counters.
 // Device data (kept): song files added on this device and device music folders (tracks 'local' and 'device', their
 // files and covers, they never sync), player volume and crossfade, device music settings, update notices, migration
-// markers, the theme and the server address.
+// markers, the theme and the server address. While the account stays signed in (its session is kept), this device's
+// Your devices identity, key and published marker of THAT account stay too (else "Keep only my account" would cut the
+// device off from Your devices); another account's go like any account data.
 import type { KvRecord, Track } from '../types';
 import { SETTINGS_ID } from '../types';
 import { db } from './db';
@@ -27,6 +29,10 @@ const DEVICE_KV: readonly RegExp[] = [
   // the user id that already picked a plan (checked against whoever signs in, holds nothing else)
   /^online:planChosen$/,
 ];
+
+/** Your devices rows kept for the account that stays signed in (when their userId is that account's) */
+const DEVICES_KEEP = /^devices:(identity|key|published)$/;
+const SESSION_KEY = 'api:session';
 
 /** Tracks that live on this device only (files added here, device music folders): never synced, never removed. */
 export const isDeviceTrack = (t: Pick<Track, 'source'>): boolean => t.source === 'local' || t.source === 'device';
@@ -57,6 +63,10 @@ export async function clearAccountData(opts: { keepKv?: readonly string[]; now?:
   const personal = [db.hosts, db.stations, db.brains, db.voices, db.breaks, db.profile, db.memories, db.tracker, db.journal, db.playlists];
   await db.transaction('rw', [...personal, db.settings, db.tracks, db.blobs, db.kv], async () => {
     const prev = await db.settings.get(SETTINGS_ID);
+    // the account that stays signed in: its Your devices identity and key stay with it
+    const session = keep.has(SESSION_KEY) ? ((await db.kv.get(SESSION_KEY)) as KvRecord<{ user?: { id?: string } }> | undefined)?.value : undefined;
+    const signedIn = session?.user?.id;
+    const keepDevices = (r: KvRecord) => Boolean(signedIn) && DEVICES_KEEP.test(r.id) && (r.value as { userId?: string } | undefined)?.userId === signedIn;
     for (const table of personal) await table.clear();
     await db.settings.clear();
     await db.tracks.filter((t) => !isDeviceTrack(t)).delete();
@@ -67,7 +77,7 @@ export async function clearAccountData(opts: { keepKv?: readonly string[]; now?:
       if (t.artworkId) used.add(t.artworkId);
     });
     await db.blobs.filter((b) => !used.has(b.id)).delete();
-    await db.kv.filter((r) => !isDeviceKv(r.id) && !keep.has(r.id)).delete();
+    await db.kv.filter((r) => !isDeviceKv(r.id) && !keep.has(r.id) && !keepDevices(r)).delete();
     await seedIfEmpty(db, now);
     if (prev) await db.settings.update(SETTINGS_ID, { theme: prev.theme, serverUrl: prev.serverUrl });
   });

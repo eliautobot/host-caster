@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { catalogSongId, remoteTrackId } from '../devices/remoteTracks';
 import type { Track } from '../types';
 import { dataHash, isSyncedTrack, localMembers, mergeLists, splitKey, trackData, trackFromData, trackKey, wireMembers } from './itemMerge';
 
@@ -81,5 +82,57 @@ describe('playlist lists', () => {
     expect(mergeLists(base, base, ['a', 'c'])).toEqual(['a', 'c']);
     // an addition at the start stays at the start
     expect(mergeLists(base, ['z', 'a', 'b', 'c'], base)).toEqual(['z', 'a', 'b', 'c']);
+  });
+});
+
+describe('playlist entries of files on Your devices', () => {
+  const dev = '3f2a9c1e-0b7d-4e55-9a11-2c3d4e5f6a7b';
+  const other = 'a1b2c3d4-0000-4000-8000-000000000001';
+  const file = track('file-1', 'device', 'desktop:Music/a.mp3');
+  const upload = track('up-1', 'local', 'blob-9');
+  const song = catalogSongId(file);
+  const remote = track(remoteTrackId(other, 'sabc123'), 'remote', `${other}/sabc123`);
+  const yt = track('y1', 'youtube', 'vid');
+
+  it('a device in Your devices sends its files as @<device>/<song>; others keep #id', () => {
+    const byId = new Map([file, upload, remote, yt].map((t) => [t.id, t]));
+    const ids = [yt.id, file.id, upload.id, remote.id, 'gone-file', remoteTrackId(other, 'sgone1'), 'youtube:elsewhere'];
+    expect(wireMembers(ids, byId, dev)).toEqual([
+      'youtube:vid',
+      `@${dev}/${song}`,
+      `@${dev}/${catalogSongId(upload)}`,
+      `@${other}/sabc123`,
+      '#gone-file',
+      `@${other}/sgone1`,
+      'youtube:elsewhere',
+    ]);
+    // without Your devices: files stay '#id' (another device's song row still says where it is)
+    expect(wireMembers([file.id, remote.id], byId)).toEqual(['#file-1', `@${other}/sabc123`]);
+  });
+
+  it('every device maps @ to its own row: the file on its device, rmt-<device>-<song> elsewhere', () => {
+    const keys = ['youtube:vid', `@${dev}/${song}`, `@${other}/sabc123`, '#x-1', `@${dev}/sgone`, '@not a ref'];
+    const idByKey = new Map([['youtube:vid', 'y1']]);
+    // on the device that has the file
+    expect(localMembers(keys, idByKey, { deviceId: dev, idBySong: new Map([[song, 'file-1']]) })).toEqual([
+      'y1',
+      'file-1',
+      remoteTrackId(other, 'sabc123'),
+      'x-1',
+      remoteTrackId(dev, 'sgone'),
+      '@not a ref',
+    ]);
+    // on any other device
+    expect(localMembers(keys, idByKey, { deviceId: other, idBySong: new Map([['sabc123', 'mine-9']]) })).toEqual([
+      'y1',
+      remoteTrackId(dev, song),
+      'mine-9',
+      'x-1',
+      remoteTrackId(dev, 'sgone'),
+      '@not a ref',
+    ]);
+    // round trip: what a device keeps goes back out the same
+    const here = localMembers(keys.slice(0, 5), idByKey, { deviceId: other, idBySong: new Map() });
+    expect(wireMembers(here, new Map([['y1', yt]]), other)).toEqual(keys.slice(0, 5));
   });
 });

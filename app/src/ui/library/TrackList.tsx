@@ -6,11 +6,15 @@ import type { Track } from '@/core/types';
 import { formatDuration } from '@/core/util/time';
 import { usePlayer } from '@/state/player';
 import { runAction } from '../actions';
-import { Artwork, IconButton, cx } from '../components';
+import { Artwork, IconButton, cx, toast } from '../components';
+import { useDevicesApi, useDevicesState } from '../devices/source';
+import { offlineText, remotePlace } from '../devices/view';
+import { alsoOnText } from './copies';
 import { playTracks } from './play';
 import { TrackMenuButton } from './TrackMenu';
 import { useReorder } from './useReorder';
 import './library.css';
+import '../devices/remote.css';
 
 const PAGE = 120;
 
@@ -33,15 +37,30 @@ export interface TrackListProps {
   /** "Playing from" in Now Playing, and where it links back to */
   from?: string;
   to?: string;
+  /** Your devices: track id -> other devices that also have the song (useCopies), shown "Also on <device>" */
+  alsoOn?: ReadonlyMap<string, readonly string[]>;
 }
 
-export function TrackList({ tracks, onPlay, numbered, showAlbum = true, playlistId, editing, empty, label = 'Songs', from, to }: TrackListProps) {
+export function TrackList({ tracks, onPlay, numbered, showAlbum = true, playlistId, editing, empty, label = 'Songs', from, to, alsoOn }: TrackListProps) {
   const [limit, setLimit] = useState(PAGE);
   const sentinel = useRef<HTMLDivElement>(null);
   // only the current track and play state: position ticks must not re-render the whole list
   const current = usePlayer((s) => s.track);
   const status = usePlayer((s) => s.status);
   const reorder = useReorder(tracks.length, (a, b) => editing?.onMove(a, b));
+  // songs on the account's other devices (Your devices): offline ones are dimmed and do not start
+  const devState = useDevicesState();
+  const devApi = useDevicesApi();
+  const offlinePlace = (t: Track) => {
+    const p = remotePlace(t, devState.devices, (id) => devApi.deviceName(id));
+    return p && !p.online ? p : undefined;
+  };
+  // a song that is also on other devices (shown once, this device's copy): "Also on <device>"
+  const alsoOnLabel = (t: Track) => {
+    const ids = alsoOn?.get(t.id);
+    if (!ids?.length) return undefined;
+    return alsoOnText(ids.map((id) => devState.devices.find((d) => d.id === id)?.name ?? devApi.deviceName(id) ?? 'another device'));
+  };
 
   useEffect(() => {
     const el = sentinel.current;
@@ -52,26 +71,33 @@ export function TrackList({ tracks, onPlay, numbered, showAlbum = true, playlist
   }, [limit, tracks.length]);
 
   if (!tracks.length) return <>{empty}</>;
-  const play = onPlay ?? ((i: number) => void playTracks(tracks, i, { shuffle: false, from: from ?? label, to: to ?? currentPath() }));
+  const playList = onPlay ?? ((i: number) => void playTracks(tracks, i, { shuffle: false, from: from ?? label, to: to ?? currentPath() }));
+  // a song on another device that is offline does not start; the row says why
+  const play = (i: number) => {
+    const away = offlinePlace(tracks[i]!);
+    if (away) toast({ title: offlineText(away), description: 'Its songs play again when Host-Caster runs on it.' });
+    else playList(i);
+  };
   const shown = editing ? tracks : tracks.slice(0, limit);
 
   return (
     <div className={cx('aw-tracks', numbered && 'aw-tracks--numbered', !showAlbum && 'aw-tracks--noalbum', editing && 'aw-tracks--editing')} role="list" aria-label={label}>
       {shown.map((t, i) => {
         const isCurrent = current?.id === t.id;
+        const away = offlinePlace(t);
         return (
           <div
             key={`${t.id}-${i}`}
             data-row
             role="listitem"
-            className={cx('aw-track', isCurrent && 'is-current', reorder.draggingIndex === i && 'is-dragging')}
+            className={cx('aw-track', isCurrent && 'is-current', reorder.draggingIndex === i && 'is-dragging', away && 'is-offline')}
             style={reorder.rowStyle(i)}
           >
             <div
               className="aw-track__main"
               role="button"
               tabIndex={0}
-              aria-label={`Play ${t.title} by ${t.artist}`}
+              aria-label={away ? `${t.title} by ${t.artist}, ${offlineText(away)}` : `Play ${t.title} by ${t.artist}`}
               onClick={() => !editing && play(i)}
               onKeyDown={(e) => {
                 if ((e.key === 'Enter' || e.key === ' ') && !editing && e.target === e.currentTarget) {
@@ -103,6 +129,8 @@ export function TrackList({ tracks, onPlay, numbered, showAlbum = true, playlist
                 <span className="aw-track__title aw-truncate">{t.title}</span>
                 <span className="aw-track__sub aw-truncate">
                   {t.liked && <Heart className="aw-track__liked-dot" aria-label="Liked" fill="currentColor" strokeWidth={0} />}
+                  {away && <span className="aw-track__offline">{offlineText(away)} · </span>}
+                  {!away && alsoOnLabel(t) && <span className="aw-track__also">{alsoOnLabel(t)} · </span>}
                   {t.source === 'stream' ? 'Live radio' : t.artist}
                   {t.source !== 'stream' && !numbered && showAlbum && <span className="aw-track__sub-album"> · {t.album}</span>}
                 </span>

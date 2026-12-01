@@ -7,6 +7,7 @@ import { EmptyState, SectionHeader, TextField } from '../components';
 import { Page } from '../layout/Page';
 import { AlbumCard, ArtistCard, PlaylistCard } from '../library/cards';
 import { TrackList } from '../library/TrackList';
+import { useCopies } from '../library/copies';
 import type { ScreenProps } from '.';
 import './Library.css';
 
@@ -14,15 +15,17 @@ import './Library.css';
 export default function LibrarySearch({ query }: ScreenProps) {
   const [q, setQ] = useState(query.q ?? '');
   const { tracks, playlists } = useLibrary();
+  // Your devices: a song here and on another device is one result (this device's copy, "Also on <device>")
+  const { tracks: once, alsoOn } = useCopies(tracks);
   const r = useMemo(() => {
     if (!q.trim()) return undefined;
     return {
-      songs: searchTracks(tracks, q).slice(0, 50),
-      albums: groupAlbums(tracks).filter((a) => matchesName(`${a.title} ${a.artist}`, q)).slice(0, 12),
-      artists: groupArtists(tracks).filter((a) => matchesName(a.name, q)).slice(0, 12),
+      songs: searchTracks(once, q).slice(0, 50),
+      albums: groupAlbums(once).filter((a) => matchesName(`${a.title} ${a.artist}`, q)).slice(0, 12),
+      artists: groupArtists(once).filter((a) => matchesName(a.name, q)).slice(0, 12),
       playlists: playlists.filter((p) => matchesName(p.name, q)).slice(0, 12),
     };
-  }, [q, tracks, playlists]);
+  }, [q, once, playlists]);
   const byId = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
   const nothing = r && !r.songs.length && !r.albums.length && !r.artists.length && !r.playlists.length;
 
@@ -61,7 +64,7 @@ export default function LibrarySearch({ query }: ScreenProps) {
       {r && r.songs.length > 0 && (
         <section className="aw-search__section">
           <SectionHeader title="Songs" />
-          <TrackList tracks={r.songs} from={`Search · ${q}`} />
+          <TrackList tracks={r.songs} alsoOn={alsoOn} from={`Search · ${q}`} />
         </section>
       )}
       {r && r.albums.length > 0 && (

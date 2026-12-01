@@ -5,13 +5,17 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, Notification, powerMonitor, session, shell, Tray } from 'electron';
 import { APP_ORIGIN, handleAppProtocol, registerAppScheme } from './appProtocol.js';
+import { createAutostart, HIDDEN_ARG } from './autostart.js';
 import { startHelper } from './helper/server.js';
 import { createDeviceMusic } from './deviceMusic.js';
+import { deviceName } from './deviceName.js';
 import { createKeychain } from './keychain.js';
 import { linksIn, registerLinkHandler } from './links.js';
-import { createSettings } from './settings.js';
+import { allowedRemoteRequest, createRemoteStream, REMOTE_PREFIX } from './remoteStream.js';
+import { createSettings, TRAY_KEYS } from './settings.js';
+import { closeAction, createTray, linuxTraySupport, showClosedNotice } from './tray.js';
 import { autoUpdaterHook, createUpdates } from './updates.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -59,9 +63,27 @@ let rendererReady = false;
 let win;
 let helper;
 let quitting = false;
+/**
+ * Windows asked whether the session may end (sign-out, shutdown, restart). Another program can still cancel it, so
+ * this is not `quitting`: it lets the window close meanwhile and clears itself (SESSION_END_MS, or the window is used
+ * again). 'session-end' (the session really ends) sets `quitting`.
+ */
+let sessionEnding = false;
+let sessionEndTimer;
+const SESSION_END_MS = 15_000;
+const endingSession = (on) => {
+  clearTimeout(sessionEndTimer);
+  sessionEnding = on;
+  if (on) sessionEndTimer = setTimeout(() => (sessionEnding = false), SESSION_END_MS);
+};
+// --hidden (open at sign-in, tray.js): the window stays in the tray until the person opens it
+let hideAtStart = process.argv.includes(HIDDEN_ARG) || env.HOSTCASTER_START_HIDDEN === '1';
 
 function showWindow() {
-  if (!win) return;
+  if (!win) {
+    if (app.isReady()) createWindow();
+    return;
+  }
   if (win.isMinimized()) win.restore();
   if (!win.isVisible()) win.show();
   win.focus();
@@ -77,7 +99,7 @@ function deliverLink(url) {
 app.on('second-instance', (_e, argv) => {
   const links = linksIn(argv);
   if (links.length) for (const l of links) deliverLink(l);
-  else showWindow();
+  else if (!argv.includes(HIDDEN_ARG)) showWindow();
 });
 app.on('will-finish-launching', () => {
   app.on('open-url', (e, url) => {
@@ -132,6 +154,64 @@ const windowState = () => ({
   focused: Boolean(win?.isFocused()),
 });
 
+// ---- songs from the person's other devices (app://host-caster/_remote/, fed by the page: remoteStream.js) ---------
+const remote = createRemoteStream({
+  target: () => (win && !win.webContents.isDestroyed() ? win.webContents : null),
+  origin: APP_ORIGIN,
+  log,
+});
+
+// ---- tray, open at sign-in (tray.js, autostart.js) -------------------------------------------------------------------
+/** a tray this desktop shows (some Linux desktops have none: then closing the window quits) */
+let trayUsable = process.platform !== 'linux';
+const tray = createTray({
+  electron: { Tray, Menu, nativeImage },
+  // the packaged icon (scripts/stage.mjs copies it in), else the source tree's (a run without staging)
+  iconPaths: [join(here, 'icon.png'), join(here, '..', 'build', 'icon.png')],
+  onShow: () => showWindow(),
+  onQuit: () => app.quit(),
+  log,
+});
+const autostart = createAutostart({
+  app,
+  appPath: app.getAppPath(),
+  isPackaged: app.isPackaged,
+  log,
+});
+/** the setting asks for the tray icon (and this desktop shows one) */
+const wantsTray = () => trayUsable && settings.get().keepInTray;
+/** closing the window keeps Host-Caster running in the tray: only with an icon that is really there to come back */
+const keepsRunning = () => wantsTray() && tray.shown;
+const syncTray = () => (wantsTray() ? tray.show() : tray.hide());
+const traySettings = () => ({
+  keepInTray: settings.get().keepInTray,
+  openAtLogin: autostart.available && autostart.get(),
+  // no icon could be made (an empty icon, the system refused it): Settings says closing quits
+  trayAvailable: trayUsable && !tray.failed,
+  openAtLoginAvailable: autostart.available,
+  ...(autostart.needsApproval() ? { openAtLoginNeedsApproval: true } : {}),
+});
+/** the first close to the tray says so, once: marked as shown only after a notice really showed (else next time) */
+let noticeBusy = false;
+function closedToTray() {
+  if (settings.get().trayNoticeShown || noticeBusy) return;
+  noticeBusy = true;
+  log.info('window closed to the tray (first time)');
+  const icon = join(here, 'icon.png');
+  void showClosedNotice({ platform: process.platform, Notification, tray, iconPath: existsSync(icon) ? icon : undefined, log })
+    .then((shown) => {
+      if (shown) settings.set({ trayNoticeShown: true });
+      else log.warn('tray notice: could not be shown (will try again next time)');
+    })
+    .finally(() => (noticeBusy = false));
+}
+/** desktop settings as the page sees them (the tray ones go through hostcasterDesktop.tray) */
+const pageSettings = (s) => {
+  const out = { ...s, keychain: keychain.info() };
+  for (const k of TRAY_KEYS) delete out[k];
+  return out;
+};
+
 // ---- the window ------------------------------------------------------------------------------------------------------
 function createWindow() {
   win = new BrowserWindow({
@@ -158,7 +238,13 @@ function createWindow() {
     },
   });
   win.once('ready-to-show', () => {
-    if (env.HOSTCASTER_START_HIDDEN !== '1') win.show();
+    if (!hideAtStart) win.show();
+    else if (!keepsRunning()) {
+      // started hidden with no tray to come back from: in the taskbar, minimized
+      win.showInactive();
+      win.minimize();
+    }
+    hideAtStart = false;
   });
   // each event says what it means: on some window managers isMinimized()/isVisible() catch up a moment later
   const push = (over) => win?.webContents.send('desktop:window-state', { ...windowState(), ...over });
@@ -169,17 +255,26 @@ function createWindow() {
   win.on('focus', () => push({ focused: true }));
   win.on('blur', () => push({ focused: false }));
   win.on('close', (e) => {
-    // macOS: closing the window keeps the app (and the music) going, like Music; Quit ends it
-    if (process.platform === 'darwin' && !quitting) {
-      e.preventDefault();
-      win.hide();
-    }
+    // macOS: the window hides (the app and the music go on, like Music; Quit ends it). Elsewhere "Keep running in
+    // the tray" hides it when the tray icon is really there; the music and sharing with the other devices go on.
+    if (closeAction({ platform: process.platform, quitting, sessionEnding, keepsRunning: keepsRunning() }) !== 'hide') return;
+    e.preventDefault();
+    win.hide();
+    if (process.platform !== 'darwin') closedToTray();
   });
+  // Windows asks whether the session may end: the window may close meanwhile; a cancelled sign-out or shutdown
+  // leaves "Keep running in the tray" as it was (the flag clears itself)
+  win.on('query-session-end', () => endingSession(true));
+  win.on('session-end', () => {
+    quitting = true;
+  });
+  win.on('focus', () => sessionEnding && endingSession(false));
   win.on('closed', () => {
     win = undefined;
     rendererReady = false;
   });
   const wc = win.webContents;
+  remote.watch(wc);
   wc.on('will-navigate', (e, url) => {
     if (!url.startsWith(`${APP_ORIGIN}/`)) {
       e.preventDefault();
@@ -239,6 +334,7 @@ function bridge() {
           defaultServer: SERVER,
           site: SITE,
           helper: { url: helper.url, token: helper.token },
+          deviceName: deviceName(),
         }
       : null;
   });
@@ -248,8 +344,33 @@ function bridge() {
     return pendingLinks.splice(0);
   });
   handle('desktop:window-state', () => windowState());
-  handle('desktop:settings', () => ({ ...settings.get(), keychain: keychain.info() }));
-  handle('desktop:settings-set', (patch) => ({ ...settings.set(patch), keychain: keychain.info() }));
+  handle('desktop:settings', () => pageSettings(settings.get()));
+  handle('desktop:settings-set', (patch) => {
+    const p = { ...(patch && typeof patch === 'object' ? patch : {}) };
+    for (const k of TRAY_KEYS) delete p[k];
+    return pageSettings(settings.set(p));
+  });
+  // "Keep running in the tray" and "Open Host-Caster when I sign in" (Settings, Desktop app)
+  handle('desktop:tray', async () => {
+    if (process.platform === 'linux') {
+      trayUsable = await linuxTraySupport();
+      syncTray();
+    }
+    return traySettings();
+  });
+  handle('desktop:tray-set', (patch) => {
+    const p = patch && typeof patch === 'object' ? patch : {};
+    if (typeof p.keepInTray === 'boolean') {
+      settings.set({ keepInTray: p.keepInTray });
+      syncTray();
+    }
+    if (typeof p.openAtLogin === 'boolean' && autostart.available && p.openAtLogin !== autostart.get()) {
+      autostart.set(p.openAtLogin);
+      log.info(`open at sign-in ${p.openAtLogin ? 'on' : 'off'}`);
+    }
+    return traySettings();
+  });
+  remote.listen(ipcMain, fromApp);
   handle('desktop:update-check', () => updates.check({ manual: true }));
   handle('desktop:update-last', () => updates.last ?? null);
   handle('desktop:update-snooze', () => updates.snooze());
@@ -264,7 +385,7 @@ function bridge() {
     const u = updates.last;
     return u ? openExternal(u.page ?? u.url) : false;
   });
-  settings.onChange((s) => win?.webContents.send('desktop:settings', { ...s, keychain: keychain.info() }));
+  settings.onChange((s) => win?.webContents.send('desktop:settings', pageSettings(s)));
 }
 
 /**
@@ -279,6 +400,12 @@ function guardSession() {
   const allowed = new Set(['media', 'fullscreen', 'clipboard-sanitized-write', 'speaker-selection']);
   ses.setPermissionRequestHandler((_wc, permission, cb) => cb(allowed.has(permission)));
   ses.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
+  // songs from the person's other devices: only the app window's own frames may ask for them (remoteStream.js)
+  ses.webRequest.onBeforeRequest({ urls: [`${APP_ORIGIN}${REMOTE_PREFIX}*`] }, (d, cb) => {
+    const ok = allowedRemoteRequest(d, win && !win.webContents.isDestroyed() ? win.webContents.id : null, APP_ORIGIN);
+    if (!ok) log.warn('remote: refused a request from outside the app window');
+    cb({ cancel: !ok });
+  });
   ses.webRequest.onBeforeSendHeaders({ urls: ['https://www.youtube.com/embed/*', 'https://www.youtube-nocookie.com/embed/*'] }, (d, cb) => {
     const headers = { ...d.requestHeaders };
     if (!headers.Referer && !headers.referer) headers.Referer = YOUTUBE_REFERER;
@@ -289,8 +416,17 @@ function guardSession() {
 app.whenReady().then(async () => {
   if (process.platform === 'win32') app.setAppUserModelId('com.hostcaster.app');
   const appDir = env.HOSTCASTER_APP_DIR ?? join(app.getAppPath(), 'app-dist');
-  handleAppProtocol(appDir, deviceMusic);
+  handleAppProtocol(appDir, deviceMusic, remote);
   guardSession();
+  // the tray: Linux asks the desktop whether it shows one (meanwhile the helper starts)
+  const trayCheck = process.platform === 'linux' ? linuxTraySupport().catch(() => false) : Promise.resolve(true);
+  // macOS opened at sign-in: start in the menu bar like --hidden
+  if (autostart.openedAtLogin()) hideAtStart = true;
+  try {
+    autostart.refresh();
+  } catch (err) {
+    log.warn(`autostart: ${err.message}`);
+  }
   helper = await startHelper({
     dataDir: app.getPath('userData'),
     keychain,
@@ -305,12 +441,19 @@ app.whenReady().then(async () => {
       ...(env.HOSTCASTER_CHATGPT_CALLBACK_PORT ? { callbackPort: Number(env.HOSTCASTER_CHATGPT_CALLBACK_PORT) } : {}),
     },
   });
+  trayUsable = await trayCheck;
+  syncTray();
   bridge();
   buildMenu();
   registerLinkHandler(app, log);
   createWindow();
+  // Linux and macOS shutting down: quit for real (the window is not just hidden)
+  powerMonitor.on('shutdown', () => {
+    quitting = true;
+    app.quit();
+  });
   if (!(await autoUpdaterHook(log))) updates.start();
-  log.info(`started ${app.getVersion()} server=${SERVER}`);
+  log.info(`started ${app.getVersion()} server=${SERVER} tray=${trayUsable ? 'yes' : 'no'}${process.argv.includes(HIDDEN_ARG) ? ' hidden' : ''}`);
 });
 
 app.on('activate', () => {
@@ -325,5 +468,6 @@ app.on('window-all-closed', () => {
 });
 app.on('will-quit', () => {
   updates.stop();
+  tray.hide();
   void helper?.close();
 });

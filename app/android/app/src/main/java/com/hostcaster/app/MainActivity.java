@@ -11,6 +11,7 @@ import com.hostcaster.app.audio.HostCasterAudioPlugin;
 import com.getcapacitor.BridgeActivity;
 import com.hostcaster.app.music.DeviceMusicPlugin;
 import com.hostcaster.app.music.DeviceMusicStream;
+import com.hostcaster.app.remote.RemotePlugin;
 
 public class MainActivity extends BridgeActivity {
 
@@ -20,8 +21,10 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(HostCasterAudioPlugin.class);
         registerPlugin(LoopbackPlugin.class);
         registerPlugin(DeviceMusicPlugin.class);
+        registerPlugin(RemotePlugin.class);
         super.onCreate(savedInstanceState);
-        // music on the device plays from where it is, with seeking (DeviceMusicStream); the rest is Capacitor's
+        // music on the device plays from where it is, with seeking, and songs of the person's other devices come in
+        // through the page (DeviceMusicStream, RemotePlugin); the rest is Capacitor's
         if (getBridge() != null) getBridge().setWebViewClient(new DeviceMusicStream(getBridge()));
 
         // Edge-to-edge on every Android version (15+ forces it anyway): the web UI pads itself with

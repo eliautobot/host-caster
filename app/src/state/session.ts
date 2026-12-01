@@ -4,6 +4,7 @@ import { create } from 'zustand';
 import { api, auth, isOnline, listenForDeepLinks, online, signInErrorText, sync, type SyncState } from '@/core/api';
 import { listenForNotionLinks, notion } from '@/core/api/notion';
 import { getSettings } from '@/core/db';
+import { devices } from '@/core/devices';
 import { onDeepLink, sellsPlans } from '@/core/native';
 import { player } from '@/core/player';
 import { radio } from '@/core/radio';
@@ -169,6 +170,9 @@ export function startSessionStore(): () => void {
       // a session that ended by itself keeps what was synced (the data here is still that account's); signing out
       // removed it already (auth.signOut)
       else void sync.stop(true);
+      // Your devices: this device's key, the hub and the other devices' songs (core/devices)
+      if (session) void devices.start();
+      else devices.stop();
       // a sign-in, a confirmed email or a sign-out while the app is open
       if (isOnline() && useSession.getState().ready && (was?.user.id !== session?.user.id || was?.user.emailVerified !== session?.user.emailVerified)) {
         void routeOnline(session);

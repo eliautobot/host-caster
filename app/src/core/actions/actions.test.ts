@@ -283,9 +283,15 @@ describe('call-in turns: propose -> read back -> yes / no -> exactly one action'
   it('"remind me to renew my license this month" -> Your list now, Google Task after yes (linked)', async () => {
     const asked = await say('remind me to renew my license this month', 'call-in', null)
     expect(asked?.kind).toBe('asked')
-    expect(asked?.line).toMatch(/^Added to Your list: Renew your license, by the end of November \(Monday, November 30\)\. Want me to put it in Google Tasks too\?/)
+    // the last day of this month, whenever the test runs (it once said November 30 for good)
+    const now = new Date()
+    const end = new Date(now.getFullYear(), now.getMonth() + 1, 0)
+    const month = end.toLocaleDateString('en-US', { month: 'long' })
+    const weekday = end.toLocaleDateString('en-US', { weekday: 'long' })
+    const iso = `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, '0')}-${String(end.getDate()).padStart(2, '0')}`
+    expect(asked?.line).toContain(`Added to Your list: Renew your license, by the end of ${month} (${weekday}, ${month} ${end.getDate()}). Want me to put it in Google Tasks too?`)
     expect((await db.tracker.toArray()).map((i) => i.what)).toEqual(['Renew your license'])
-    expect(asked?.action?.payload).toEqual({ title: 'Renew your license', due: '2026-11-30' })
+    expect(asked?.action?.payload).toEqual({ title: 'Renew your license', due: iso })
     const done = await say('yes', 'call-in', null)
     expect(done?.kind).toBe('done')
     expect((await db.tracker.toArray())[0].gtask).toEqual({ listId: 'L1', taskId: 'gt1' })

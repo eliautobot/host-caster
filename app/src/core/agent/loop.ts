@@ -46,6 +46,8 @@ export interface KitTool {
 }
 
 export interface AgentTask {
+  /** a tool result is already in the context from an earlier run of the same turn (approvals stay closed) */
+  seenAlready?: boolean;
   brain: Brain;
   /** who the model is and what it is for */
   system: string;
@@ -238,7 +240,7 @@ async function runNative(task: AgentTask, t0: number): Promise<AgentResult> {
   const calls: AgentCall[] = [];
   const loaded = new Set<string>();
   // a tool result (an email, a page) is in the context: what find_tools lists is the app's own, not one
-  let seen = false;
+  let seen = Boolean(task.seenAlready);
   for (let step = 1; step <= task.maxSteps; step++) {
     const last = step === task.maxSteps || counted(task, calls) >= task.maxCalls || left(task) < 6000;
     if (left(task) < 2500) throw new AgentTimeout('Out of time');
@@ -299,7 +301,7 @@ async function runJson(task: AgentTask, t0: number): Promise<AgentResult> {
     );
     const a = readAction(text);
     if (a.tool && !last) {
-      const result = await lookup(task, { name: a.tool, args: a.args ?? {} }, calls, { step, seenResults: counted(task, calls) > 0, load });
+      const result = await lookup(task, { name: a.tool, args: a.args ?? {} }, calls, { step, seenResults: Boolean(task.seenAlready) || counted(task, calls) > 0, load });
       if (task.stopAfter?.([a.tool], '', [calls.at(-1)?.name === a.tool && calls.at(-1)!.ok])) return finish(task, '', calls, step, 'json', t0);
       messages.push({ role: 'assistant', content: JSON.stringify({ tool: a.tool, args: a.args ?? {} }) });
       messages.push({ role: 'user', content: `RESULT of ${a.tool}: ${result}\n\nNext: another lookup, or {"done": ...}.` });

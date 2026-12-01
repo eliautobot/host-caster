@@ -11,6 +11,7 @@ import type { ActionRecord } from '../../../actions/types';
 import { recentChanges, recordChange, undoChange } from '../changes';
 import { isListenerTurn, OK, off, type AgentTool, type RunInfo, type ToolRun } from '../types';
 import { cleanTitle } from '../../../actions/title';
+import { offlineAnswer } from '../../../devices/remoteInfo';
 import { dueOrRemind, whenCtx } from '../when';
 import { findTask, googleTasks, pick } from './gtasks';
 import type { GoogleTask } from '../../../tracker/api';
@@ -287,6 +288,8 @@ const playSong: AgentTool = {
   },
   async run(args, run) {
     const r = await run.env.music!.queue(str(args.query, 120), str(args.track_id, 200) || undefined);
+    // Your devices: only on a device that is offline (this device's copy, or one online, would have played)
+    if (r?.offline) return fail(offlineAnswer(r.offline), 'Music (on a device that is offline)');
     if (!r?.found) return fail(`"${str(args.query, 60) || 'That song'}" is not in the music library, so it cannot play.`, 'Music (not found)');
     const plays = run.env.turn === 'call' ? 'right after this call' : 'next';
     return { ok: true, said: `You got it: ${r.found.title}${r.found.artist ? ` by ${r.found.artist}` : ''} plays ${plays}.`, content: { status: 'queued', title: r.found.title, artist: r.found.artist, plays }, what: `Music: queued "${r.found.title}"`, effect: { kind: 'song', request: r } };

@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { Database, Download, HardDrive, ShieldAlert, Upload } from 'lucide-react';
 import { auth, exportBackup, importBackup, wipeLocalData, type BackupFile } from '@/core/api';
 import { db } from '@/core/db';
+import { devices } from '@/core/devices';
 import { useSession } from '@/state/session';
 import { runAction } from '../../actions';
 import { Button, Toggle, toast } from '../../components';
@@ -167,7 +168,11 @@ export default function Data() {
         danger
         onConfirm={async () => {
           await runAction(async () => {
-            if (session) await auth.signOut();
+            if (session) {
+              // Your devices: this device leaves the account's devices first (best effort)
+              await devices.leave();
+              await auth.signOut();
+            }
             await wipeLocalData();
             location.replace(location.pathname);
           });

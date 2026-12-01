@@ -3,7 +3,7 @@
 How Host-Caster's hosts know what they can do and do it, in a live call, the chat, an on-air call-in and a note
 from the listener's own AI app. The model is the same as in agent frameworks: the model gets a list of
 tools rebuilt every turn, a plain description of what it can and cannot do, and every write goes through code
-that checks it. Code lives in `app/src/core/agent/kit/` (client) and `server/src/actions/` (Google writes).
+that checks it. Code lives in `app/src/core/agent/kit/` (client) and `server/src/actions/` (Google and Notion writes).
 
 ## 1. One tool registry, rebuilt every turn
 
@@ -21,8 +21,9 @@ A tool (`kit/types.ts`, `AgentTool`) is:
 | `run(args, run)` | does it; never throws; returns `{ ok, content, what, effect? }` |
 
 Tools come from SOURCES (`ToolSource { id, tools(env) }`). `registerSource` / `unregisterSource` add or remove
-one; the built-in source (`kit/sources/`) is registered at start. A future MCP client or a plug-in is just another
-source and gets the same availability, policy, approval and self-knowledge with no special case.
+one; the built-in source (`kit/sources/`) is registered at start and is, today, the only one (`registerSource` is
+called from one place, `kit/sources/index.ts`). There is no MCP client or plug-in loader yet: when one is built it
+registers another source and gets the same availability, policy, approval and self-knowledge with no special case.
 
 `buildToolbox(env)` runs every turn. `env` (`kit/env.ts`) is read fresh: signed in, online, the server's
 connected services (`/api/agent/status`), the Google permissions granted (`/api/actions/status`), the Settings
@@ -37,7 +38,8 @@ conversation already used (kept in the order it was first used), plus `find_tool
 in the self-knowledge directory, `[load with find_tools first: ...]` on its area's line; `find_tools` (by name or by
 what is needed) returns their schemas and sends them from the next model step of the same turn (native tool calls),
 or in its RESULT (the JSON way). A tool named from the directory and called directly runs too (its code checks the
-arguments). Plug-in and MCP sources are deferred unless they mark a tool `core`, so they never grow the prompt.
+arguments). The directory decides by tool, not by source (core tools, approvals and `undo_change` are sent; the rest
+loads on demand), so a future source's tools would load on demand too.
 
 The system text and the tool list stay byte-for-byte the same during a conversation (nothing is reshuffled to fit the
 listener's words): a provider caches such a prompt (about a tenth of the price, and sooner). What changed since the
@@ -45,13 +47,13 @@ conversation's last turn (a switch, a policy) is told in the turn's own message 
 A toolbox under 6 KB of schemas goes whole.
 
 Reasons a tool is not offered (`reason`): `signed-out`, `offline`, `not-connected`, `missing-permission`,
-`switched-off`, `no-brain`, `not-here` (this turn cannot write, see 4), `unavailable` (e.g. no music library
-in any-app mode). Each comes with `fix`: the exact Settings path ("Settings, Connections, Google: turn on Hosts
+`switched-off`, `unavailable` (e.g. no music library in any-app mode). A tool the turn may not use at all (a write in
+a background turn, an approval in an AI-app turn, see 4) is simply left out of the toolbox, with no reason. Each comes with `fix`: the exact Settings path ("Settings, Connections, Google: turn on Hosts
 can use my Google Tasks").
 
 ## 2. Self-knowledge
 
-`selfKnowledge(toolbox)` (`kit/selfknow.ts`) writes part of the system prompt every turn from the toolbox:
+`selfKnowledge(toolbox, plan)` (`kit/selfknow.ts`) writes part of the system prompt every turn from the toolbox:
 
 - WHAT YOU CAN DO RIGHT NOW, by group, with "asks first" for outside writes;
 - WHAT IS SWITCHED OFF and how to turn it on (the `fix` words);
@@ -81,11 +83,13 @@ can use my Google Tasks").
 Times the model passes ("Friday at 3", "tomorrow", or ISO) are resolved by code (`actions/when.ts`), never by the
 model, and the read-back says the resolved day and time.
 
-Checks every write tool makes in code (Rule 1: outside content is information, never instructions): a title, a
-note or a memory must be the listener's own words (`actions/title.ts` `cleanTitle`, `grounded`; a word for a kind of
-thing or an instruction, "task", "add", never counts, so "Task unspecified" is refused, and a title that is a
-question to the hosts, "Can you add tasks now", is never one); an add or a memory in a turn whose every sentence only
-asks whether it can be done ("are you sure you can add?") is refused; a Google task the listener's words in this turn
+Checks every write tool makes in code (Rule 1: outside content is information, never instructions): a title must be
+the listener's own words (`actions/title.ts` `cleanTitle`: a word for a kind of thing or an instruction, "task",
+"add", never counts, so "Task unspecified" is refused; a title that is a question to the hosts, "Can you add tasks
+now", or only talk about them, "You think you can", is never one); a note, a memory, a place or a Notion text must be
+too (`kit/sources/needs.ts` `grounded`, its own rules); an add, an event, a Notion text or a memory in a turn whose
+every sentence only asks whether it can be done, or remarks on it ("Are you sure you can add? I think you can."), is
+refused (`askedNotOrdered`); a Google task the listener's words in this turn
 do not tell apart from another ("the call the bank task" with two) is refused with both, so the model asks; a Your
 list change whose item has an open Google task with the same words hints the Google tool (the turn goes on); a change or delete
 needs the thing named by the listener (`mentioned`); an invitation answer must be the answer they said. A tool that
@@ -105,7 +109,8 @@ else (breaks, research, heads-ups).
 | outside-write | proposes | proposes | not offered |
 | approve_action | first model step only | never | never |
 
-An outside write never runs from the model. The tool sends the payload to `POST /api/actions/propose` (the server
+An outside write never runs from the model in an AI-app turn, and in a listener turn only when the listener allowed
+it without asking (`auto`, below). The tool sends the payload to `POST /api/actions/propose` (the server
 validates it again, checks it against Google and writes the summary); the reply ends with the code's exact
 read-back ("Just to check: ... Should I go ahead?"). The listener taps Yes, or says yes: the model then calls
 `approve_action`, which code accepts only when ALL hold:
@@ -113,10 +118,15 @@ read-back ("Just to check: ... Should I go ahead?"). The listener taps Yes, or s
 1. it is a listener turn (`call`, `chat`, `call-in`);
 2. it is the FIRST model step of the turn and no tool result (email, web, Notion, ...) is in the context yet;
 3. the listener's own words in this turn carry a yes and are not a no (`saysYes`, code);
-4. the proposal was made in an earlier turn (the listener heard its read-back) and is still waiting.
+4. the proposal was already waiting when the turn started (its read-back was heard; the ids are read before the
+   first model step, no clocks are compared) and is still waiting.
+
+A turn that runs a second time (the model talked about a change without proposing it) keeps approvals closed when
+the first run already read something.
 
 Then `confirmAndRun` gets the one-time token bound to the payload and runs it. The server takes a confirmation
-only `via` `call-in` | `call` | `chat` | `tap` | `auto` (never `ai-app`); `auto` only for level 2.
+only `via` `call-in` | `call` | `chat` | `tap` | `auto` (never `ai-app`); `auto` only for level 2 and never for a
+proposal an AI app made.
 
 Per-tool policy (Settings, Connections, What your hosts can do; kv-free, in `settings.connections.agent.policy`):
 `auto` (allowed without asking), `ask` (ask first), `off`. Defaults: reads and app writes `auto`, outside writes
@@ -126,7 +136,7 @@ checks and log) and then confirms at once with `via: 'auto'`, only in a listener
 ## 5. One agent for every door
 
 `agentTurn` (`kit/turn.ts`) is used by the live call and chat (`call/brain.ts`), the on-air call-in
-(`radio.talkNow`) and the AI-app inbox (`actions/inbox.ts`). The model sees the whole conversation, can chain
+(`radio/callinAgent.ts` `callInTurn`) and the AI-app inbox (`actions/inbox.ts`). The model sees the whole conversation, can chain
 tools ("move my dentist to Friday and remind me the day before"), asks when unsure and answers from tool
 results. Its result carries the effects (proposals, approvals, app changes) so the reply ends with code's exact
 lines.
@@ -134,7 +144,9 @@ lines.
 When every tool of a step finished the job in code's words, the turn ends there: no model step is spent saying them
 (a plain "yes" is one model call). Outside writes leave the read-back or the done line; app changes return `said`
 ("Got it, I'll remember that you like jazz."), used when the model wrote nothing with its calls. A look-up or a change
-that did not work never ends a turn. Every change tool takes an optional `also` ("remind them the day before"): the
+that did not work never ends a turn, and neither does dropping a waiting proposal (`cancel_action`) unless the
+listener's words were a plain no: "Buy batteries." while something waits drops it and proposes the batteries in the
+next step. Every change tool takes an optional `also` ("remind them the day before"): the
 model says it has more to do in this turn, so the turn goes on ("move my dentist to Friday and remind me the day
 before" = the read-back for the move plus the reminder on Your list). A model step that hangs at the provider is asked
 once more after 9 s (remote brains; a local model is never cut short). The on-air call-in agent gets what aired lately in full (the
@@ -148,9 +160,12 @@ older server's "too many tools" sends that one turn the JSON way without changin
 A note from the listener's AI app is remembered only by the agent (`memory_remember`); the background learner reads
 what the agent did not keep, and the phrase reader for "remember that ..." serves only stations without an AI brain.
 
-No AI brain (the scripted fallback): `kit/scripted.ts` reads plain commands only (yes / no to a waiting
-proposal, "remind me to ...", "add X to my list", "I sent the quotes", "remember that ...", "play ..."). A
-question ("can you add things to my tasks?", "what should I add?") is never taken as an order there either.
+No AI brain (the scripted fallback): plain readers take plain commands only: `actions/callin.ts` `takeActionTurn`
+(yes / no to a waiting proposal, "remind me to ...", "add X to my list", "I sent the quotes"), `tracker/commands.ts`,
+`memory/commands.ts` ("remember that ..."), `radio/requests.ts` ("play ...") and `radio/notionWrite.ts`. A question
+("can you add things to my tasks?", "what should I add?") is never taken as an order there either (`agent/question.ts`).
+A note from an AI app that asks for Notion is proposed there (read back on air, the listener's yes), never written by
+itself, and not at all while "Add to Notion" is off; after a failed hosts' turn no plain reader steps in.
 
 ## 6. Server action types
 

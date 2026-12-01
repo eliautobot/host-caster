@@ -27,7 +27,7 @@ import { eventSpoken, senderName, weatherSpoken } from '../radio/speakable';
 import { hostCard, songLabel } from '../radio/prompt';
 import { notionFact, notionSpoken, notionTask, type NotionWrite } from '../radio/notionAsk';
 import { stationBrain, takeNotionWrite } from '../radio/notionWrite';
-import { isMood, isSongRequest, requestQuery, type SongRequest } from '../radio/requests';
+import { isMood, isSongRequest, offlineAnswer, requestQuery, type SongRequest } from '../radio/requests';
 import { listBrief, listSheet, LIST_RULE } from '../tracker/brief';
 import { speakable } from '../tracker/safety';
 import { loadBrains, loadLineup } from '../radio/prepare';
@@ -241,6 +241,11 @@ export async function hostsBrain(station: Station, mode: CallMode, hooks: CallHo
         d.facts.push(`SONG REQUEST: ${songLabel(request.found)} is queued and plays ${when}.`);
         d.tasks.push('Say in a few words that the song is coming up.');
         d.scripted.push(`You got it. ${songLabel(request.found)} plays ${when}.`);
+      } else if (request.offline) {
+        // Your devices: it is only on another device, which is offline right now
+        d.facts.push(`SONG REQUEST: "${request.query}" is only on ${request.offline}, another of their devices, which is offline right now, so it cannot play.`);
+        d.tasks.push('Say plainly where it is and that it cannot play right now.');
+        d.scripted.push(offlineAnswer(request.offline));
       } else {
         d.facts.push(`SONG REQUEST: "${request.query}" is NOT in their music library, so it cannot play.`);
         d.tasks.push('Say kindly that you could not find it in their music.');

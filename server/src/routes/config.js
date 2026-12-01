@@ -12,6 +12,8 @@ export async function configRoutes(app) {
       publicUrl: c.publicUrl,
       ...(c.spotifyClientId ? { spotifyClientId: c.spotifyClientId } : {}),
       edition: c.edition,
+      // Your devices: this server relays between a person's devices when a direct connection fails
+      devices: { relay: c.devices.relay },
       // online edition: sign-ins, plans and included AI (src/online, onlineHooks.configInfo)
       ...(c.online.enabled ? { online: app.onlineHooks.configInfo() } : {}),
     };
