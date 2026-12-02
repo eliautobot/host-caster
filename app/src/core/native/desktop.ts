@@ -33,6 +33,28 @@ export interface DesktopUpdate {
   /** the manifest key of the file for this computer (windows-x64, mac-universal, linux-x64-appimage...) */
   file?: string;
   required: boolean;
+  /**
+   * How Update now installs it on this computer (desktop 0.1.13+): the Setup silently over this install, the new
+   * AppImage over this one, or the .deb in the system's installer. Absent: Download only (macOS, the Windows zip, a
+   * release without a checked file for this computer).
+   */
+  install?: 'windows' | 'appimage' | 'deb';
+}
+
+/**
+ * Update now, as it goes (main/install.js): downloading (received/total bytes), verifying (size and SHA-256),
+ * restarting (the new version starts by itself), saved (an AppImage in Downloads to open: `path`), opened (the .deb in
+ * the system's installer: `path`), failed (`message` in plain words; Try again or Download instead).
+ */
+export interface DesktopUpdateInstall {
+  phase: 'idle' | 'downloading' | 'verifying' | 'restarting' | 'saved' | 'opened' | 'failed';
+  version?: string;
+  method?: 'windows' | 'appimage' | 'deb';
+  received?: number;
+  total?: number;
+  path?: string;
+  code?: string;
+  message?: string;
 }
 
 export interface DesktopUpdateCheck {
@@ -113,6 +135,12 @@ export interface DesktopBridge {
   snoozeUpdate(): Promise<void>;
   openUpdate(): Promise<boolean>;
   onUpdate(cb: (u: DesktopUpdate | null) => void): Off;
+  /** Update now (desktop 0.1.13+): starts the download, check and install of the update shown; answers its state */
+  installUpdate?(): Promise<DesktopUpdateInstall>;
+  updateInstallState?(): Promise<DesktopUpdateInstall>;
+  onUpdateInstall?(cb: (s: DesktopUpdateInstall) => void): Off;
+  /** the version this start was just updated to, once ("Updated to x.y.z"); null otherwise */
+  takeUpdated?(): Promise<{ version: string; from?: string } | null>;
   /** desktop 0.1.5+ */
   music?: DesktopMusicBridge;
   /**

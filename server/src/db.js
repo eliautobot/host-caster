@@ -1,4 +1,6 @@
 // SQLite via node:sqlite (no native deps). Append migrations; never edit a shipped one.
+import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { migrateBuiltinBrains } from './routes/syncDoc.js';
 
@@ -463,10 +465,58 @@ export const MIGRATIONS = [
       ALTER TABLE device_keys ADD COLUMN reset_at INTEGER;
     `,
   },
+  {
+    id: 14,
+    name: 'server state: the update check, the version that last ran',
+    sql: `
+      -- Server-wide values (no account's data): the self-hosted update check's last answer (updates/check.js) and the
+      -- version that last started on this data (it names the backup made before the next database change).
+      CREATE TABLE server_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `,
+  },
 ];
+
+/** A start that must stop with a plain message (index.js prints it without a stack). */
+export class DatabaseStartError extends Error {
+  /** @param {'database_newer' | 'backup_failed'} code */
+  constructor(code, message, cause) {
+    super(message, cause ? { cause } : undefined);
+    this.name = 'DatabaseStartError';
+    this.code = code;
+  }
+}
+
+const hasTable = (db, name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+
+/**
+ * What migrate() would do: the ids already applied, the migrations still to run, and the applied ids this server does
+ * not know (a newer Host-Caster ran on this data).
+ */
+export function migrationPlan(db, migrations = MIGRATIONS) {
+  const applied = hasTable(db, 'migrations') ? db.prepare('SELECT id FROM migrations ORDER BY id').all().map((r) => r.id) : [];
+  const done = new Set(applied);
+  const known = new Set(migrations.map((m) => m.id));
+  return { applied, pending: migrations.filter((m) => !done.has(m.id)), unknown: applied.filter((id) => !known.has(id)) };
+}
+
+function refuseNewer(unknown, migrations) {
+  const newest = Math.max(...migrations.map((m) => m.id));
+  return new DatabaseStartError(
+    'database_newer',
+    `This data was used by a newer Host-Caster (it has database changes ${unknown.join(', ')}; this version knows up to ` +
+      `${newest}). Nothing was changed. Update Host-Caster instead of going back, or restore a backup from the backups ` +
+      'folder next to the database (docs/SELF-HOSTING.md, Updating).',
+  );
+}
 
 /** Applies pending migrations in order, each in its own transaction. Returns the ids applied. */
 export function migrate(db, migrations = MIGRATIONS) {
+  const { unknown } = migrationPlan(db, migrations);
+  if (unknown.length) throw refuseNewer(unknown, migrations);
   db.exec(`CREATE TABLE IF NOT EXISTS migrations (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -491,10 +541,100 @@ export function migrate(db, migrations = MIGRATIONS) {
   return applied;
 }
 
-/** Opens (creating if needed) and migrates the database. Use ':memory:' in tests. */
-export function openDb(file) {
+/** Backups made before a database change, newest kept: <DATA_DIR>/backups/hostcaster-before-<from>-to-<to>-<UTC>.db */
+export const BACKUP_KEEP = 5;
+const BACKUP_NAME = /^hostcaster-before-.+-(\d{8}T\d{6}Z)(?:-(\d+))?\.db$/;
+
+/** 2026-12-02T17:19:00.123Z -> 20261202T171900Z */
+const utcStamp = (ms) => new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z').replace(/[-:]/g, '');
+
+const SAFE_VERSION = /^\d+\.\d+\.\d+[\w.+-]{0,30}$/;
+
+function stateValue(db, key) {
+  if (!hasTable(db, 'server_state')) return undefined;
+  return db.prepare('SELECT value FROM server_state WHERE key = ?').get(key)?.value;
+}
+
+/**
+ * Copies the database (VACUUM INTO, a consistent snapshot while it is open) to `dir` before pending migrations change
+ * it, checks the copy (PRAGMA quick_check) and keeps the newest BACKUP_KEEP. Names say from and to: the versions when
+ * the last one to run on this data is recorded, else the migration ids. Throws DatabaseStartError when anything fails
+ * (the caller stops; nothing was changed). Returns the backup's path.
+ */
+export function backupBeforeMigrating(db, { dir, plan, migrations = MIGRATIONS, version, now = Date.now() }) {
+  const lastId = plan.applied.at(-1);
+  const newestId = migrations.at(-1).id;
+  const fromVersion = stateValue(db, 'version');
+  const byVersion = SAFE_VERSION.test(fromVersion ?? '') && SAFE_VERSION.test(version ?? '');
+  const base = `hostcaster-before-${byVersion ? fromVersion : lastId}-to-${byVersion ? version : newestId}-${utcStamp(now)}`;
+  let path = '';
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    path = join(dir, `${base}.db`);
+    for (let n = 2; existsSync(path); n++) path = join(dir, `${base}-${n}.db`);
+    db.prepare('VACUUM INTO ?').run(path);
+    try {
+      chmodSync(path, 0o600);
+    } catch {
+      // a file system without modes (some mounts): the copy still counts
+    }
+    const copy = new DatabaseSync(path);
+    let check;
+    try {
+      check = copy.prepare('PRAGMA quick_check').all().map((r) => Object.values(r)[0]);
+    } finally {
+      copy.close();
+    }
+    if (check.length !== 1 || check[0] !== 'ok') throw new Error(`the copy did not pass its check (${check.slice(0, 3).join('; ')})`);
+  } catch (err) {
+    if (path) rmSync(path, { force: true });
+    throw new DatabaseStartError(
+      'backup_failed',
+      `Could not back up the database before this update changes it (${err.message}). Nothing was changed. Make room ` +
+        `on the disk or let the server write to ${dir}, then start again. SKIP_MIGRATION_BACKUP=1 updates without a backup.`,
+      err,
+    );
+  }
+  pruneBackups(dir);
+  return path;
+}
+
+/** Keeps the newest `keep` backups made before database changes; other files in the folder are left alone. */
+export function pruneBackups(dir, keep = BACKUP_KEEP) {
+  const ours = readdirSync(dir)
+    .map((name) => ({ name, m: BACKUP_NAME.exec(name) }))
+    .filter((f) => f.m)
+    .sort((a, b) => (a.m[1] === b.m[1] ? Number(b.m[2] ?? 1) - Number(a.m[2] ?? 1) : a.m[1] < b.m[1] ? 1 : -1));
+  for (const f of ours.slice(keep)) rmSync(join(dir, f.name), { force: true });
+}
+
+/**
+ * Opens (creating if needed) and migrates the database. Use ':memory:' in tests. A file that already has data and
+ * pending migrations is backed up first (backupBeforeMigrating; `backup: false` skips it, SKIP_MIGRATION_BACKUP=1);
+ * a database with migrations this server does not know is refused. `version` (the server's) is recorded after.
+ * @param {string} file
+ * @param {{ backup?: boolean, version?: string, log?: { info: Function } }} [opts]
+ */
+export function openDb(file, { backup = true, version, log } = {}) {
   const db = new DatabaseSync(file);
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-  migrate(db);
+  try {
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+    const plan = migrationPlan(db);
+    if (plan.unknown.length) throw refuseNewer(plan.unknown, MIGRATIONS);
+    // a new database (nothing applied yet) has nothing to lose
+    if (backup && file !== ':memory:' && file !== '' && plan.applied.length && plan.pending.length) {
+      const path = backupBeforeMigrating(db, { dir: join(dirname(file), 'backups'), plan, version });
+      log?.info({ backup: path }, `database backed up before ${plan.pending.length} change(s)`);
+    }
+    migrate(db);
+    if (version && stateValue(db, 'version') !== version) {
+      db.prepare(
+        'INSERT INTO server_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+      ).run('version', version, Date.now());
+    }
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   return db;
 }

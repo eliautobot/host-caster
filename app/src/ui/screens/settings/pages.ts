@@ -4,7 +4,8 @@ import { AudioLines, BrainCircuit, Database, Palette, Plug, UserRound, Contact, 
 import { Headphones, ListMusic, Mic } from 'lucide-react';
 import { BookHeart, Eye, Monitor, MonitorSmartphone, Smartphone } from 'lucide-react';
 import { desktopOsName, isDesktop, isNative, sellsPlans } from '@/core/native';
-import { CreditCard, ShieldCheck } from 'lucide-react';
+import { CreditCard, ServerCog, ShieldCheck } from 'lucide-react';
+import { isServerOwner } from '@/core/api/serverUpdate';
 import { api, isOnline } from '@/core/api';
 
 export interface SettingsPageDef {
@@ -55,6 +56,9 @@ export const settingsPages: SettingsPageDef[] = [
     screen: lazy(() => import('./Playback')) },
   { id: 'appearance', title: 'Appearance', description: 'Theme and display', icon: Palette, group: 'App',
     screen: lazy(() => import('./Appearance')) },
+  // the owner of a self-hosted server: new versions and how to update (the server's updates/)
+  { id: 'server', title: 'Server updates', description: 'New versions of the server you run', icon: ServerCog, group: 'App',
+    screen: lazy(() => import('./Server')), visible: isServerOwner },
   { id: 'data', title: 'Data & storage', description: 'Backups, export and reset', icon: Database, group: 'App',
     screen: lazy(() => import('./Data')) },
   // Android/iOS apps only (owner: native agent)

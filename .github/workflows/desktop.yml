@@ -4,6 +4,14 @@
 #   Windows  NSIS installer (installed silently on the runner, then started) + portable zip (unpacked, started)
 #   macOS    universal .dmg, ad-hoc signed (mounted, the app copied out, signature and both halves checked, started)
 #   Linux    AppImage (started) + .deb (installed with apt, started)
+# Then the upgrade tests (desktop/e2e/upgrade.mjs): people's data (a station, its host, library songs, the theme, the
+# desktop settings) survives updating, the way people update:
+#   from the previous published release: its Windows Setup, then this one's over it; its Mac app replaced by this one;
+#     its AppImage replaced by this one; its .deb, then this one's with apt (skipped with a notice while no earlier
+#     release has that file)
+#   Update now (Windows installer, Linux AppImage): this build updates itself to the same build packaged as the next
+#     patch version (e2e/build-next.mjs, never published), served with its manifest on 127.0.0.1
+# release.yml publishes only when all of this passed.
 # Runs on pull requests that touch the desktop app, by hand (Actions, Desktop, Run workflow) and from release.yml on a
 # v* tag, which publishes the files with the release. Builds are unsigned unless these repository secrets exist:
 #   Windows signing: WIN_CSC_LINK (base64 .pfx), WIN_CSC_KEY_PASSWORD
@@ -173,7 +181,131 @@ jobs:
           [[ "$archs" == *x86_64* && "$archs" == *arm64* ]]
           HC_EXE="$app/Contents/MacOS/Host-Caster" HC_SMOKE_LABEL=mac node e2e/smoke.mjs
 
-      - name: Smoke test screenshots and results
+      # Upgrade tests. Each scenario: the older version writes data (seed), the newer one must still have all of it
+      # (verify). Separate data folders per scenario on Linux; the app's own one on Windows and macOS (as people have it).
+      - name: Upgrade tests (Linux AppImage + .deb from the previous release, Update now)
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          screen=(xvfb-run -a -s "-screen 0 1440x900x24")
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          work="$RUNNER_TEMP/hc-upgrade"
+          mkdir -p "$work/apps"
+          new_appimage="$(ls "$PWD"/.build/out/*.AppImage)"
+          new_deb="$(ls "$PWD"/.build/out/*.deb)"
+          # up <scenario> <seed|verify|update> <app binary>
+          up() { HC_EXE="$3" HC_LABEL="linux-$1-$2" HC_STATE="$work/$1.json" HC_USER_DATA="$work/data-$1" "${screen[@]}" node e2e/upgrade.mjs "$2"; }
+
+          # 1. the previous release's AppImage, then this one in its place (same file, as the Download page says)
+          old="$(node e2e/previous-release.mjs linux-appimage "$work/prev")"
+          if [ -n "$old" ]; then
+            install -m 755 "$old" "$work/apps/Host-Caster.AppImage"
+            up appimage seed "$work/apps/Host-Caster.AppImage"
+            install -m 755 "$new_appimage" "$work/apps/Host-Caster.AppImage"
+            up appimage verify "$work/apps/Host-Caster.AppImage"
+          fi
+
+          # 2. the previous release's .deb, then this one with apt (the smoke test installed this one: start from the old)
+          old="$(node e2e/previous-release.mjs linux-deb "$work/prev")"
+          if [ -n "$old" ]; then
+            sudo apt-get remove -y -q host-caster
+            sudo apt-get install -y -q "$old"
+            up deb seed /opt/Host-Caster/host-caster
+            sudo apt-get install -y -q "$new_deb"
+            up deb verify /opt/Host-Caster/host-caster
+          fi
+
+          # 3. Update now: a copy of this AppImage updates itself to this build packaged as the next patch version
+          # (only its path on stdout; the last line, should a packaging tool ever write there too)
+          next="$(node e2e/build-next.mjs "$work/next" | tail -n 1)"
+          install -m 755 "$new_appimage" "$work/apps/Host-Caster-now.AppImage"
+          up now seed "$work/apps/Host-Caster-now.AppImage"
+          HC_UPDATE_FILE="$next" up now update "$work/apps/Host-Caster-now.AppImage"
+
+      - name: Upgrade tests (Windows Setup from the previous release, Update now)
+        if: runner.os == 'Windows'
+        working-directory: desktop
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # the next version's exe gets its icon and version info like the real build's
+          HOSTCASTER_EDIT_EXE: '1'
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'hc-upgrade'
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Host-Caster'
+          $exe = Join-Path $dir 'Host-Caster.exe'
+          $setup = (Get-ChildItem .build/out/Host-Caster-Setup-*.exe | Select-Object -First 1).FullName
+          function Install-Setup([string]$file) {
+            $p = Start-Process -FilePath $file -ArgumentList '/S' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$file exit code $($p.ExitCode)" }
+            if (-not (Test-Path $exe)) { throw "$file did not install $exe" }
+          }
+          # the app's own data folder (%APPDATA%\Host-Caster, empty on the runner): the installer starts the new version
+          # of Update now without this step's environment, so no HC_USER_DATA here
+          function Invoke-Upgrade([string]$scenario, [string]$mode) {
+            $env:HC_EXE = $exe
+            $env:HC_LABEL = "windows-$scenario-$mode"
+            $env:HC_STATE = Join-Path $work "$scenario.json"
+            node e2e/upgrade.mjs $mode
+            if ($LASTEXITCODE -ne 0) { throw "upgrade test $scenario $mode failed" }
+          }
+
+          # 1. the previous release's Setup, then this one over it (as the Download page says: no uninstall first)
+          $found = @(node e2e/previous-release.mjs windows-setup (Join-Path $work 'prev'))
+          if ($LASTEXITCODE -ne 0) { throw 'looking for the previous release failed' }
+          if ($found.Count -gt 0) {
+            # the smoke test installed this build: start from the old one, like someone who has it (the data stays)
+            Start-Process -FilePath (Join-Path $dir 'Uninstall Host-Caster.exe') -ArgumentList '/S' -Wait
+            $deadline = (Get-Date).AddSeconds(120)
+            while ((Test-Path $exe) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Seconds 2 }
+            if (Test-Path $exe) { throw 'the uninstall of the smoke-tested build did not finish' }
+            Install-Setup $found[-1]
+            Invoke-Upgrade 'setup' 'seed'
+            Install-Setup $setup
+            Invoke-Upgrade 'setup' 'verify'
+          }
+
+          # 2. Update now: this build, installed, updates itself to this build packaged as the next patch version
+          $built = @(node e2e/build-next.mjs (Join-Path $work 'next'))
+          if ($LASTEXITCODE -ne 0) { throw 'packaging the next version failed' }
+          Invoke-Upgrade 'now' 'seed'
+          $env:HC_UPDATE_FILE = $built[-1]
+          Invoke-Upgrade 'now' 'update'
+
+      - name: Upgrade test (macOS app from the previous release)
+        if: runner.os == 'macOS'
+        working-directory: desktop
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          work="$RUNNER_TEMP/hc-upgrade"
+          apps="$work/Applications"
+          mkdir -p "$apps"
+          # the dmg's app into the Applications folder, in place of the one there (what Finder's Replace does)
+          put_app() {
+            hdiutil attach -nobrowse -readonly -mountpoint "$work/dmg" "$1" > /dev/null
+            rm -rf "$apps/Host-Caster.app"
+            cp -R "$work/dmg/Host-Caster.app" "$apps/"
+            hdiutil detach "$work/dmg" > /dev/null
+          }
+          echo "::notice title=Update now::not offered on macOS (the Mac app updates by Download); only the upgrade from the previous release is tested here"
+          old="$(node e2e/previous-release.mjs mac-dmg "$work/prev")"
+          [ -n "$old" ] || exit 0
+          export HC_EXE="$apps/Host-Caster.app/Contents/MacOS/Host-Caster" HC_STATE="$work/dmg.json"
+          put_app "$old"
+          HC_LABEL=mac-dmg-seed node e2e/upgrade.mjs seed
+          put_app "$(ls "$PWD"/.build/out/*.dmg)"
+          HC_LABEL=mac-dmg-verify node e2e/upgrade.mjs verify
+
+      - name: Smoke and upgrade test screenshots and results
         if: always()
         uses: actions/upload-artifact@v4
         with:

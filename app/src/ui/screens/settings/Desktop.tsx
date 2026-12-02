@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
-import { AppWindow, Download, HardDrive, KeyRound, Monitor, RefreshCw } from 'lucide-react';
+import { AppWindow, HardDrive, KeyRound, Monitor, RefreshCw } from 'lucide-react';
 import { desktop, desktopOsName, helperFetch, type DesktopTraySettings } from '@/core/native';
 import { checkForDesktopUpdate, loadDesktopTray, setDesktopSettings, setDesktopTray, snoozeDesktopUpdate, useDesktop } from '@/state/desktop';
 import { navigate } from '@/state/router';
 import { Button, Toggle, toast } from '../../components';
 import { ChatGPTMark } from '../../radio/settings/chatgpt/ChatGPTMark';
+import { UpdateNowControls, useUpdateNowView } from '../../update/UpdateNow';
+import '../../update/UpdateNotice.css';
 import { Actions, formatBytes, Hint, SectionCard } from './account/parts';
 import './account/account.css';
 import './Desktop.css';
@@ -109,6 +111,7 @@ export default function DesktopSettings() {
   const [checking, setChecking] = useState(false);
   const [note, setNote] = useState<string>();
   const helperUp = useHelperUp();
+  const updateView = useUpdateNowView(update);
   if (!desktop) return null;
   const os = desktopOsName();
   const keychain = settings?.keychain;
@@ -140,8 +143,7 @@ export default function DesktopSettings() {
         {update ? (
           <>
             <p className="aw-acct-card__status">
-              Host-Caster {update.version} is ready{update.size ? ` (${formatBytes(update.size)})` : ''}. Download opens the download page
-              in your browser; install it over this version and your stations and sign-in stay.
+              Host-Caster {update.version} is ready{update.size && !updateView.offered ? ` (${formatBytes(update.size)})` : ''}. {updateView.hint}
             </p>
             {update.notes.length > 0 && (
               <ul className="aw-desktop-settings__notes">
@@ -150,12 +152,7 @@ export default function DesktopSettings() {
                 ))}
               </ul>
             )}
-            <Actions>
-              <Button variant="primary" icon={Download} onClick={() => void desktop?.openUpdate()}>
-                Download
-              </Button>
-              {!update.required && <Button onClick={() => void snoozeDesktopUpdate()}>Later</Button>}
-            </Actions>
+            <UpdateNowControls view={updateView} onLater={updateView.later ? () => void snoozeDesktopUpdate() : undefined} />
           </>
         ) : (
           <Actions>
@@ -167,7 +164,7 @@ export default function DesktopSettings() {
         {note && <Hint>{note}</Hint>}
         <Toggle
           label="Look for updates by itself"
-          description="At start and every few hours. Host-Caster tells you; it never installs anything on its own."
+          description="At start and every few hours. Host-Caster tells you; it installs only when you choose Update now."
           checked={settings?.checkUpdates ?? true}
           onChange={(checkUpdates) => void setDesktopSettings({ checkUpdates })}
         />

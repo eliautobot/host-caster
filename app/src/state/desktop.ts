@@ -1,11 +1,13 @@
 // The desktop app's own state: its settings (ChatGPT plan on this computer, update checks, keychain, the tray and open
-// at sign-in) and a newer version when there is one. Empty everywhere else.
+// at sign-in), a newer version when there is one and Update now as it goes. Empty everywhere else.
 import { create } from 'zustand';
-import { desktop, type DesktopSettings, type DesktopTraySettings, type DesktopUpdate } from '@/core/native';
+import { desktop, type DesktopSettings, type DesktopTraySettings, type DesktopUpdate, type DesktopUpdateInstall } from '@/core/native';
 
 interface DesktopState {
   settings?: DesktopSettings;
   update?: DesktopUpdate;
+  /** Update now: downloading, checking, restarting, saved, opened or failed (main/install.js) */
+  install?: DesktopUpdateInstall;
   /** "Keep running in the tray", "Open Host-Caster when I sign in" (desktop apps with the tray bridge) */
   tray?: DesktopTraySettings;
 }
@@ -20,8 +22,10 @@ function tell(u: DesktopUpdate | undefined): void {
 export function startDesktopStore(): () => void {
   if (!desktop) return () => {};
   const offs = [desktop.onSettings((settings) => useDesktop.setState({ settings })), desktop.onUpdate((u) => tell(u ?? undefined))];
+  if (desktop.onUpdateInstall) offs.push(desktop.onUpdateInstall((install) => useDesktop.setState({ install })));
   void desktop.getSettings().then((settings) => useDesktop.setState({ settings }));
   void desktop.lastUpdate().then((u) => tell(u ?? undefined));
+  void desktop.updateInstallState?.().then((install) => useDesktop.setState({ install }), () => undefined);
   void loadDesktopTray();
   return () => offs.forEach((off) => off());
 }
@@ -48,6 +52,19 @@ export async function checkForDesktopUpdate() {
   const res = await desktop.checkForUpdate();
   useDesktop.setState({ update: res.update });
   return res;
+}
+
+/** Update now: the main process downloads, checks and installs the update shown; its state comes back as it goes. */
+export async function installDesktopUpdate(): Promise<DesktopUpdateInstall | undefined> {
+  if (!desktop?.installUpdate) return undefined;
+  const install = await desktop.installUpdate();
+  useDesktop.setState({ install });
+  return install;
+}
+
+/** The version this start was just updated to, once (the "Updated to x.y.z" toast). */
+export async function takeDesktopUpdated(): Promise<{ version: string; from?: string } | undefined> {
+  return (await desktop?.takeUpdated?.().catch(() => null)) ?? undefined;
 }
 
 /** "Later": this version stays quiet for 3 days. */

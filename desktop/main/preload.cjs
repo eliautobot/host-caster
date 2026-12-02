@@ -40,6 +40,11 @@ if (boot) {
       lastUpdate: () => ipcRenderer.invoke('desktop:update-last'),
       snoozeUpdate: () => ipcRenderer.invoke('desktop:update-snooze'),
       openUpdate: () => ipcRenderer.invoke('desktop:update-open'),
+      // Update now (desktop 0.1.13+): download, check, install; its progress; "Updated to x.y.z" once after the update
+      installUpdate: () => ipcRenderer.invoke('desktop:update-install'),
+      updateInstallState: () => ipcRenderer.invoke('desktop:update-install-state'),
+      onUpdateInstall: listen('desktop:update-install'),
+      takeUpdated: () => ipcRenderer.invoke('desktop:update-installed'),
       music: {
         folders: () => ipcRenderer.invoke('desktop:music-folders'),
         suggested: () => ipcRenderer.invoke('desktop:music-suggested'),

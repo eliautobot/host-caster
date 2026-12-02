@@ -1,13 +1,16 @@
 // "A new version is ready": in the Android APK downloaded from the website (core/update/directUpdate.ts) and in the
-// desktop app (its main process reads the site's desktop manifest, state/desktop.ts). Download opens the browser:
-// Android's installer or the desktop installer puts the new version over this one, data kept. Nothing installs by itself.
-import { useEffect, useId, useState } from 'react';
+// desktop app (its main process reads the site's desktop manifest, state/desktop.ts). Android: Download opens the
+// browser and Android's installer puts the new version over this one, data kept. Desktop: Update now where this
+// computer can update itself (UpdateNow.tsx), else Download; after an update, "Updated to x.y.z" once. Nothing installs
+// without the person's click.
+import { useEffect, useId, useState, type ReactNode } from 'react';
 import { App } from '@capacitor/app';
 import { Download } from 'lucide-react';
-import { desktop, distribution, isNative, onAppResume, openExternal, platform } from '@/core/native';
+import { desktop, distribution, isNative, onAppResume, openExternal, platform, type DesktopUpdate } from '@/core/native';
 import { checkForUpdate, snoozeUpdate, type ReleaseManifest, type UpdateDecision } from '@/core/update/directUpdate';
-import { snoozeDesktopUpdate, useDesktop } from '@/state/desktop';
-import { Button } from '../components';
+import { snoozeDesktopUpdate, takeDesktopUpdated, useDesktop } from '@/state/desktop';
+import { Button, toast } from '../components';
+import { UpdateNowControls, useUpdateNowView } from './UpdateNow';
 import './UpdateNotice.css';
 
 export const checksForUpdates = isNative && platform === 'android' && distribution === 'direct';
@@ -49,22 +52,20 @@ export function UpdateNotice() {
     };
   }, []);
 
+  // the desktop app after an update: "Updated to x.y.z", once (the main process tells it a single time)
+  useEffect(() => {
+    if (!desktop?.takeUpdated) return;
+    void takeDesktopUpdated().then(
+      (u) => u && toast({ tone: 'success', title: `Updated to ${u.version}`, description: 'Your stations, hosts and settings are all here.', duration: 8000 }),
+    );
+  }, []);
+
   if (desktop && desktopUpdate) {
-    if (desktopUpdate.versionCode === putAway) return null;
-    const bridge = desktop;
     return (
-      <UpdateCard
-        release={{ ...desktopUpdate, sha256: desktopUpdate.sha256 ?? '', minimumSupported: 0 }}
-        required={desktopUpdate.required}
-        hint="It opens the download page in your browser. Install it over this version: your stations, hosts and sign-in stay."
-        onDownload={() => {
-          void bridge.openUpdate();
-          setPutAway(desktopUpdate.versionCode);
-        }}
-        onLater={() => {
-          if (!desktopUpdate.required) void snoozeDesktopUpdate();
-          setPutAway(desktopUpdate.versionCode);
-        }}
+      <DesktopUpdateNotice
+        update={desktopUpdate}
+        putAway={desktopUpdate.versionCode === putAway}
+        onPutAway={() => setPutAway(desktopUpdate.versionCode)}
       />
     );
   }
@@ -85,18 +86,61 @@ export function UpdateNotice() {
   );
 }
 
+/** The desktop app's card: Update now (with its progress) where this computer can, Download, Later. */
+function DesktopUpdateNotice({ update, putAway, onPutAway }: { update: DesktopUpdate; putAway: boolean; onPutAway: () => void }) {
+  const view = useUpdateNowView(update);
+  // put away (Later, Not now), unless Update now is on its way (the card stays for its progress)
+  if (putAway && !view.busy) return null;
+  return (
+    <UpdateCard
+      release={{ ...update, sha256: update.sha256 ?? '', minimumSupported: 0 }}
+      required={update.required}
+      text={
+        !view.offered
+          ? undefined
+          : update.required
+            ? `This version is no longer supported. Update to Host-Caster ${update.version} to keep listening.`
+            : `Host-Caster ${update.version} is ready to install.`
+      }
+      hint={view.hint}
+      onDownload={() => undefined}
+      onLater={() => undefined}
+      actions={
+        <UpdateNowControls
+          view={view}
+          size="sm"
+          onDownload={() => {
+            if (!view.offered) onPutAway();
+          }}
+          laterLabel={update.required ? 'Not now' : 'Later'}
+          onLater={() => {
+            if (!update.required) void snoozeDesktopUpdate();
+            onPutAway();
+          }}
+        />
+      }
+    />
+  );
+}
+
 export function UpdateCard({
   release,
   required,
   onDownload,
   onLater,
   hint = 'It opens in your browser. Install it over this app: your stations, hosts and settings stay.',
+  text,
+  actions,
 }: {
   release: ReleaseManifest;
   required: boolean;
   onDownload: () => void;
   onLater: () => void;
   hint?: string;
+  /** replaces "Host-Caster x.y.z is ready to download." */
+  text?: string;
+  /** replaces Download and Later (the desktop app's Update now) */
+  actions?: ReactNode;
 }) {
   const titleId = useId();
   return (
@@ -109,9 +153,10 @@ export function UpdateCard({
           {required ? 'Please update Host-Caster' : 'A new version is ready'}
         </h2>
         <p className="aw-update__text">
-          {required
-            ? `This version is no longer supported. Download Host-Caster ${release.version} to keep listening.`
-            : `Host-Caster ${release.version} is ready to download.`}
+          {text ??
+            (required
+              ? `This version is no longer supported. Download Host-Caster ${release.version} to keep listening.`
+              : `Host-Caster ${release.version} is ready to download.`)}
         </p>
         {release.notes.length > 0 && (
           <ul className="aw-update__notes">
@@ -121,14 +166,16 @@ export function UpdateCard({
           </ul>
         )}
         <p className="aw-update__hint">{hint}</p>
-        <div className="aw-update__actions">
-          <Button variant="primary" size="sm" icon={Download} onClick={onDownload}>
-            Download
-          </Button>
-          <Button variant="ghost" size="sm" onClick={onLater}>
-            {required ? 'Not now' : 'Later'}
-          </Button>
-        </div>
+        {actions ?? (
+          <div className="aw-update__actions">
+            <Button variant="primary" size="sm" icon={Download} onClick={onDownload}>
+              Download
+            </Button>
+            <Button variant="ghost" size="sm" onClick={onLater}>
+              {required ? 'Not now' : 'Later'}
+            </Button>
+          </div>
+        )}
       </div>
     </section>
   );

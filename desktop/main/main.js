@@ -16,6 +16,7 @@ import { linksIn, registerLinkHandler } from './links.js';
 import { allowedRemoteRequest, createRemoteStream, REMOTE_PREFIX } from './remoteStream.js';
 import { createSettings, TRAY_KEYS } from './settings.js';
 import { closeAction, createTray, linuxTraySupport, showClosedNotice } from './tray.js';
+import { createInstaller, takeMarker } from './install.js';
 import { autoUpdaterHook, createUpdates } from './updates.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -127,14 +128,41 @@ const deviceMusic = createDeviceMusic(join(app.getPath('userData'), 'music-folde
   },
 });
 const keychain = createKeychain();
+const pathOr = (name, fallback) => {
+  try {
+    return app.getPath(name);
+  } catch {
+    return fallback;
+  }
+};
+// "Update now" (install.js): Windows installed with the Setup, the AppImage, the .deb; the others keep Download
+const installer = createInstaller({
+  version: app.getVersion(),
+  tempDir: app.getPath('temp'),
+  userData: app.getPath('userData'),
+  downloadsDir: pathOr('downloads', join(app.getPath('home'), 'Downloads')),
+  isPackaged: app.isPackaged,
+  // the new AppImage starts the way this one did (e.g. --no-sandbox), shown (not --hidden), without old links
+  relaunchArgs: () => process.argv.slice(1).filter((a) => a !== HIDDEN_ARG && !linksIn([a]).length),
+  quit: () => quitForUpdate(),
+  onState: (s) => win?.webContents.send('desktop:update-install', s),
+  log,
+});
+/** the update as the page sees it: with `install` when Update now works on this computer */
+const forPage = (u) => {
+  const install = u && installer.method(u);
+  return u ? { ...u, ...(install ? { install } : {}) } : u;
+};
 const updates = createUpdates({
   manifestUrl: UPDATE_URL,
   version: app.getVersion(),
   fetch: (url, init) => net.fetch(url, init),
   settings,
   log,
-  onUpdate: (u) => win?.webContents.send('desktop:update', u ?? null),
+  onUpdate: (u) => win?.webContents.send('desktop:update', forPage(u) ?? null),
 });
+/** the version this start was updated to (once, for the page's "Updated to x.y.z") */
+let justUpdated;
 
 /** Only web pages and mail open outside the app. */
 function openExternal(url) {
@@ -211,6 +239,18 @@ const pageSettings = (s) => {
   for (const k of TRAY_KEYS) delete out[k];
   return out;
 };
+
+/**
+ * The new version takes over (the installer or the new AppImage starts it): quit for real, also out of the tray and
+ * whatever "Keep running in the tray" says. A moment first so the page shows "Restarting"; anything that holds the quit
+ * up is ended after a few seconds (the Windows installer would stop it too).
+ */
+function quitForUpdate() {
+  quitting = true;
+  log.info('quitting for the update');
+  setTimeout(() => app.quit(), 400);
+  setTimeout(() => app.exit(0), 6000);
+}
 
 // ---- the window ------------------------------------------------------------------------------------------------------
 function createWindow() {
@@ -371,8 +411,25 @@ function bridge() {
     return traySettings();
   });
   remote.listen(ipcMain, fromApp);
-  handle('desktop:update-check', () => updates.check({ manual: true }));
-  handle('desktop:update-last', () => updates.last ?? null);
+  handle('desktop:update-check', async () => {
+    const res = await updates.check({ manual: true });
+    return res.update ? { ...res, update: forPage(res.update) } : res;
+  });
+  handle('desktop:update-last', () => forPage(updates.last) ?? null);
+  // Update now: starts the download, check and install of the update shown (nothing installs without this click)
+  handle('desktop:update-install', () => {
+    const u = updates.last;
+    if (!u) return { phase: 'failed', code: 'no_update', message: 'There is no update to install right now.' };
+    void installer.install(u);
+    return installer.state;
+  });
+  handle('desktop:update-install-state', () => installer.state);
+  // "Updated to x.y.z": told once
+  handle('desktop:update-installed', async () => {
+    const told = justUpdated;
+    justUpdated = undefined;
+    return (await told) ?? null;
+  });
   handle('desktop:update-snooze', () => updates.snooze());
   handle('desktop:music-folders', () => deviceMusic.folders());
   handle('desktop:music-suggested', () => deviceMusic.suggested());
@@ -415,6 +472,16 @@ function guardSession() {
 
 app.whenReady().then(async () => {
   if (process.platform === 'win32') app.setAppUserModelId('com.hostcaster.app');
+  // after an update: the marker says so once; the download folders go (again later: a finishing installer holds its file)
+  justUpdated = takeMarker(app.getPath('userData'), app.getVersion()).then(
+    (u) => {
+      if (u) log.info(`updated to ${u.version}${u.from ? ` from ${u.from}` : ''}`);
+      return u;
+    },
+    () => undefined,
+  );
+  void installer.cleanup();
+  setTimeout(() => void installer.cleanup(), 120_000).unref?.();
   const appDir = env.HOSTCASTER_APP_DIR ?? join(app.getAppPath(), 'app-dist');
   handleAppProtocol(appDir, deviceMusic, remote);
   guardSession();

@@ -497,7 +497,28 @@ generated into DATA_DIR on first start if missing), `GOOGLE_CLIENT_ID/SECRET`, `
 connection; empty = the Notion card says it is not set up), `NOTION_VERSION` (`2026-03-11`), the hosts' lookups:
 `SEARXNG_URL`, `BRAVE_SEARCH_API_KEY`, `TAVILY_API_KEY`, `WEB_SEARCH_PROVIDER` (`searxng|brave|tavily|off`; none
 set = no web search offered), `AGENT_LOOKUPS_PER_DAY` (400), `AGENT_WEB_SEARCHES_PER_DAY` (40), the hosts' actions:
-`ACTIONS_PER_DAY` (50 executions) and `ACTION_PROPOSALS_PER_DAY` (200) per account in 24 hours.
+`ACTIONS_PER_DAY` (50 executions) and `ACTION_PROPOSALS_PER_DAY` (200) per account in 24 hours, the self-hosted update
+check: `UPDATE_CHECK` (on), `UPDATE_REPO` (`DEFAULT_UPDATE_REPO`, the public repository), `UPDATE_API` (`https://api.github.com`, a
+stand-in for tests and labs), `ADMIN_EMAILS` (self-hosted: the server owner; empty = the first account), and
+`SKIP_MIGRATION_BACKUP` (off).
+
+Database changes (`db.js`): append-only `MIGRATIONS`, each in its own transaction, recorded in `migrations`. `openDb`
+first refuses a database with migration ids it does not know (`DatabaseStartError database_newer`: a newer version ran
+on it; update or restore a backup); then, for a file that already has migrations applied and has some pending, it
+copies the database with `VACUUM INTO DATA_DIR/backups/hostcaster-before-<from>-to-<to>-<UTC>.db` (from/to = the
+version recorded in `server_state` and this one, else the migration ids), runs `PRAGMA quick_check` on the copy, keeps
+the newest 5 (`pruneBackups`) and logs the path; any failure stops the start (`backup_failed`, nothing changed) unless
+`SKIP_MIGRATION_BACKUP=1`. A new database and a start with nothing pending make no copy. Both editions. After
+migrating it records the running version (`server_state.version`). `index.js` prints a `DatabaseStartError` as one
+plain line.
+
+Server updates (`updates/`, self-hosted only; the online edition registers nothing): `check.js` asks
+`<UPDATE_API>/repos/<UPDATE_REPO>/releases/latest` 60 s after the server listens (Fastify `onListen`, never on
+`inject`) and every 24 h after, 10 s timeout, `If-None-Match` with the stored ETag (304 keeps what was known), at most
+1 MB read; drafts, prereleases and tags that are not `x.y.z` are never offered; notes = the body trimmed to 20,000
+characters; only https release links. The answer (`{ repo, checkedAt, triedAt, etag, latest, error }`) is kept in
+`server_state` under `update_check` (another `UPDATE_REPO` starts empty). The server owner (`auth/owner.js`:
+`ADMIN_EMAILS` when set, else the oldest account) gets `serverOwner: true` in `GET /api/me`.
 
 Tables: `users`, `identities` (provider, subject, encrypted tokens), `sessions` (sha256 token, kind web|app,
 expires), `sync_docs` (user_id, json, rev), `sync_doc_revisions` (user_id, rev, at, size, sealed: the last
@@ -511,7 +532,8 @@ to, with its block id for Undo and an optional `ref` so one ask never writes twi
 counted for the daily caps over a rolling 24 hours; migration 9), `actions` (migration 10: every proposal and what
 became of it; type, level, origin, status, timestamps, `payload_hash`, `ref`, `token_hash` (sha256 only), attempts,
 error; `enc` sealed with aad `action:<user>:<id>` = payload, summary, others, said, context, result, undo; pruned
-after 90 days, cascades with the user).
+after 90 days, cascades with the user), `server_state` (key, value, updated_at: server-wide values, no account's
+data; migration 14).
 Secrets at rest: AES-256-GCM with SECRET_KEY; API keys never returned to clients in clear unless the owner asks.
 
 Routes (JSON, errors `{ error: { code, message } }`):
@@ -605,6 +627,12 @@ Routes (JSON, errors `{ error: { code, message } }`):
   text}], note?}` (signed in; at most 20 lines, 8 KB, 20 a day per account) -> table `reports` (migration 7, goes with
   the account). Client `core/api/reports.ts`; "Report this break" (`ui/radio/ReportBreakSheet.tsx`) on each break in
   On-air history and on the Now Playing On Air strip.
+- Server updates (self-hosted, the server owner only; everyone else and the online edition: 404): `GET /api/server/update`
+  -> `{ current, enabled, repo, checkedAt?, latest?: { version, name, url, publishedAt?, notes }, available, error? }`,
+  `POST /api/server/update/check` (asks GitHub now; 429 `too_soon` within a minute of the last, 409 `update_check_off`).
+  Client `core/api/serverUpdate.ts`, `state/serverUpdate.ts`; Settings, Server updates (`ui/screens/settings/Server.tsx`,
+  release notes through `core/update/releaseNotes.ts` into React text, never HTML) and the Home notice
+  (`ui/update/ServerUpdateNotice.tsx`, put away per version in localStorage `hostcaster.serverUpdate.dismissed`).
 - Static: serves `app/dist` with SPA fallback; `/sw.js` and manifest for the PWA.
 
 ### Editions
@@ -862,8 +890,22 @@ docs/DESKTOP.md).
 
 Updates: the main process reads `<site>/download/desktop/latest.json` (`desktop/main/updates.js`; the site writes it
 from `website/downloads.json`, forks can use `desktop/scripts/manifest.mjs`) at start and every 6 h; the page shows the
-same "A new version is ready" card as the Android download (`ui/update/UpdateNotice.tsx`), and Download opens the
-Download page. Notion connects like on the phones (system browser, `hostcaster://notion`, the app's PKCE verifier).
+same "A new version is ready" card as the Android download (`ui/update/UpdateNotice.tsx`) and in Settings, Desktop app.
+**Update now** (`desktop/main/install.js`, `download.js`; bridge `installUpdate`, `onUpdateInstall`, `takeUpdated`)
+where the copy can update itself: `installMethod` = `windows` (NSIS install: `Uninstall Host-Caster.exe` next to the
+exe), `appimage` (`APPIMAGE`), `deb` (`/opt` + dpkg's list), else Download (macOS ad-hoc signed, the Windows zip, a
+file without `sha256` + `size`); the update the page gets carries `install`. Only on the click: download into
+`<temp>/host-caster-update/<version>/` (the root 700 and ours, never a link: Linux /tmp is shared; https, redirects only to https, 600 MB cap, 60 s idle), size + SHA-256 checked
+on the written file, marker `update-installed.json` in userData, then Windows: the Setup detached with
+`--updated /S --force-run` (electron-builder NSIS) and quit (`quitForUpdate`: `quitting`, past the tray); AppImage:
+temp copy beside it, fsync, mode kept (>= 755), re-hash, rename over `APPIMAGE` (not writable: copy to Downloads,
+`saved`), a shell closes inherited fds, waits for the pid and execs the new file with the same args (no links,
+no --hidden) and a cleaned env; .deb: `xdg-open` (`HOSTCASTER_XDG_OPEN`), `opened`. States to the page:
+downloading/verifying/restarting/saved/opened/failed (`code`, plain `message`); `ui/update/updateNow.ts` turns them
+into the card (Update now, Try again, Download / Download instead, Later; waits while a call is live), `UpdateNow.tsx`
+renders it. At start: `takeMarker` (this version: "Updated to x.y.z" toast once; a pending .deb or Downloads AppImage
+waits up to 14 days; others removed) and `cleanup` of the temp folders (again after 2 min). The data folder is never
+written except the marker (test: `desktop/test/install.test.js`). Notion connects like on the phones (system browser, `hostcaster://notion`, the app's PKCE verifier).
 Packaging: electron-builder (`desktop/electron-builder.config.cjs`): AppImage + .deb, NSIS installer + portable zip
 (Windows runner or Wine), universal ad-hoc-signed .dmg (Mac). CI: the public repository's `.github/workflows/desktop.yml`
 (here `scripts/public/overlay/`), reusable: builds on each system plus a launch smoke test of the packaged app

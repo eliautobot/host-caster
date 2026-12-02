@@ -81,3 +81,64 @@
     animation: none;
   }
 }
+
+/* Update now (desktop app): its state line, the download bar, the .deb's terminal command and the buttons; also in
+   Settings, Desktop app */
+.aw-update-now {
+  margin-top: var(--space-3);
+}
+
+.aw-update-now__line {
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.aw-update-now__line--error {
+  color: var(--danger);
+}
+
+.aw-update-now__line--success {
+  color: var(--text);
+}
+
+.aw-update-now__bar {
+  height: 6px;
+  margin-top: var(--space-2);
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.aw-update-now__bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.aw-update-now__command {
+  margin-top: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.aw-update-now__command code {
+  font-family: var(--font-mono);
+  user-select: all;
+}
+
+.aw-update-now__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aw-update-now__bar > span {
+    transition: none;
+  }
+}

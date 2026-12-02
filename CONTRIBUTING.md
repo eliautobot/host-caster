@@ -27,7 +27,10 @@ cd app && npm run typecheck && npm test && npm run build
 cd server && npm test
 ```
 
-All of them must pass. If you changed a screen, check it at phone size (390 x 844) and desktop size (1440 x 900),
+All of them must pass. If you changed how the app or the server stores data (a database change, a new store, a
+setting moved), also run the update tests, which a release must pass before it is published: the server's
+(`node server/test/upgrade.mjs --from <checkout of the previous release>`) and, for the desktop app, the ones in
+docs/DESKTOP.md (For developers, Update tests). If you changed a screen, check it at phone size (390 x 844) and desktop size (1440 x 900),
 in the dark and the light theme, and add a screenshot to the pull request.
 
 ## How the code is written

@@ -132,6 +132,10 @@ All settings are environment variables (or lines in `.env`). Only `PUBLIC_URL` m
 | `DEVICE_RELAY` | `on` | When no direct connection works, this server passes the (encrypted) songs between a person's devices. `off` = direct or TURN only. |
 | `DEVICE_RELAY_MB_PER_DAY` | `0` (no limit) | Relayed MB per account and day (UTC). Past it the devices are told the relay is full until tomorrow. |
 | `DEVICES_MAX` | `20` | Devices per account. |
+| `ADMIN_EMAILS` | empty | The server owner's email(s), comma separated: they see server updates in the app (section 11). Empty = the first account created on this server. |
+| `UPDATE_CHECK` | `on` | Asks GitHub once a day whether a newer Host-Caster is out and tells the server owner (section 11). `off` = no call at all. |
+| `UPDATE_REPO` | this project's repository | The GitHub repository whose latest release is checked (`owner/name`), if you run a fork. |
+| `SKIP_MIGRATION_BACKUP` | off | `1` = update the database without the automatic backup first (section 11). Only when the backup cannot be made and you have your own. |
 | `SPOTIFY_CLIENT_ID` | empty | A Spotify app id offered to the apps (PKCE, no secret), so people skip that step. See [PROVIDERS.md](PROVIDERS.md#7-spotify-step-by-step). |
 | `APP_SCHEME` | `hostcaster` | Deep link scheme of the phone apps. |
 | `APP_DIST` | `../app/dist` | Where the built web app is. |
@@ -374,8 +378,57 @@ blocks, and Undo moves only the block they added to Notion's trash. Disconnect r
   the secret key, saved API keys, Google tokens and mailbox passwords cannot be read (people sign in again and
   re-enter keys; hosts and stations are fine).
 - Each person can also export a backup file in the app (Settings, Data & storage), with or without songs.
-- **Update**: `git pull && docker compose up -d --build` (or rebuild `app/dist`, then restart the server).
 - **Move** to a new machine: copy the data volume, set the same `PUBLIC_URL`, start.
+
+### Updating
+
+**When a new version is out.** Once a day the server asks GitHub for the latest Host-Caster release (the first time a
+minute after it starts). The server owner then sees a short notice on Home and, in Settings, **Server updates**: the new
+version, what changed, the commands below with copy buttons, and **Check now**. The owner is the account whose email is
+in `ADMIN_EMAILS`, or, when that is empty, the first account created on this server; nobody else sees any of it. The
+check is a plain request to GitHub's public API with nothing about your accounts in it; `UPDATE_CHECK=off` turns it off
+(no outside call at all). Drafts and prereleases are never offered.
+
+**Update.** On the machine that runs the server, in the folder you set it up from:
+
+```sh
+# with Docker
+git pull && docker compose up -d --build
+
+# without Docker (section 2): get the code, build the web app, install the server's packages, restart
+git pull && cd app && npm ci && npm run build && cd ../server && npm ci --omit=dev && cd ..
+sudo systemctl restart hostcaster     # or stop the server and npm start again
+```
+
+Your data stays: accounts, stations, hosts, libraries and settings live in `DATA_DIR` (the `hostcaster-data` volume),
+which an update never replaces. Every release is checked for this before it is published: the previous release's
+server makes an account and data, then the new one starts on the same `DATA_DIR` and must still sign that account in
+and have all of it, with the backup below (`server/test/upgrade.mjs`).
+
+**Automatic backup before database changes.** When a new version needs to change the database, the server first
+copies it to `DATA_DIR/backups/hostcaster-before-<from>-to-<to>-<UTC time>.db` (`<from>` and `<to>` are the versions,
+or the database change numbers for a database from before 0.1.13), checks the copy, writes its path to the log, and
+only then changes the database. It keeps the newest 5 such copies and deletes older ones (other files in the folder are
+left alone). Each copy is about the size of `hostcaster.db`. A new, empty database needs none, and a start that changes
+nothing makes none. If the copy cannot be made (a full disk, a folder the server may not write to), the server does not
+start and says why; nothing has been changed. Fix it and start again, or set `SKIP_MIGRATION_BACKUP=1` once if you
+have your own backup.
+
+**Going back.** A database that a newer version changed is refused by an older one ("this data was used by a newer
+Host-Caster"), so going back means restoring the copy made before the update:
+
+1. Stop the server (`docker compose down`, or `sudo systemctl stop hostcaster`).
+2. Put the backup in place as `hostcaster.db` next to `secret.key` (keep the current one aside, and remove
+   `hostcaster.db-wal` and `hostcaster.db-shm` if they are there):
+   ```sh
+   cd /path/to/DATA_DIR      # Docker: docker run --rm -it -v hostcaster_hostcaster-data:/data -w /data busybox sh
+   mv hostcaster.db hostcaster.db.newer && rm -f hostcaster.db-wal hostcaster.db-shm
+   cp -p backups/hostcaster-before-0.1.12-to-0.1.13-<time>.db hostcaster.db
+   ```
+   (`cp -p` keeps the file's owner, so the server can still write to it.)
+3. Check out the version you had: `git checkout v0.1.12` (the tag from the backup's name).
+4. Start it as usual (`docker compose up -d --build`, or the commands above). Anything done after the update is not
+   in the backup.
 
 ## 12. Security notes
 

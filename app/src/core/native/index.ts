@@ -43,6 +43,7 @@ export {
   type DesktopTrayBridge,
   type DesktopTraySettings,
   type DesktopUpdate,
+  type DesktopUpdateInstall,
   type DesktopUpdateCheck,
   type DesktopWindowState,
 } from './desktop';

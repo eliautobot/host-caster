@@ -1,5 +1,6 @@
 // "A new version is ready": the desktop app reads a small manifest on host-caster.com (like the Android direct
-// download) and offers the download in the browser. It never installs anything by itself.
+// download) and offers Update now where this copy can update itself (install.js: Windows installed with the Setup, the
+// AppImage, the .deb), else the download page in the browser. Nothing installs without the person's click.
 //   <site>/download/desktop/latest.json
 //   { "version": "0.1.1", "versionCode": 10100, "released": "2026-11-02", "notes": ["..."], "minimumSupported": 10000,
 //     "page": "https://host-caster.com/download#desktop",

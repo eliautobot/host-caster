@@ -2,6 +2,7 @@
 import { HttpError } from '../errors.js';
 import { forgetNotion } from '../integrations/notion/routes.js';
 import { verifierMatches } from './binding.js';
+import { isServerOwner } from './owner.js';
 import { putFlow, takeFlow } from './flows.js';
 import { openTokens } from './oauth.js';
 import { hashPassword, rateLimiter, verifyPassword } from './password.js';
@@ -118,7 +119,9 @@ export async function accountRoutes(app) {
 
   app.get('/api/me', async (req) => {
     const user = requireUser(req);
-    return { user: { ...toApiUser(app.db, user), ...app.onlineHooks?.meExtras(user) }, ...sessionInfo(req) };
+    // self-hosted: the server owner (auth/owner.js) sees server updates; online adds its own extras (admin)
+    const extras = app.onlineHooks?.meExtras(user) ?? (isServerOwner(app, user) ? { serverOwner: true } : {});
+    return { user: { ...toApiUser(app.db, user), ...extras }, ...sessionInfo(req) };
   });
 
   app.patch('/api/me', async (req) => {

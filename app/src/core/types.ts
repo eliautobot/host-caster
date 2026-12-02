@@ -998,6 +998,8 @@ export interface ApiUser {
   emailVerified?: boolean;
   /** online edition: may open the admin page */
   admin?: boolean;
+  /** self-hosted: the server owner (ADMIN_EMAILS, else the first account) sees server updates */
+  serverOwner?: boolean;
 }
 
 export interface ApiSession {

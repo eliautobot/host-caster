@@ -12,7 +12,7 @@ import { createChatGPT } from './chatgpt/service.js';
 import { csrfHook, routePath, sessionHook } from './auth/session.js';
 import { loadConfig, loadEnvFile } from './config.js';
 import { createSealer, deriveKey } from './crypto.js';
-import { openDb } from './db.js';
+import { DatabaseStartError, openDb } from './db.js';
 import { registerDevices } from './devices/index.js';
 import { errorHandler } from './errors.js';
 import { googleRoutes } from './integrations/google.js';
@@ -32,6 +32,7 @@ import { secretsRoutes } from './routes/secrets.js';
 import { staticRoutes } from './routes/static.js';
 import { syncRoutes } from './routes/sync.js';
 import { ttsRoutes } from './routes/tts.js';
+import { registerUpdates } from './updates/routes.js';
 
 /**
  * Headers for every edition: no MIME sniffing, no framing (clickjacking of delete/connect buttons), no full URLs in
@@ -103,7 +104,8 @@ export async function createServer(config = loadConfig(), opts = {}) {
     bodyLimit: 8 * 1024 * 1024,
   });
 
-  const db = openDb(opts.dbFile ?? config.dbFile);
+  // a database with data is backed up before a new version changes it (DATA_DIR/backups); a newer one is refused
+  const db = openDb(opts.dbFile ?? config.dbFile, { backup: config.migrationBackup, version: config.version, log: app.log });
   app.decorate('config', config);
   app.decorate('db', db);
   app.decorate('sealer', createSealer(config.secretKey));
@@ -133,6 +135,8 @@ export async function createServer(config = loadConfig(), opts = {}) {
   if (config.online.enabled) await (await import('./online/index.js')).registerOnline(app);
   // Your devices (both editions): REST routes, the hub socket on app.server 'upgrade', the relay
   await registerDevices(app);
+  // self-hosted: is a newer Host-Caster out (the server owner sees it; online never checks)
+  await registerUpdates(app);
 
   await app.register(healthRoutes);
   await app.register(configRoutes);
@@ -177,7 +181,9 @@ async function main() {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((err) => {
-    console.error(err);
+    // the database said no (a newer version's data, a backup that failed): the message says what to do
+    if (err instanceof DatabaseStartError) console.error(`[hostcaster] ${err.message}`);
+    else console.error(err);
     process.exit(1);
   });
 }

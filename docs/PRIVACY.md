@@ -100,9 +100,13 @@ Signing in is optional. When you do, the server keeps the following in one SQLit
 | `devices` | Only once you use Your devices (section 2a): each of your devices' name, kind (computer, phone, browser), public key, whether you approved it, whether it shares its music, when it was last online, and its song list locked with your devices' key: how many songs and how big the list is, never what is in it. |
 | `device_keys` | Only once you use Your devices: a fingerprint of your devices' key and that key locked with your recovery key (the server cannot open it). |
 | `device_relay_usage` | Only when the server relays songs between your devices: how many bytes a day, to apply the daily limit. |
+| `server_state` | The server's own values, about no one: the version that last ran, and the last answer from the update check (section 6). |
 
-Next to the database: `DATA_DIR/secret.key` (the encryption key, unless set with `SECRET_KEY`) and `DATA_DIR/art`
-(covers from the server music library).
+Next to the database: `DATA_DIR/secret.key` (the encryption key, unless set with `SECRET_KEY`), `DATA_DIR/art`
+(covers from the server music library) and `DATA_DIR/backups`: a full copy of the database made before a new version
+changes it, the newest 5 kept ([SELF-HOSTING.md](SELF-HOSTING.md#updating)). The copies hold the same as the database
+(keys and tokens still encrypted) and go when they are pruned or deleted; an account deleted after a copy was made is
+still in that copy until it is pruned.
 
 **Not stored on the server:** your songs from the device, your on-air history, calendar events, emails and the
 contents of your Notion pages. When the hosts need your calendar, mail or Notion, the server fetches them from
@@ -249,6 +253,7 @@ own computer (Speaches, LocalAI) keeps it all in your home.
 | YouTube | You connect it | Your server reads your playlists with Google's permission; songs play in YouTube's own player, so YouTube sees what you play. |
 | Speech recognition | You call in by voice | Your words go to the browser's or phone's speech service (Chrome uses Google's servers; Android and iOS may work on the device). |
 | Web search | Hosts look things up and **Search the web** is on (section 10) | Only the search words. Which service depends on the server: its owner picks SearXNG, Brave Search or Tavily, or none. |
+| [GitHub](https://github.com) | A server you run yourself, once a day (`UPDATE_CHECK=off` turns it off) | A normal request from the server for the latest Host-Caster release (the address of `UPDATE_REPO`'s latest release, the server's version in the user agent). Nothing about your accounts. The online edition never makes it. |
 | A web page linked from your day | Hosts look things up and read a page linked from an event, an email or a headline | A normal request from your Host-Caster server, without your cookies or sign-ins. |
 
 The app's font and icons are bundled, so no font or icon services are contacted.

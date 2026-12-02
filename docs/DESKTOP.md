@@ -52,8 +52,8 @@ Open **Terminal** and run `xattr -dr com.apple.quarantine /Applications/Host-Cas
   start it with `--appimage-extract-and-run`. The first start adds a hidden menu entry so `hostcaster://` sign-in
   links come back to it.
 - **Debian, Ubuntu, Mint** (.deb): double-click it and choose Install in the software center, or
-  `sudo apt install ./Host-Caster-<version>-linux-amd64.deb`. Host-Caster is in the app menu; updates are a new .deb
-  installed the same way.
+  `sudo apt install ./Host-Caster-<version>-linux-amd64.deb`. Host-Caster is in the app menu; **Update now** opens
+  each new version in the same installer (see [Updates](#updates)).
 
 ## Signing in
 
@@ -160,10 +160,34 @@ and there they work only if that device can reach the same address.
 ## Updates
 
 Host-Caster looks for a new version at start and every 6 hours (Settings, Desktop app can turn that off or check now).
-When there is one it says "A new version is ready" (the same card as the Android download) with a **Download** button
-that opens the Download page in your browser, with the file for each system and the first-open steps; install it over
-the old version, your stations and sign-in stay. **Later** hides that version for 3 days. It never installs anything
-by itself.
+When there is one it says "A new version is ready", on Home and in Settings, Desktop app. Nothing installs until you
+click.
+
+**Update now** (Windows installed with the Setup, the Linux AppImage and the .deb): Host-Caster downloads the file for
+your computer, shows how far it is (percent and MB), checks the file (its size and SHA-256 must match what the release
+published; otherwise it refuses and says why), and then:
+
+- **Windows**: runs the installer silently over your install, in the folder you chose, without an admin prompt, quits
+  (also out of the tray) and the new version starts by itself.
+- **AppImage**: puts the new AppImage in place of the old one (same file name and place, so your shortcuts keep
+  working; the old file is replaced in one step, never half-written) and restarts. If Host-Caster can't write to the
+  AppImage's folder, it saves the new one to your Downloads folder and says so: open it to finish.
+- **.deb**: opens the new .deb in your system's installer: choose Install (or Upgrade), then start Host-Caster again.
+  Or in a terminal: `sudo apt install <the path it shows>`. Host-Caster never runs `sudo` itself.
+
+It waits while a call is on (finish the call first). If something goes wrong it says what, with **Try again** and
+**Download instead**. After the update, the new version says "Updated to <version>" once.
+
+**Download** (always there, the only button on macOS and in the Windows zip) opens the Download page in your browser
+with the file for each system and the first-open steps; install it over the old version. The Mac app is ad-hoc signed,
+not signed with an Apple Developer ID: macOS would not let such an app replace itself safely, so it updates by Download
+until it has one. **Later** hides that version for 3 days (a version that is no longer supported says **Not now**).
+
+**Your data stays.** Updating never touches the data folder (your library, stations, hosts, music folders, settings,
+sign-in; see below): Update now writes only into a temporary folder that only you can open
+(`<temp>/host-caster-update/<version>`, removed at the next start), the AppImage file itself (or Downloads), and one small marker file in the data folder
+(`update-installed.json`, for the "Updated to" message, removed at the next start). Uninstalling is not needed and not
+advised: the Windows installer and the .deb update in place, and even an uninstall keeps the data folder.
 
 ## Privacy and security
 
@@ -196,7 +220,7 @@ cd app && npm ci && cd ../desktop && npm ci
 node node_modules/electron/install.js     # npm 11 may skip Electron's download; this fetches it
 scripts/build-app.sh                      # web app -> .build/app-dist, then .build/stage
 npm start                                 # run it (HOSTCASTER_SERVER=http://127.0.0.1:8660 for a local server)
-npm test                                  # helper, updates, remote stream, tray and autostart logic (node --test)
+npm test                                  # helper, updates and Update now, remote stream, tray and autostart logic (node --test)
 HC_E2E=e2e/remote-tray.e2e.mjs e2e/run-xvfb.sh   # real Electron: _remote/ ranges fed by the page, <audio> play and seek,
                                           # hide to the tray, second launch, --hidden, open at sign-in (no server)
 npm run dist:linux                        # .build/out: AppImage + .deb
@@ -205,6 +229,38 @@ npm run dist:mac                          # universal .dmg (needs a Mac)
 HC_EXE=.build/out/linux-unpacked/host-caster HC_E2E=e2e/smoke.mjs e2e/run-xvfb.sh   # launch smoke test (any packaged build)
 npm run manifest -- --dir .build/out --base https://example.com/download/desktop --notes "What changed"
 ```
+
+**Update tests** (what CI runs before a release is published; see CI below). `e2e/upgrade.mjs` checks that people's
+data survives an update: `seed` starts the older version and writes a station (with a marker in its name), its host,
+three library songs and a changed theme with the plain IndexedDB API in the page, plus a marker in localStorage and
+"Keep running in the tray" off (desktop-settings.json); `verify` starts the newer version on the same data folder,
+waits for its own database upgrade and checks the version, every seeded thing and the desktop setting; `update`
+clicks **Update now** in Settings, Desktop app of version N against a manifest it serves on 127.0.0.1 for a package
+of version N+1, follows the states, checks that N quits, N+1 starts by itself (its `desktop.log`), says "Updated to"
+once and has the data, then runs `verify` on a fresh start. Each run fails with the list of what is missing.
+
+```bash
+# from the previous release: its AppImage, then this build's in the same place (Linux: under xvfb-run, or a free
+# DISPLAY; APPIMAGE_EXTRACT_AND_RUN=1 without FUSE 2; HC_ARGS=--no-sandbox where the system wants it)
+export APPIMAGE_EXTRACT_AND_RUN=1 HC_USER_DATA=/tmp/hc-up/data HC_STATE=/tmp/hc-up/state.json
+mkdir -p /tmp/hc-up && cp Host-Caster-0.1.12-linux-x86_64.AppImage /tmp/hc-up/Host-Caster.AppImage
+HC_EXE=/tmp/hc-up/Host-Caster.AppImage xvfb-run -a node e2e/upgrade.mjs seed
+cp .build/out/Host-Caster-*-linux-x86_64.AppImage /tmp/hc-up/Host-Caster.AppImage
+HC_EXE=/tmp/hc-up/Host-Caster.AppImage xvfb-run -a node e2e/upgrade.mjs verify
+# Update now: package this build again as the next patch version (never published), then update a copy to it
+next="$(node e2e/build-next.mjs)"
+cp .build/out/Host-Caster-*-linux-x86_64.AppImage /tmp/hc-up/now.AppImage && export HC_EXE=/tmp/hc-up/now.AppImage
+xvfb-run -a node e2e/upgrade.mjs seed && HC_UPDATE_FILE="$next" xvfb-run -a node e2e/upgrade.mjs update
+```
+
+Without `HC_USER_DATA` the app uses its own data folder, as people have it (CI does that on Windows and macOS; on
+your own computer that is your real one, so set it there). `e2e/previous-release.mjs <windows-setup|mac-dmg|
+linux-appimage|linux-deb> <folder>` downloads the file of the newest published release before this version with the
+GitHub CLI. The server has its own: `cd server && node test/upgrade.mjs --from <checkout of the previous release>`
+(`git worktree add /tmp/prev v0.1.12`, then `npm ci --omit=dev` in its `server/`) starts the previous release's
+server, makes a local account, a synced station, host, key and theme and a library song through the API, stops it,
+starts this server on the same `DATA_DIR` and checks the sign-in (password and the session from before), the data and
+the backup it made before changing the database (docs/SELF-HOSTING.md, Updating).
 
 `e2e/smoke.mjs` starts a packaged app (`HC_EXE`) against this repo's own server on 127.0.0.1 and checks the window,
 the bridge, the helper guard, the sign-in screen, Settings > Desktop app and the update check; CI runs it on every
@@ -217,6 +273,10 @@ Build-time defaults for a fork (written into the app by `scripts/stage.mjs`): `H
 `HOSTCASTER_USER_DATA`, `HOSTCASTER_NO_PROTOCOL=1`, `HOSTCASTER_PASSWORD_STORE=basic` and `HOSTCASTER_CHATGPT_ISSUER`,
 `HOSTCASTER_CHATGPT_API_BASE`, `HOSTCASTER_CHATGPT_CALLBACK_PORT` for the fake OpenAI).
 
+Update now in tests: `HOSTCASTER_XDG_OPEN` names the program that opens a .deb (instead of `xdg-open`) and
+`HOSTCASTER_INSTALLED_FROM=deb` treats an unpacked .deb as installed (normally: `/opt/Host-Caster` and dpkg's
+`/var/lib/dpkg/info/host-caster.list`).
+
 **Release manifest** (`latest.json` at `<site>/download/desktop/latest.json`, what the update check reads):
 
 ```json
@@ -228,16 +288,35 @@ Build-time defaults for a fork (written into the app by `scripts/stage.mjs`): `H
 
 `versionCode` uses the Android scheme (MAJOR*1e6 + MINOR*1e4 + PATCH*100 + BUILD) from `app/package.json`'s version.
 Below `minimumSupported` the notice cannot be put off. The app picks its own file by key (`windows-x64`,
-`mac-universal`, `linux-x64-appimage` when it runs as an AppImage, else `linux-x64-deb`) for the size it shows; Download
-opens `page`. `scripts/manifest.mjs` writes this file from a folder of builds (for your own download host).
+`mac-universal`, `linux-x64-appimage` when it runs as an AppImage, else `linux-x64-deb`); Download opens `page`.
+**Update now needs `sha256` and `size` on that file** (without them it offers Download only) and an https URL whose
+path ends in the file's type (`.exe`, `.AppImage`, `.deb`); redirects are followed only to https (GitHub release links
+go to `objects.githubusercontent.com`), at most 600 MB. `scripts/manifest.mjs` writes this file from a folder of builds
+(for your own download host), sizes and SHA-256 included.
+
+How Update now works (`desktop/main/install.js`, `download.js`): Windows runs the downloaded Setup detached with
+electron-builder's NSIS update arguments `--updated /S --force-run` (app-builder-lib 26.18 `templates/nsis`:
+`--updated` waits for the app to quit and keeps its data, `/S` is silent, `--force-run` starts the app after a silent
+install; the per-user installer reuses the registry's `InstallLocation`) and quits; a copy without `Uninstall
+Host-Caster.exe` next to it (the zip) gets Download. The AppImage (`APPIMAGE` set) is copied next to the running one
+under a temp name, synced, given the old file's permissions (at least 755), checked again and renamed over it; a small
+shell (bash when there is one) closes every file it inherited from the app, waits for the app's pid to go and starts
+the new AppImage with the same arguments and without the old AppImage's variables. The .deb is handed to `xdg-open`.
 
 **CI** (`.github/workflows/desktop.yml`, a reusable workflow): the helper tests, then Linux, Windows and macOS builds on
 their own runners, each followed by the launch smoke test of the packaged app (Windows: the installer run silently,
 then the portable zip; macOS: the dmg mounted, signature and both architectures checked; Linux: the AppImage, then the
-.deb installed with apt). It runs on pull requests that touch `desktop/`, by hand, and from `release.yml` on a `v*`
-tag, which attaches the installers to that tag's GitHub Release next to the web zip and APKs, with `SHA256SUMS.txt`.
+.deb installed with apt), then by the update tests: from the previous published release (Windows: its Setup, then this
+one's over it, no uninstall; macOS: its app replaced by this one; Linux: its AppImage replaced by this one, and its
+.deb then this one's with `apt install`), skipped with a notice while no earlier release has that file; and Update now
+(Windows installer, Linux AppImage) to this build packaged once more as the next patch version (`e2e/build-next.mjs`,
+only the installer or AppImage, never published). This adds about 5 to 8 minutes per system (the N+1 package is the
+longest part). It runs on pull requests that touch `desktop/`, by hand, and from `release.yml` on a `v*` tag, which
+also runs the server upgrade test and only then attaches the installers to that tag's GitHub Release next to the web
+zip and APKs, with `SHA256SUMS.txt`.
 Later, signed builds can move to `electron-updater` with GitHub Releases: add electron-builder's `publish` (github) and
-run with `HOSTCASTER_AUTO_UPDATE=github` (hook in `desktop/main/updates.js`).
+run with `HOSTCASTER_AUTO_UPDATE=github` (hook in `desktop/main/updates.js`). A Mac build signed with a Developer ID and
+notarized could then update itself too.
 
 **Signing (owner, later):**
 

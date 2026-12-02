@@ -6,6 +6,10 @@
 #     portable zip, the macOS universal dmg, the Linux AppImage and .deb. Unsigned unless the signing secrets listed in
 #     desktop.yml exist (docs/DESKTOP.md says what people see when they open an unsigned build),
 #   - SHA-256 checksums of every file (SHA256SUMS.txt).
+# Nothing is published unless the update tests pass: the desktop apps' (desktop.yml: data kept when updating from the
+# previous release and with Update now, on every system) and the server's (server/test/upgrade.mjs: the previous
+# release's server makes an account and data, this one starts on the same data folder and must have it all, with the
+# database backup it makes before changing the database).
 # The Docker image for the same tag is published by docker.yml.
 #
 # Android signing secrets (Settings, Secrets and variables, Actions), all four or none:
@@ -145,9 +149,45 @@ jobs:
       ref: ${{ github.event.inputs.tag || github.ref_name }}
     secrets: inherit
 
+  # Self-hosted servers update in place (git pull, docker compose up): the previous published release's server makes an
+  # account and data, then this one starts on the same DATA_DIR (skipped with a notice while there is no earlier release)
+  server-upgrade:
+    name: Server upgrade from the previous release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Upgrade test
+        run: |
+          version="$(node -p "require('./server/package.json').version")"
+          tags="$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName')"
+          prev=""
+          for t in $(printf '%s\n' "$tags" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -rV); do
+            if [ "${t#v}" != "$version" ] && [ "$(printf '%s\n' "${t#v}" "$version" | sort -V | head -n 1)" = "${t#v}" ]; then prev="$t"; break; fi
+          done
+          if [ -z "$prev" ]; then
+            echo "::notice title=Server upgrade test skipped::No published release before $version; nothing to upgrade from yet."
+            exit 0
+          fi
+          echo "server upgrade test: from $prev to $version"
+          git worktree add --detach "$RUNNER_TEMP/previous" "$prev"
+          (cd "$RUNNER_TEMP/previous/server" && npm ci --omit=dev --no-audit --no-fund)
+          cd server
+          npm ci --omit=dev --no-audit --no-fund
+          node test/upgrade.mjs --from "$RUNNER_TEMP/previous"
+
   publish:
     name: Publish the release
-    needs: [check, android, desktop]
+    needs: [check, android, desktop, server-upgrade]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

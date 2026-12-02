@@ -170,6 +170,31 @@ export function webSearchFrom(env, online) {
   return Object.freeze({ provider, searxngUrl, braveKey, tavilyKey });
 }
 
+/**
+ * Self-hosted: is a newer Host-Caster out (updates/check.js)? GitHub's latest release of UPDATE_REPO; UPDATE_CHECK=off
+ * makes no call at all. The online edition never checks (it is deployed by its operator).
+ */
+/** the public Host-Caster repository whose releases the update check reads (the only place it is written) */
+export const DEFAULT_UPDATE_REPO = 'eliautobot/host-caster';
+
+export function updatesFrom(env, online) {
+  const repo = String(env.UPDATE_REPO ?? DEFAULT_UPDATE_REPO).trim();
+  const api = trimSlash(String(env.UPDATE_API ?? 'https://api.github.com').trim());
+  const enabled = !online && bool(env.UPDATE_CHECK, true);
+  if (enabled && !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('UPDATE_REPO must look like owner/name');
+  if (enabled && !/^https?:\/\/[^/\s]+/i.test(api)) throw new Error('UPDATE_API must be an http(s) address');
+  return Object.freeze({
+    enabled,
+    repo,
+    api,
+    /** test knobs: GitHub's answer time, the wait after start and between checks, the pause between Check now */
+    timeoutMs: Math.floor(num(env.UPDATE_TIMEOUT_MS, 10_000, 50)),
+    firstDelayMs: Math.floor(num(env.UPDATE_FIRST_DELAY_MS, 60_000, 0)),
+    everyMs: Math.floor(num(env.UPDATE_EVERY_MS, 24 * 3600_000, 1000)),
+    checkNowMs: Math.floor(num(env.UPDATE_CHECK_NOW_MS, 60_000, 0)),
+  });
+}
+
 export function loadConfig(env = process.env) {
   const port = Number(env.PORT ?? 8660);
   const dataDir = resolve(env.DATA_DIR ?? './data');
@@ -225,6 +250,15 @@ export function loadConfig(env = process.env) {
     allowLocalAccounts: online.enabled ? false : bool(env.ALLOW_LOCAL_ACCOUNTS, !googleOn && !xOn),
     /** stop new accounts (existing users can still sign in) */
     allowSignups: bool(env.ALLOW_SIGNUPS, true),
+    /**
+     * self-hosted: the server owner (sees server updates, auth/owner.js) = the accounts with these emails, else the first
+     * account created on this server. Online: ADMIN_EMAILS are the admins instead (online/admin.js).
+     */
+    ownerEmails: Object.freeze(online.enabled ? [] : list(env.ADMIN_EMAILS).map((e) => e.toLowerCase())),
+    /** self-hosted: the latest release check (updates/) */
+    updates: updatesFrom(env, online.enabled),
+    /** copy the database to DATA_DIR/backups before a new version changes it (db.js); SKIP_MIGRATION_BACKUP=1 skips */
+    migrationBackup: !bool(env.SKIP_MIGRATION_BACKUP, false),
     sessionDays: Number(env.SESSION_DAYS ?? 60),
     /** synced songs, playlist lists and unplayable marks per account (tombstones not counted) */
     syncMaxItems: Math.max(100, Number(env.SYNC_MAX_ITEMS ?? 50000) || 50000),

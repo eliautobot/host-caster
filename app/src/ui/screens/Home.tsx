@@ -27,6 +27,7 @@ import { UsageBanner } from '../online/parts';
 import { FallbackBanner, NoAiLine } from '../radio/fallback';
 import { ModelBanner } from '../radio/ModelBanner';
 import { HomeList } from '../list/HomeList';
+import { ServerUpdateNotice } from '../update/ServerUpdateNotice';
 
 /** External links open in the system browser on the phone app. */
 function openOut(e: { preventDefault: () => void }, url: string) {
@@ -65,6 +66,7 @@ export default function Home(_: ScreenProps) {
   return (
     <Page eyebrow={today} title={name ? `${greeting()}, ${name}` : greeting()} tint={station?.color}>
       <UsageBanner />
+      <ServerUpdateNotice />
       <FallbackBanner hosts={onMic} />
       <ModelBanner hosts={onMic} />
       {station && (

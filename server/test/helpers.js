@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { createServer } from '../src/index.js';
 
-/** Builds an app on a temp DATA_DIR; cleans up after the test. */
+/** Builds an app on a temp DATA_DIR; cleans up after the test. The update check is off unless a test turns it on. */
 export async function makeApp(t, env = {}, opts = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'hostcaster-test-'));
-  const config = loadConfig({ DATA_DIR: dataDir, APP_DIST: join(dataDir, 'no-dist'), ...env });
+  const config = loadConfig({ DATA_DIR: dataDir, APP_DIST: join(dataDir, 'no-dist'), UPDATE_CHECK: 'off', ...env });
   const app = await createServer(config, { logger: false, ...opts });
   t.after(async () => {
     await app.close();
