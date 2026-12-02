@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AudioLines, BrainCircuit, Cpu, Plus, Sparkles } from 'lucide-react';
 import { getPreset, testBrain, type BrainPresetInfo, type BrainTestResult } from '@/core/ai';
 import type { Brain } from '@/core/types';
@@ -10,6 +10,9 @@ import { BrainSheet } from '../../radio/settings/BrainSheet';
 import { ChatGPTMark } from '../../radio/settings/chatgpt/ChatGPTMark';
 import { ChatGPTWelcome, ContinueWithChatGPT } from '../../radio/settings/chatgpt/ChatGPTParts';
 import { useChatGPT } from '../../radio/settings/chatgpt/useChatGPT';
+import { useHasOtherDevices, useMyDeviceId, useRunsOnText } from '../../radio/settings/RunsOn';
+import { DeviceChoice, PlaceOffer, ProviderStatus } from '../../radio/settings/ModelPlace';
+import { checkProviders } from '@/core/ai/check';
 import '../../radio/forms.css';
 import '../../online/online.css';
 
@@ -21,6 +24,17 @@ export default function Brains() {
   const cg = useChatGPT();
   const hasPlanBrain = brains.some((b) => b.kind === 'chatgpt');
   const [tests, setTests] = useState<Record<string, BrainTestResult | 'busy'>>({});
+  const runsOnText = useRunsOnText('brain');
+  const me = useMyDeviceId();
+  const multi = useHasOtherDevices();
+  const saveBrain = useBrains((s) => s.saveBrain);
+  const real = brains.filter((b) => b.kind !== 'builtin');
+  // a cheap check of the local models when the page opens: the cards say how this device reaches them
+  const localKey = brains.map((b) => `${b.id}@${b.baseUrl}@${b.runsOn?.deviceId}`).join(',');
+  useEffect(() => {
+    void checkProviders('brain', brains);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localKey, me]);
 
   const usedBy = (id: string) => hosts.filter((h) => h.brainId === id).map((h) => h.name);
   const allBrains = useBrains((s) => s.brains);
@@ -83,27 +97,36 @@ export default function Brains() {
               ) : (
                 <span className="aw-preset__icon">{preset?.local ? <Cpu aria-hidden /> : <BrainCircuit aria-hidden />}</span>
               )}
-              <button type="button" className="aw-entry__text aw-entry__open" onClick={() => setSheet({ brain: b })}>
-                <p className="aw-entry__title">{b.name}</p>
-                <p className="aw-entry__meta aw-truncate">
-                  {b.kind === 'hostcaster' ? 'Included with your plan' : b.model || 'No model'} ·{' '}
-                  {b.kind === 'hostcaster'
-                    ? 'Host-Caster AI'
-                    : b.kind === 'chatgpt'
-                    ? cg.status?.connected
-                      ? cg.status.limitedUntil
-                        ? 'Using ChatGPT plan · usage limit reached'
-                        : 'Using ChatGPT plan'
-                      : 'ChatGPT not connected'
-                    : b.transport === 'server'
-                      ? 'via your server'
-                      : preset?.local
-                        ? 'on your network'
-                        : 'from this device'}
-                  {users.length ? ` · ${users.join(', ')}` : ''}
-                </p>
-                {t && t !== 'busy' && <p className={`aw-statusline aw-statusline--${t.ok ? 'ok' : 'error'} aw-truncate`}>{t.message}</p>}
-              </button>
+              <div className="aw-entry__col">
+                <button type="button" className="aw-entry__text aw-entry__open" onClick={() => setSheet({ brain: b })}>
+                  <p className="aw-entry__title">{b.name}</p>
+                  <p className="aw-entry__meta aw-truncate">
+                    {b.kind === 'hostcaster' ? 'Included with your plan' : b.model || 'No model'} ·{' '}
+                    {b.kind === 'hostcaster'
+                      ? 'Host-Caster AI'
+                      : b.kind === 'chatgpt'
+                      ? cg.status?.connected
+                        ? cg.status.limitedUntil
+                          ? 'Using ChatGPT plan · usage limit reached'
+                          : 'Using ChatGPT plan'
+                        : 'ChatGPT not connected'
+                      : runsOnText(b)
+                        ? runsOnText(b)
+                      : b.transport === 'server'
+                        ? 'via your server'
+                        : preset?.local
+                          ? 'on your network'
+                          : 'from this device'}
+                    {users.length ? ` · ${users.join(', ')}` : ''}
+                  </p>
+                  {t && t !== 'busy' && <p className={`aw-statusline aw-statusline--${t.ok ? 'ok' : 'error'} aw-truncate`}>{t.message}</p>}
+                </button>
+                <div className="aw-entry__extra">
+                  <ProviderStatus kind="brain" provider={b} providers={real} />
+                  {me && multi && <DeviceChoice kind="brain" provider={b} providers={real} deviceId={me} label="On this device" />}
+                  <PlaceOffer kind="brain" provider={b} onPlace={async (deviceId) => void (await saveBrain({ ...b, runsOn: { deviceId } }))} />
+                </div>
+              </div>
               <Button size="sm" loading={t === 'busy'} onClick={() => run(b)}>
                 Test
               </Button>

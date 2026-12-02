@@ -4,6 +4,7 @@
 import type { Track } from '../../types';
 import type { DeviceHub } from '../types';
 import type { LinkManager } from './links';
+import type { FetchResponder } from './session';
 
 export interface LinkContext {
   hub: DeviceHub;
@@ -19,6 +20,10 @@ export interface LinkContext {
   approved?(deviceId: string): boolean;
   /** songs being sent to other devices right now */
   onStreams?(active: number): void;
+  /** this device lets the others use the models that run on it right now (modelShare.ts) */
+  models?(): boolean;
+  /** answers model requests (gateway.ts) */
+  fetchRespond?: FetchResponder;
 }
 
 let current: { ctx: LinkContext; links: LinkManager } | undefined;

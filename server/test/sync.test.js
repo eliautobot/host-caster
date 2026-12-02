@@ -140,3 +140,42 @@ test('sync: memory cards are sealed at rest, opened for the owner, kept when an 
   assert.equal((await call('PUT', '/api/sync', { rev: 3, doc: { ...doc(), memoriesSealed: 'v1.a.b.c' } })).statusCode, 200);
   assert.deepEqual((await call('GET', '/api/sync')).json().doc.memories, []);
 });
+
+test('sync: where a local model runs (runsOn, a device or null for any device) travels with brains and voices', async (t) => {
+  const { app } = await makeApp(t);
+  const { call } = await localUser(app);
+  const brains = [
+    { id: 'b-ollama', name: 'Ollama', kind: 'openai', baseUrl: 'http://localhost:11434/v1', model: 'llama3.2', transport: 'device', runsOn: { deviceId: 'dev-pc' } },
+    { id: 'b-lan', name: 'LAN', kind: 'openai', baseUrl: 'http://192.168.1.20:11434/v1', model: 'x', transport: 'device', runsOn: null },
+  ];
+  const voices = [{ id: 'v-kokoro', name: 'Kokoro', kind: 'openai-compatible', baseUrl: 'http://localhost:8880/v1', transport: 'device', runsOn: { deviceId: 'dev-pc' } }];
+  assert.equal((await call('PUT', '/api/sync', { rev: 0, doc: doc({ brains, voices }) })).statusCode, 200);
+  const got = (await call('GET', '/api/sync')).json().doc;
+  assert.deepEqual(got.brains.find((b) => b.id === 'b-ollama').runsOn, { deviceId: 'dev-pc' });
+  assert.equal(got.brains.find((b) => b.id === 'b-lan').runsOn, null);
+  assert.deepEqual(got.voices[0].runsOn, { deviceId: 'dev-pc' });
+});
+
+test('sync: speech-to-text providers travel with the doc (runsOn, keys to secrets) and an older app keeps them', async (t) => {
+  const { app } = await makeApp(t);
+  const { call, user } = await localUser(app);
+  const sttProviders = [
+    { id: 's-speaches', name: 'Speaches', kind: 'openai-compatible', baseUrl: 'http://localhost:8000/v1', model: 'Systran/faster-whisper-small', transport: 'device', runsOn: { deviceId: 'dev-pc' }, fallbackId: 's-openai' },
+    { id: 's-openai', name: 'OpenAI', kind: 'openai', apiKey: 'sk-stt-plain', model: 'gpt-transcribe', transport: 'device' },
+  ];
+  assert.equal((await call('PUT', '/api/sync', { rev: 0, doc: doc({ sttProviders }) })).statusCode, 200);
+  const got = (await call('GET', '/api/sync')).json().doc;
+  assert.deepEqual(got.sttProviders[0].runsOn, { deviceId: 'dev-pc' });
+  assert.equal(got.sttProviders[0].fallbackId, 's-openai');
+  assert.equal(got.sttProviders[1].apiKey, undefined, 'plain keys never stored in the doc');
+  assert.equal(got.sttProviders[1].secretRef, 'stt:s-openai');
+  assert.equal(getSecret(app, user.id, 'stt:s-openai'), 'sk-stt-plain');
+  assert.doesNotMatch(app.db.prepare('SELECT json FROM sync_docs').get().json, /sk-stt-plain/);
+  // an app from before speech to text pushes without the list: the stored providers stay
+  assert.equal((await call('PUT', '/api/sync', { rev: 1, doc: doc() })).statusCode, 200);
+  assert.deepEqual((await call('GET', '/api/sync')).json().doc.sttProviders.map((p) => p.id), ['s-speaches', 's-openai']);
+  // a new app deleting them all sends an empty list
+  assert.equal((await call('PUT', '/api/sync', { rev: 2, doc: doc({ sttProviders: [] }) })).statusCode, 200);
+  assert.deepEqual((await call('GET', '/api/sync')).json().doc.sttProviders, []);
+  assert.equal((await call('PUT', '/api/sync', { rev: 3, doc: doc({ sttProviders: [{ name: 'no id' }] }) })).statusCode, 400);
+});

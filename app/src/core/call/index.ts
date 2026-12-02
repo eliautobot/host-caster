@@ -3,6 +3,9 @@ export { liveCall, type LiveCallState } from './live';
 export { hostChat, type ChatMessage, type ChatState } from './chat';
 export { chatNoteForAir } from './onair';
 export { clockOf, isGoodbye } from './phrases';
+export { hasOwnRecognizer } from './ears';
+export { LISTENING, RecordedEars } from './recordedEars';
+export { openMic } from './mic';
 export type { CallLine, CallStatus, MicState } from './session';
 
 // e2e hooks (debug builds only): fake ears so a test can "speak" into the call

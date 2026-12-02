@@ -17,6 +17,59 @@ const sha256 = async (text: string): Promise<string> => {
   return btoa(String.fromCharCode(...hash)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 };
 
+describe('a saved session while no server answers', () => {
+  let up = false;
+  beforeEach(() => {
+    up = false;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (!up) throw new TypeError('Failed to fetch');
+      const path = new URL(url).pathname;
+      if (path === '/api/config') return Response.json({ appScheme: 'hostcaster', version: 't', signIn: {} });
+      return Response.json({ user: { id: 'u1', name: 'Me' }, kind: 'app' });
+    });
+    api.configure({ baseUrl: 'https://server.test', session: undefined });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('stays signed in, then checks it with the server once it answers (so sync and Your devices start)', async () => {
+    const { kvSet } = await import('../db');
+    await kvSet('api:session', { user: { id: 'u1', name: 'Me' }, kind: 'app', token: 'tok' });
+    await api.probe();
+    expect(api.available).toBe(false);
+    const changes: unknown[] = [];
+    const off = auth.on('change', (s) => changes.push(s));
+    const s = await auth.restore();
+    expect(s?.user.id).toBe('u1');
+    expect(changes).toEqual([]);
+    // a second restore while still offline does not wait twice
+    await auth.restore();
+    up = true;
+    await api.probe();
+    await vi.waitFor(() => expect(changes).toHaveLength(1));
+    expect(changes[0]).toMatchObject({ user: { id: 'u1' }, kind: 'app', token: 'tok' });
+    // the server answering again later changes nothing
+    await api.probe();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(changes).toHaveLength(1);
+    off();
+  });
+
+  it('a sign-out meanwhile ends the wait', async () => {
+    const { kvSet } = await import('../db');
+    await kvSet('api:session', { user: { id: 'u1', name: 'Me' }, kind: 'app', token: 'tok' });
+    await api.probe();
+    await auth.restore();
+    await auth.dropSession();
+    const changes: unknown[] = [];
+    const off = auth.on('change', (s) => changes.push(s));
+    up = true;
+    await api.probe();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(changes).toEqual([]);
+    off();
+  });
+});
+
 describe('native sign-in deep links', () => {
   let posted: { path: string; body: Record<string, unknown> }[];
 

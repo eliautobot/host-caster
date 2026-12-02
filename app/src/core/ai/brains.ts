@@ -1,7 +1,8 @@
 // The scripted fallback is a virtual brain (never stored, never a choice): it speaks for a host with no AI brain and
 // stands in when the AI fails, is too slow, is out of reach or at a limit. Everything else lives in the brains table.
-import { getBrain } from '../db';
+import { getBrain, getSettings } from '../db';
 import { FALLBACK_BRAIN_ID, LEGACY_BUILTIN_BRAIN_ID, type Brain, type Host } from '../types';
+import { chosenBrainId, thisDevice } from './choices';
 
 export const FALLBACK_BRAIN: Brain = {
   id: FALLBACK_BRAIN_ID,
@@ -24,9 +25,15 @@ export function realBrainId(id: string | null | undefined): string | null {
   return id && id !== LEGACY_BUILTIN_BRAIN_ID && id !== FALLBACK_BRAIN_ID ? id : null;
 }
 
-/** The brain for an id; the scripted fallback when there is none or it was deleted. */
+/**
+ * The brain for an id on THIS device: the one this device's choice puts in its place (Settings, Brains, "On this
+ * device"), else that brain; the scripted fallback when there is none, it was deleted, or the choice is no AI.
+ */
 export async function resolveBrain(id: string | null | undefined): Promise<Brain> {
-  const real = realBrainId(id);
+  let real = realBrainId(id);
+  if (!real) return FALLBACK_BRAIN;
+  const me = thisDevice();
+  if (me) real = chosenBrainId((await getSettings()).deviceChoices, me, real);
   if (!real) return FALLBACK_BRAIN;
   const brain = await getBrain(real);
   return brain && !isFallback(brain) ? brain : FALLBACK_BRAIN;

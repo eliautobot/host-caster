@@ -6,6 +6,9 @@ import { useBrains } from '@/state/brains';
 import { useHosts } from '@/state/hosts';
 import { Badge, Button } from '../../components';
 import { VoiceSheet } from '../../radio/settings/VoiceSheet';
+import { useHasOtherDevices, useMyDeviceId, useRunsOnText } from '../../radio/settings/RunsOn';
+import { DeviceChoice, PlaceOffer, ProviderStatus } from '../../radio/settings/ModelPlace';
+import { checkProviders } from '@/core/ai/check';
 import '../../radio/forms.css';
 import '../../online/online.css';
 
@@ -15,6 +18,16 @@ export default function Voices() {
   const hosts = useHosts((s) => s.hosts);
   const [sheet, setSheet] = useState<{ provider?: VoiceProvider } | null>(null);
   const [deviceCount, setDeviceCount] = useState<number>();
+  const runsOnText = useRunsOnText('voice');
+  const me = useMyDeviceId();
+  const multi = useHasOtherDevices();
+  const saveVoice = useBrains((s) => s.saveVoice);
+  // a cheap check of the local voice servers when the page opens: the cards say how this device reaches them
+  const localKey = providers.map((p) => `${p.id}@${p.baseUrl}@${p.runsOn?.deviceId}`).join(',');
+  useEffect(() => {
+    void checkProviders('voice', providers);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localKey, me]);
   useEffect(() => {
     void listDeviceVoices().then((v) => setDeviceCount(v.length)).catch(() => setDeviceCount(0));
   }, []);
@@ -51,15 +64,22 @@ export default function Voices() {
               <span className={p.kind === 'hostcaster' ? 'aw-preset__icon aw-included-tile' : 'aw-preset__icon'}>
                 <Icon aria-hidden />
               </span>
-              <button type="button" className="aw-entry__text aw-entry__open" onClick={() => setSheet({ provider: p })}>
-                <p className="aw-entry__title">{p.name}</p>
-                <p className="aw-entry__meta aw-truncate">
-                  {p.kind === 'hostcaster'
-                    ? 'Included with your plan'
-                    : `${p.model || p.kind} · ${p.transport === 'server' ? 'via your server' : p.kind === 'openai-compatible' ? 'self-hosted' : 'cloud'}`}
-                  {users.length ? ` · ${users.join(', ')}` : ''}
-                </p>
-              </button>
+              <div className="aw-entry__col">
+                <button type="button" className="aw-entry__text aw-entry__open" onClick={() => setSheet({ provider: p })}>
+                  <p className="aw-entry__title">{p.name}</p>
+                  <p className="aw-entry__meta aw-truncate">
+                    {p.kind === 'hostcaster'
+                      ? 'Included with your plan'
+                      : `${p.model || p.kind} · ${runsOnText(p) ?? (p.transport === 'server' ? 'via your server' : p.kind === 'openai-compatible' ? 'self-hosted' : 'cloud')}`}
+                    {users.length ? ` · ${users.join(', ')}` : ''}
+                  </p>
+                </button>
+                <div className="aw-entry__extra">
+                  <ProviderStatus kind="voice" provider={p} providers={providers} />
+                  {me && multi && <DeviceChoice kind="voice" provider={p} providers={providers} deviceId={me} label="On this device" />}
+                  <PlaceOffer kind="voice" provider={p} onPlace={async (deviceId) => void (await saveVoice({ ...p, runsOn: { deviceId } }))} />
+                </div>
+              </div>
               <Button size="sm" onClick={() => setSheet({ provider: p })}>
                 Edit
               </Button>

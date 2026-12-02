@@ -11,9 +11,14 @@ import type { PreparedBreak } from './prepare';
 
 type Notice = Pick<RadioState, 'notice' | 'noticeLink'>;
 
+/** the page that shows a model on another device and its fallback (a RouteError's code: route_brain, route_voice ...) */
+const ROUTE_PAGES: Record<string, string> = { route_brain: '/settings/brains', route_voice: '/settings/voices', route_stt: '/settings/speech' };
+
 /** The fix for a stand-in: ChatGPT usage settings, or the Host-Caster plan page (included AI used up or paused). */
 function linkFor(code: string | undefined): Notice['noticeLink'] {
   if (isChatGPTLimit(code)) return { label: 'Manage usage', url: MANAGE_USAGE_URL };
+  // a model on another device that could not be reached: where it runs and what stands in
+  if (code && ROUTE_PAGES[code]) return { label: 'Fix', url: ROUTE_PAGES[code]! };
   if (isIncludedCode(code) && (plansOffered || code !== 'included_plan_required')) return { label: 'See your plan', url: '/settings/plan' };
   return undefined;
 }

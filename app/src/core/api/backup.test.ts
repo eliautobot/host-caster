@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { db, initDb, listHosts, putBlob, saveBrain, saveTracks, saveSettings } from '../db';
+import { db, initDb, listHosts, putBlob, saveBrain, saveSttProvider, saveTracks, saveSettings } from '../db';
 import { kvSet } from '../db/kv';
-import type { Brain, Track } from '../types';
+import type { Brain, SttProvider, Track } from '../types';
 import { exportBackup, importBackup } from './backup';
 
 const track = (ref: string): Track =>
@@ -19,6 +19,7 @@ describe('backup', () => {
     const art = await putBlob(new Blob([new Uint8Array([9, 9])], { type: 'image/png' }));
     await saveTracks([{ ...track(audio.id), artworkId: art.id }]);
     await saveBrain({ name: 'OpenAI', kind: 'openai', apiKey: 'sk-secret', model: 'm', transport: 'device' } as Brain);
+    await saveSttProvider({ name: 'OpenAI speech', kind: 'openai', apiKey: 'sk-stt-secret', model: 'gpt-transcribe', transport: 'device' } as SttProvider);
     await saveSettings({ serverUrl: 'https://radio.example.com' });
     await kvSet('api:session', { token: 'bearer-xyz' });
     await kvSet('weather:now', { t: 20 });
@@ -30,6 +31,8 @@ describe('backup', () => {
     const leanText = await lean.file.text();
     expect(JSON.parse(leanText).format).toBe('hostcaster-backup');
     expect(leanText).not.toContain('sk-secret');
+    expect(leanText).not.toContain('sk-stt-secret');
+    expect(lean.counts.sttProviders).toBe(1);
     expect(leanText).not.toContain('bearer-xyz');
     expect(leanText).not.toContain('radio.example.com');
     // music service sign-ins are credentials too: only with keys
@@ -48,6 +51,7 @@ describe('backup', () => {
     await db.hosts.clear();
     await db.tracks.clear();
     await db.blobs.clear();
+    await db.sttProviders.clear();
     const header = await importBackup(full.file);
     expect(header.includes).toEqual({ songs: true, keys: true });
     expect((await listHosts()).map((h) => h.name)).toEqual(['Maya', 'Jules', 'Rex']);
@@ -55,6 +59,7 @@ describe('backup', () => {
     const blob = (await db.blobs.get(t!.ref))!.blob;
     expect([...new Uint8Array(await blob.arrayBuffer())]).toEqual([1, 2, 3, 250]);
     expect((await db.brains.toArray())[0]?.apiKey).toBe('sk-secret');
+    expect((await db.sttProviders.toArray())[0]).toMatchObject({ name: 'OpenAI speech', apiKey: 'sk-stt-secret' });
     expect((await db.settings.get('app'))?.serverUrl).toBe('https://radio.example.com');
     expect((await db.kv.get('api:session'))?.value).toEqual({ token: 'bearer-xyz' });
     expect((await db.kv.get('weather:now'))?.value).toEqual({ t: 20 });

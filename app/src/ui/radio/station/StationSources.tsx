@@ -47,6 +47,11 @@ export function StationSources({ sources, onChange }: { sources: StationSource[]
       {playlists.map((p) => (
         <Row key={p.id} icon={ListMusic} title={p.name} meta={`Playlist · ${p.trackIds.length} songs${p.source !== 'local' ? ` · ${p.source}` : ''}`} src={{ kind: playlistKind(p.source), ref: p.id }} />
       ))}
+      <p className="aw-field__hint" data-playlist-hint>
+        {playlists.length
+          ? 'Want only certain songs? Make a playlist in Library: open a song\u2019s menu (\u22EF) and pick Add to playlist. New playlists show up here.'
+          : 'No playlists yet. To play only certain songs on this station, make one in Library: open a song\u2019s menu (\u22EF) and pick Add to playlist. It shows up here.'}
+      </p>
       {streams.slice(0, 12).map((t) => (
         <Row key={t.id} icon={Radio} title={t.title} meta="Internet radio · plays on its own, hosts break in on a timer" src={{ kind: 'stream', ref: t.id }} />
       ))}

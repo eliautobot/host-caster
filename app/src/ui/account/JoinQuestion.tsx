@@ -20,6 +20,7 @@ export function joinLines(adds: JoinAdds): string[] {
   if (adds.playlists) lines.push(plural(adds.playlists, 'playlist', 'playlists'));
   if (adds.brains) lines.push(plural(adds.brains, 'AI brain', 'AI brains'));
   if (adds.voices) lines.push(plural(adds.voices, 'voice service', 'voice services'));
+  if (adds.stt) lines.push(plural(adds.stt, 'speech-to-text service', 'speech-to-text services'));
   if (adds.memories) lines.push(plural(adds.memories, 'thing your hosts remember', 'things your hosts remember'));
   if (adds.tracker) lines.push(plural(adds.tracker, 'item in Your list', 'items in Your list'));
   if (adds.profile) lines.push('Your profile (name, about you)');

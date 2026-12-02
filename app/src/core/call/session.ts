@@ -55,24 +55,42 @@ export interface ListenOptions {
   onPartial: (text: string) => void;
   /** give up after this long with what was heard ('' for nothing) */
   maxMs: number;
+  /** listening while a host speaks (barge-in): only clear talking counts */
+  overHost?: boolean;
+  /** recorded ears: someone started talking (voice activity, before any words are known) */
+  onVoice?: () => void;
 }
 
 export interface Ears {
-  /** what the microphone is: none = this device cannot turn speech into text (typing still works) */
-  kind: 'native' | 'web' | 'fake' | 'none';
+  /**
+   * what the microphone is: the phone's or browser's recognizer, a recording sent to a speech-to-text provider, a test
+   * double, or none = this device cannot turn speech into text (typing still works)
+   */
+  kind: 'native' | 'web' | 'recorded' | 'fake' | 'none';
   /** it can listen while a host speaks (talking over a host stops them) */
   overlap: boolean;
   /** One utterance: resolves at its end with the words ('' = nothing said). Rejects with MicBlocked. */
   listen(opts: ListenOptions): Promise<string>;
+  /** the call is over: let go of the microphone */
+  release?(): void;
 }
 
 export class MicBlocked extends Error {
   override name = 'MicBlocked';
 }
 
-/** Speech to text can not work here (no speech service behind the recognizer, no microphone): the call is typed. */
+/**
+ * Speech to text can not work here (no speech service behind the recognizer, no microphone, the speech-to-text
+ * provider out of reach): the call is typed. `note`: why, in the call's words (else the general note).
+ */
 export class NoSpeech extends Error {
   override name = 'NoSpeech';
+  constructor(
+    message: string,
+    readonly note?: string,
+  ) {
+    super(message);
+  }
 }
 
 const NO_SPEECH_NOTE = 'Talking is not available here, so type your side of the call.';
@@ -387,7 +405,7 @@ export class CallSession {
           continue;
         }
         if (err instanceof NoSpeech) {
-          this.set({ mic: 'none', notice: NO_SPEECH_NOTE });
+          this.set({ mic: 'none', notice: err.note ?? NO_SPEECH_NOTE });
           quietSince = this.now();
           continue;
         }
@@ -480,18 +498,28 @@ export class CallSession {
     const ctl = new AbortController();
     const finish = new AbortController();
     let spoke = false;
+    const cut = () => {
+      if (spoke) return;
+      spoke = true;
+      this.deps.mouth.stop();
+      speaking.abort();
+    };
     const p = this.deps.ears
       .listen({
         signal: ctl.signal,
         finish: finish.signal,
         maxMs: 120_000,
+        overHost: true,
+        // recorded ears: clear talking over the host stops them before the words are known
+        onVoice: () => {
+          if (ctl.signal.aborted || spoke) return;
+          cut();
+          this.set({ status: 'listening', speakingHostId: undefined, caption: undefined });
+        },
         onPartial: (t) => {
-          if (ctl.signal.aborted || isEcho(t, this.spokenNow) || t.trim().split(/\s+/).length < 2) return;
-          if (!spoke) {
-            spoke = true;
-            this.deps.mouth.stop();
-            speaking.abort();
-          }
+          if (ctl.signal.aborted) return;
+          if (!spoke && (isEcho(t, this.spokenNow) || t.trim().split(/\s+/).length < 2)) return;
+          cut();
           // the host stopped: the screen listens to the listener now
           this.set({ status: 'listening', partial: t, speakingHostId: undefined, caption: undefined });
         },
@@ -504,9 +532,7 @@ export class CallSession {
           // only the host's own voice
           if (!spoke) {
             if (isEcho(said, this.spokenNow)) return;
-            spoke = true;
-            this.deps.mouth.stop();
-            speaking.abort();
+            cut();
           }
           this.queued.unshift(said);
         },
@@ -534,6 +560,7 @@ export class CallSession {
       this.phase?.abort();
       this.deps.mouth.stop();
       this.limitTimers.forEach(clearTimeout);
+      this.deps.ears.release?.();
       const b = this.deps.brain;
       const last = reason === 'silence' ? b.wrapUp() : reason === 'limit' ? b.limit() : reason === 'error' ? undefined : b.signOff();
       if (pickedUp && last) {

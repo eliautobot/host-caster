@@ -60,7 +60,7 @@ export async function setDataOwner(userId: string | undefined): Promise<void> {
 export async function clearAccountData(opts: { keepKv?: readonly string[]; now?: number } = {}): Promise<void> {
   const keep = new Set(opts.keepKv ?? []);
   const now = opts.now ?? Date.now();
-  const personal = [db.hosts, db.stations, db.brains, db.voices, db.breaks, db.profile, db.memories, db.tracker, db.journal, db.playlists];
+  const personal = [db.hosts, db.stations, db.brains, db.voices, db.sttProviders, db.breaks, db.profile, db.memories, db.tracker, db.journal, db.playlists];
   await db.transaction('rw', [...personal, db.settings, db.tracks, db.blobs, db.kv], async () => {
     const prev = await db.settings.get(SETTINGS_ID);
     // the account that stays signed in: its Your devices identity and key stay with it

@@ -2,9 +2,14 @@
 // Requests are multiplexed by id. Each READ/ART has its own credit: the sender never sends more than the request's
 // window plus what the receiver granted with CREDIT (it grants as its consumer reads), and it also waits while the
 // transport holds more than BUFFER_HIGH (until BUFFER_LOW).
+// FETCH (v2): the requester sends FETCH then its body as BODY frames (behind the transport's buffer, no credit: the
+// serving side takes at most MAX_FETCH_BODY and refuses more at once); the serving side collects the body and hands
+// the whole request to its fetch responder (gateway.ts), whose answer is RESP + DATA + END within credit like a song.
 import {
   BUFFER_HIGH,
   DEFAULT_WINDOW,
+  FEATURES,
+  MAX_FETCH_BODY,
   PROTOCOL_VERSION,
   ProtocolError,
   clampWindow,
@@ -12,11 +17,13 @@ import {
   encodeData,
   encodeFrame,
   type ArtBody,
+  type FetchBody,
   type Frame,
   type HeadBody,
   type HelloBody,
   type LinkErrorCode,
   type ReadBody,
+  type RespBody,
 } from './protocol';
 import type { Transport, TransportKind } from './transport';
 
@@ -24,6 +31,15 @@ export type LinkRole = 'player' | 'server';
 
 export interface ReadHandlers {
   head(head: HeadBody): void;
+  data(bytes: Uint8Array): void;
+  end(): void;
+  /** `code`: an ERROR code from the serving device, or 'link_lost' */
+  error(code: string, message: string): void;
+}
+
+/** A FETCH's answer as it arrives (requester side). */
+export interface FetchHandlers {
+  resp(head: RespBody): void;
   data(bytes: Uint8Array): void;
   end(): void;
   /** `code`: an ERROR code from the serving device, or 'link_lost' */
@@ -44,6 +60,8 @@ export interface Outgoing {
   /** aborted when the player cancels or the link closes */
   readonly signal: AbortSignal;
   head(head: HeadBody): void;
+  /** FETCH: the model's status and headers (before any DATA) */
+  respond(head: RespBody): void;
   /** sends `bytes` as DATA within the credit and the transport's buffer; resolves when all of it went out */
   write(bytes: Uint8Array): Promise<void>;
   /** waits for credit; resolves with how many bytes may go now (one chunk at most) */
@@ -55,6 +73,9 @@ export interface Outgoing {
 /** Serving side: answers READ and ART (serve.ts). */
 export type Responder = (request: { kind: 'read'; body: ReadBody } | { kind: 'art'; body: ArtBody }, out: Outgoing, link: Link) => void;
 
+/** Serving side: answers FETCH with its whole request body (gateway.ts). */
+export type FetchResponder = (request: FetchBody, body: Uint8Array, out: Outgoing, link: Link) => void;
+
 export interface LinkOptions {
   /** this device */
   me: string;
@@ -64,7 +85,11 @@ export interface LinkOptions {
   transport: Transport;
   /** this device shares its music (HELLO) */
   serves: boolean;
+  /** this device answers FETCH for its models (HELLO) */
+  models?: boolean;
   respond?: Responder;
+  /** answers FETCH (serving side); without it a FETCH gets ERROR not_supported */
+  fetch?: FetchResponder;
   /** closes after this long without a request (0 = never) */
   idleMs?: number;
   /** the other side's HELLO must come within this long */
@@ -100,7 +125,7 @@ const PING_TIMEOUT_MS = 5000;
 export const CREDIT_WAIT_MS = 180_000;
 
 interface PendingRead {
-  handlers: ReadHandlers;
+  handlers: Partial<Pick<ReadHandlers, 'head'>> & Partial<Pick<FetchHandlers, 'resp'>> & Pick<ReadHandlers, 'data' | 'end' | 'error'>;
   received: number;
   granted: number;
   ungranted: number;
@@ -149,6 +174,11 @@ class Answer implements Outgoing {
   head(head: HeadBody): void {
     if (this.done) return;
     this.link.sendFrame({ type: 'head', req: this.req, body: head });
+  }
+
+  respond(head: RespBody): void {
+    if (this.done) return;
+    this.link.sendFrame({ type: 'resp', req: this.req, body: head });
   }
 
   async ready(): Promise<number> {
@@ -228,6 +258,8 @@ export class Link {
   private nextPing = 1;
   private reads = new Map<number, PendingRead>();
   private answers = new Map<number, Answer>();
+  /** FETCH bodies being received (serving side) */
+  private bodies = new Map<number, { request: FetchBody; parts: Uint8Array[]; got: number }>();
   private pings = new Map<number, () => void>();
   private closeCbs: ((reason: string) => void)[] = [];
   private idleTimer?: ReturnType<typeof setTimeout>;
@@ -253,7 +285,7 @@ export class Link {
       this.shut('closed', false);
       return;
     }
-    this.sendFrame({ type: 'hello', req: 0, body: { v: PROTOCOL_VERSION, device: opts.me, serves: opts.serves } });
+    this.sendFrame({ type: 'hello', req: 0, body: this.helloBody() });
     const helloMs = opts.helloTimeoutMs ?? 10_000;
     if (helloMs > 0) this.helloTimer = setTimeout(() => !this.hello && this.close('hello-timeout'), helloMs);
     this.armIdle();
@@ -261,6 +293,27 @@ export class Link {
 
   get chunkSize(): number {
     return this.transport.chunkSize;
+  }
+
+  private helloBody(): HelloBody {
+    const body: HelloBody = { v: PROTOCOL_VERSION, device: this.opts.me, serves: this.opts.serves, features: [...FEATURES] };
+    if (this.role === 'server') body.models = Boolean(this.opts.models);
+    return body;
+  }
+
+  /**
+   * The serving side's switches changed (music sharing, models): says so again with a new HELLO. A v2 peer takes the
+   * new flags; an older one ignores a second HELLO (its next request gets the ERROR it would get anyway).
+   */
+  announce(flags: { serves: boolean; models: boolean }): void {
+    if (this.opts.serves === flags.serves && Boolean(this.opts.models) === flags.models) return;
+    this.opts = { ...this.opts, serves: flags.serves, models: flags.models };
+    this.sendFrame({ type: 'hello', req: 0, body: this.helloBody() });
+  }
+
+  /** The other device takes FETCH (v2 with the feature). */
+  get canFetch(): boolean {
+    return Boolean(this.hello && this.hello.v >= 2 && this.hello.features?.includes('fetch'));
   }
 
   /** @internal see LinkOptions.creditWaitMs */
@@ -314,6 +367,40 @@ export class Link {
     return this.request(w, handlers, (req) => ({ type: 'art', req, body: { art, window: w } }));
   }
 
+  /**
+   * Asks the serving device to call one of its models (FETCH, then the body as BODY frames). The answer comes as
+   * resp, data (call consumed() as it is used), end, or error. Only for a peer that can (`canFetch`): an older peer
+   * would close the link on the unknown frame, so this answers not_supported itself.
+   */
+  fetch(body: Omit<FetchBody, 'window' | 'size'> & { window?: number }, payload: Uint8Array | undefined, handlers: FetchHandlers): ReadHandle {
+    const window = clampWindow(body.window ?? DEFAULT_WINDOW);
+    if (!this.closed && !this.canFetch) {
+      queueMicrotask(() => handlers.error('not_supported', 'The other device needs a newer Host-Caster'));
+      return { req: 0, consumed: () => undefined, cancel: () => undefined };
+    }
+    const bytes = payload ?? new Uint8Array(0);
+    const handle = this.request(window, handlers, (req) => ({ type: 'fetch', req, body: { ...body, size: bytes.length, window } }));
+    if (bytes.length && !this.closed) void this.sendBody(handle.req, bytes);
+    return handle;
+  }
+
+  /** the FETCH body, chunk by chunk behind the transport's buffer; stops when the request ends early */
+  private async sendBody(req: number, bytes: Uint8Array): Promise<void> {
+    const pending = this.reads.get(req);
+    let at = 0;
+    try {
+      while (at < bytes.length) {
+        await this.room();
+        if (this.reads.get(req) !== pending || this.closed) return;
+        const n = Math.min(this.chunkSize, bytes.length - at);
+        this.sendFrame({ type: 'body', req, data: bytes.subarray(at, at + n) });
+        at += n;
+      }
+    } catch {
+      // the link closed: the request's error handler says so
+    }
+  }
+
   /** Round trip time in ms; rejects after `timeoutMs` or when the link closes. */
   ping(timeoutMs = PING_TIMEOUT_MS): Promise<number> {
     if (this.closed) return Promise.reject(new Error('Link closed'));
@@ -334,7 +421,7 @@ export class Link {
     });
   }
 
-  private request(window: number, handlers: ReadHandlers, frame: (req: number) => Frame): ReadHandle {
+  private request(window: number, handlers: PendingRead['handlers'], frame: (req: number) => Frame): ReadHandle {
     const req = this.nextReq;
     this.nextReq = this.nextReq >= 0xffff_fff0 ? 1 : this.nextReq + 1;
     const link = this;
@@ -404,6 +491,7 @@ export class Link {
   /** @internal */
   finishAnswer(req: number): void {
     this.answers.delete(req);
+    this.bodies.delete(req);
     this.finished();
   }
 
@@ -427,17 +515,24 @@ export class Link {
       case 'read':
       case 'art':
         return this.onRequest(f);
+      case 'fetch':
+        return this.onFetch(f.req, f.body);
+      case 'body':
+        return this.onBody(f.req, f.data);
+      case 'resp':
+        return this.reads.get(f.req)?.handlers.resp?.(f.body);
       case 'credit':
         return this.answers.get(f.req)?.addCredit(f.bytes);
       case 'cancel': {
         const a = this.answers.get(f.req);
         if (!a) return;
         this.answers.delete(f.req);
+        this.bodies.delete(f.req);
         a.abort();
         return this.finished();
       }
       case 'head':
-        return this.reads.get(f.req)?.handlers.head(f.body);
+        return this.reads.get(f.req)?.handlers.head?.(f.body);
       case 'data': {
         const p = this.reads.get(f.req);
         if (!p) return; // cancelled: frames in flight
@@ -463,8 +558,12 @@ export class Link {
   }
 
   private onHello(h: HelloBody) {
-    if (this.hello) return;
     if (h.device !== this.peer) return this.close('wrong-device');
+    if (this.hello) {
+      // a later HELLO (v2): the other side's switches changed
+      this.hello = { ...this.hello, serves: h.serves, ...(h.models !== undefined ? { models: h.models } : {}), ...(h.features ? { features: h.features } : {}) };
+      return;
+    }
     this.hello = h;
     clearTimeout(this.helloTimer);
     this.resolveReady(h);
@@ -481,6 +580,48 @@ export class Link {
     if (!respond) return answer.error('not_sharing', 'This device does not share its music');
     try {
       respond(f.type === 'read' ? { kind: 'read', body: f.body } : { kind: 'art', body: f.body }, answer, this);
+    } catch (err) {
+      answer.error('read_failed', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private onFetch(req: number, body: FetchBody) {
+    if (this.answers.has(req)) return this.close('protocol');
+    const answer = new Answer(req, clampWindow(body.window), this);
+    this.answers.set(req, answer);
+    this.requests++;
+    this.touch();
+    const respond = this.role === 'server' ? this.opts.fetch : undefined;
+    if (!respond) return answer.error('not_supported', 'This device does not answer model requests');
+    // refused at once: the BODY frames already on their way find no request and are dropped
+    if (body.size > MAX_FETCH_BODY) return answer.error('too_large', 'That request is too large');
+    if (body.size === 0) return this.runFetch(answer, body, new Uint8Array(0));
+    this.bodies.set(req, { request: body, parts: [], got: 0 });
+  }
+
+  private onBody(req: number, data: Uint8Array) {
+    const b = this.bodies.get(req);
+    if (!b) return; // refused or cancelled: frames in flight
+    b.got += data.length;
+    if (b.got > b.request.size) return this.close('protocol');
+    // the frame is a view into a transport buffer: keep a copy
+    b.parts.push(data.slice());
+    if (b.got < b.request.size) return;
+    this.bodies.delete(req);
+    const answer = this.answers.get(req);
+    if (!answer) return;
+    const all = new Uint8Array(b.got);
+    let at = 0;
+    for (const part of b.parts) {
+      all.set(part, at);
+      at += part.length;
+    }
+    this.runFetch(answer, b.request, all);
+  }
+
+  private runFetch(answer: Answer, request: FetchBody, body: Uint8Array) {
+    try {
+      this.opts.fetch!(request, body, answer, this);
     } catch (err) {
       answer.error('read_failed', err instanceof Error ? err.message : String(err));
     }
@@ -521,6 +662,7 @@ export class Link {
     this.reads.clear();
     const answers = [...this.answers.values()];
     this.answers.clear();
+    this.bodies.clear();
     for (const a of answers) a.abort();
     for (const p of this.pings.values()) p();
     this.pings.clear();

@@ -1,4 +1,4 @@
-import type { Brain, Draft, VoiceProvider } from '../types';
+import type { Brain, Draft, SttProvider, VoiceProvider } from '../types';
 import { db } from './db';
 import { stamp } from './stamp';
 
@@ -36,4 +36,22 @@ export async function saveVoiceProvider(voice: Draft<VoiceProvider> | VoiceProvi
 
 export function deleteVoiceProvider(id: string): Promise<void> {
   return db.voices.delete(id);
+}
+
+export function listSttProviders(): Promise<SttProvider[]> {
+  return db.sttProviders.toArray();
+}
+
+export function getSttProvider(id: string): Promise<SttProvider | undefined> {
+  return db.sttProviders.get(id);
+}
+
+export async function saveSttProvider(stt: Draft<SttProvider> | SttProvider): Promise<SttProvider> {
+  const rec = stamp<SttProvider>(stt);
+  await db.sttProviders.put(rec);
+  return rec;
+}
+
+export function deleteSttProvider(id: string): Promise<void> {
+  return db.sttProviders.delete(id);
 }

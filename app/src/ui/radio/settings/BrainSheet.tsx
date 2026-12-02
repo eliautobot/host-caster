@@ -15,6 +15,9 @@ import { ChatGPTBrainForm } from './chatgpt/ChatGPTBrainForm';
 import { ChatGPTMark } from './chatgpt/ChatGPTMark';
 import type { ChatGPTState } from './chatgpt/useChatGPT';
 import { KeyField, TransportField } from './fields';
+import { RunsOnField, useDefaultRunsOn } from './RunsOn';
+import { DeviceChoices, FallbackField } from './ModelPlace';
+import { placeForSave } from '@/core/ai/place';
 
 type BrainDraft = Draft<Brain>;
 
@@ -127,6 +130,7 @@ export function BrainSheet({ open, onClose, brain, start, cg }: { open: boolean;
 
   const preset = getPreset(draft?.preset);
   const set = (patch: Partial<BrainDraft>) => setDraft((d) => (d ? { ...d, ...patch } : d));
+  const placed = useDefaultRunsOn('brain', open, draft, setDraft);
   // online edition: models on the user's own computer or network connect from this device only
   const localOnly = isOnline() && (preset?.group === 'local' || PRIVATE_URL.test(draft?.baseUrl ?? ''));
   const asBrain = (): Brain => ({ id: brain?.id ?? 'draft', createdAt: 0, updatedAt: 0, ...draft! });
@@ -159,14 +163,16 @@ export function BrainSheet({ open, onClose, brain, start, cg }: { open: boolean;
       if (draft.kind === 'hostcaster' && !usePlan.getState().status?.includes.brain) throw new Error('Host-Caster AI comes with the Brain, Everything or Premium plan');
       if (!draft.model.trim()) throw new Error('Pick a model');
       if (draft.kind !== 'anthropic' && draft.kind !== 'chatgpt' && draft.kind !== 'hostcaster' && !draft.baseUrl?.trim()) throw new Error('Add the server address');
-      const saved = await saveBrain({
-        ...(brain ?? {}),
-        ...draft,
-        name: draft.name.trim() || preset?.name || 'Brain',
-        model: draft.model.trim(),
-        baseUrl: draft.baseUrl?.trim(),
-        ...(localOnly ? { transport: 'device' as const } : {}),
-      });
+      const saved = await saveBrain(
+        placeForSave('brain', {
+          ...(brain ?? {}),
+          ...draft,
+          name: draft.name.trim() || preset?.name || 'Brain',
+          model: draft.model.trim(),
+          baseUrl: draft.baseUrl?.trim(),
+          ...(localOnly ? { transport: 'device' as const } : {}),
+        }),
+      );
       onClose();
       // The first AI: every host with no AI brain (reading scripted lines) moves to it (that is why it was added).
       const offline = hosts.filter((h) => !hasAi(h, brains));
@@ -286,11 +292,17 @@ export function BrainSheet({ open, onClose, brain, start, cg }: { open: boolean;
             format={(t) => (t < 0.5 ? 'Focused' : t < 1.05 ? 'Balanced' : 'Wild')}
             onChange={(temperature) => set({ temperature })}
           />
-          <TransportField
-            value={draft.transport}
-            onChange={(transport) => set({ transport })}
-            deviceOnly={localOnly}
+          <RunsOnField
+            kind="brain"
+            draft={draft}
+            onChange={(runsOn) => {
+              placed();
+              set({ runsOn });
+            }}
           />
+          <FallbackField kind="brain" draft={{ ...draft, id: brain?.id ?? 'draft' }} providers={brains.filter((b) => b.kind !== 'connector')} onChange={(fallbackId) => set({ fallbackId })} />
+          {!draft.runsOn?.deviceId && <TransportField value={draft.transport} onChange={(transport) => set({ transport })} deviceOnly={localOnly} />}
+          {brain && <DeviceChoices kind="brain" provider={brain} providers={brains.filter((b) => b.kind !== 'connector')} />}
           {test && !test.busy && (
             <StatusLine tone={test.ok ? 'ok' : 'error'}>
               {test.message}

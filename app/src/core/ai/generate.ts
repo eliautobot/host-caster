@@ -6,8 +6,11 @@ import { isDesktop } from '../native/desktop';
 import type { Brain, GenerateRequest } from '../types';
 import { anthropicChat, anthropicModels } from './anthropic';
 import { isFallback } from './brains';
+import { fallbackIdFor, markFellBack } from './fallback';
+import { getBrain } from '../db/brains';
 import { mergeSignal, ProviderError, type FetchOpts } from './http';
 import { openaiChat, openaiModels } from './openai';
+import { routed, routesItself } from './route';
 
 /** The scripted fallback does not take prompts; the radio uses its template writer instead. */
 export class NoModelError extends Error {
@@ -25,8 +28,11 @@ export interface GenerateOptions {
 /** The desktop app runs ChatGPT plan brains in its local helper, which holds the ChatGPT sign-in on that computer. */
 const viaHelper = (brain: Brain) => isDesktop && brain.kind === 'chatgpt';
 
-/** ChatGPT plan brains always run on the server, which holds the user's ChatGPT sign-in; so does Host-Caster AI. */
-const viaServer = (brain: Brain) => brain.transport === 'server' || brain.kind === 'chatgpt' || brain.kind === 'hostcaster';
+/**
+ * ChatGPT plan brains always run on the server, which holds the user's ChatGPT sign-in; so does Host-Caster AI. A model
+ * placed on one of the person's devices (runsOn) is always called from a device: the server cannot reach it.
+ */
+const viaServer = (brain: Brain) => (brain.transport === 'server' && !routesItself('brain', brain)) || brain.kind === 'chatgpt' || brain.kind === 'hostcaster';
 
 function needsServer(brain: Brain): void {
   if (brain.kind === 'chatgpt' && !api.session) throw new ProviderError('Your ChatGPT plan runs through your Host-Caster server. Sign in to it in Settings, Account.');
@@ -34,8 +40,29 @@ function needsServer(brain: Brain): void {
   if (!api.available) throw new ProviderError(`${brain.name} runs through your Host-Caster server, which is not reachable`);
 }
 
-/** Returns the model's text (a JSON string when req.json). */
+/**
+ * Returns the model's text (a JSON string when req.json). A brain on another device that cannot be reached lets its
+ * fallback brain answer (fallbackId), else the RouteError goes to the caller (the scripted lines stand in).
+ */
 export async function generate(brain: Brain, req: GenerateRequest, opts: GenerateOptions = {}): Promise<string> {
+  try {
+    return await generateWith(brain, req, opts);
+  } catch (err) {
+    const fb = await fallbackBrain(brain, err);
+    if (!fb) throw err;
+    markFellBack('brain', brain.id);
+    return generateWith(fb, req, opts);
+  }
+}
+
+/** the brain that stands in after `err` (a route failure and a fallback that is a real, different brain) */
+export async function fallbackBrain(brain: Brain, err: unknown): Promise<Brain | undefined> {
+  const id = fallbackIdFor(brain, err);
+  const fb = id ? await getBrain(id) : undefined;
+  return fb && !isFallback(fb) && fb.kind !== 'connector' && fb.id !== brain.id ? fb : undefined;
+}
+
+async function generateWith(brain: Brain, req: GenerateRequest, opts: GenerateOptions): Promise<string> {
   if (isFallback(brain)) throw new NoModelError('No AI brain: the scripted fallback writes these lines');
   if (brain.kind === 'connector') throw new NoModelError(`${brain.name} sends notes; it does not write breaks`);
   const fo: FetchOpts = { signal: opts.signal, timeoutMs: opts.timeoutMs ?? 45_000 };
@@ -57,8 +84,9 @@ export async function generate(brain: Brain, req: GenerateRequest, opts: Generat
     );
     return res.text;
   }
-  if (brain.kind === 'anthropic') return anthropicChat(brain, req, fo);
-  return openaiChat(brain, req, fo);
+  const ro = routed('brain', brain, fo);
+  if (brain.kind === 'anthropic') return anthropicChat(brain, req, ro);
+  return openaiChat(brain, req, ro);
 }
 
 export async function listModels(brain: Brain, opts: GenerateOptions = {}): Promise<string[]> {
@@ -69,7 +97,8 @@ export async function listModels(brain: Brain, opts: GenerateOptions = {}): Prom
     needsServer(brain);
     return (await aiProxy.models(brain.id, { ...brain, transport: 'server' })).models.filter(isChatModel);
   }
-  return (brain.kind === 'anthropic' ? await anthropicModels(brain, fo) : await openaiModels(brain, fo)).filter(isChatModel);
+  const ro = routed('brain', brain, fo);
+  return (brain.kind === 'anthropic' ? await anthropicModels(brain, ro) : await openaiModels(brain, ro)).filter(isChatModel);
 }
 
 /** Model lists mix in embedding, speech and image models (Ollama, OpenAI) that cannot write a break. */

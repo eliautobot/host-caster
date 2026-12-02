@@ -12,7 +12,7 @@ import type { BlobRecord, Brain, VoiceProvider } from '../types';
 
 export const BACKUP_FORMAT = 'hostcaster-backup';
 const VERSION = 1;
-const TABLES = ['hosts', 'stations', 'brains', 'voices', 'playlists', 'tracks', 'breaks', 'profile', 'settings', 'kv', 'memories', 'journal', 'tracker'] as const;
+const TABLES = ['hosts', 'stations', 'brains', 'voices', 'sttProviders', 'playlists', 'tracks', 'breaks', 'profile', 'settings', 'kv', 'memories', 'journal', 'tracker'] as const;
 type TableName = (typeof TABLES)[number];
 /**
  * kv rows that belong to this device's session, never to a backup: the session, sync state and which account the data
@@ -55,7 +55,7 @@ function base64ToBlob(b64: string, mime: string): Blob {
 
 /**
  * Builds the backup as a Blob (parts, so a large library never becomes one giant string).
- * songs = include local audio files; keys = include API keys of brains and voices.
+ * songs = include local audio files; keys = include API keys of brains, voices and speech to text.
  */
 export async function exportBackup(opts: { songs: boolean; keys: boolean; appVersion?: string }): Promise<{ file: Blob; name: string; counts: Record<string, number> }> {
   const parts: string[] = [];
@@ -65,7 +65,7 @@ export async function exportBackup(opts: { songs: boolean; keys: boolean; appVer
     let rows = (await (db[t] as Table).toArray()) as Record<string, unknown>[];
     if (t === 'kv') rows = rows.filter((r) => !PRIVATE_KV.test(String(r.id)) && (opts.keys || !CREDENTIAL_KV.test(String(r.id))));
     if (t === 'tracks') rows = rows.filter((r) => !isRemoteTrack(r));
-    if ((t === 'brains' || t === 'voices') && !opts.keys) {
+    if ((t === 'brains' || t === 'voices' || t === 'sttProviders') && !opts.keys) {
       rows = rows.map((r) => {
         const { apiKey: _k, ...rest } = r as unknown as Brain | VoiceProvider;
         return rest as unknown as Record<string, unknown>;

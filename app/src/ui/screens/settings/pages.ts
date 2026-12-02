@@ -1,7 +1,7 @@
 // Settings sub pages registry. Add a page = add one entry (it gets a row in Settings and a /settings/:id route).
 import { lazy, type ComponentType, type LazyExoticComponent } from 'react';
 import { AudioLines, BrainCircuit, Database, Palette, Plug, UserRound, Contact, type LucideIcon } from 'lucide-react';
-import { Headphones, ListMusic } from 'lucide-react';
+import { Headphones, ListMusic, Mic } from 'lucide-react';
 import { BookHeart, Eye, Monitor, MonitorSmartphone, Smartphone } from 'lucide-react';
 import { desktopOsName, isDesktop, isNative, sellsPlans } from '@/core/native';
 import { CreditCard, ShieldCheck } from 'lucide-react';
@@ -42,6 +42,9 @@ export const settingsPages: SettingsPageDef[] = [
     screen: lazy(() => import('./Brains')) },
   { id: 'voices', title: 'Voices', description: 'Speech engines and voices', icon: AudioLines, group: 'Radio',
     screen: lazy(() => import('./Voices')) },
+  // calls: what turns the listener's words into text, per device (core/stt, core/call/recordedEars.ts)
+  { id: 'speech', title: 'Speech to text', description: 'What hears you when you call the station', icon: Mic, group: 'Radio',
+    screen: lazy(() => import('./Speech')) },
   { id: 'music-services', title: 'Music services', description: 'Spotify, YouTube Music, your server, internet radio',
     icon: ListMusic, group: 'Radio', screen: lazy(() => import('./MusicServices')) },
   { id: 'connections', title: 'Connections', description: 'Calendar, email, weather, news and AI apps', icon: Plug,

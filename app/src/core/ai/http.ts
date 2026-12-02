@@ -15,9 +15,23 @@ export class ProviderError extends Error {
   }
 }
 
+/**
+ * Sends one provider request another way than this device's own fetch: through the device the model runs on
+ * (core/ai/route.ts). Same contract as fetch; a failure of the route itself throws a ProviderError (RouteError).
+ */
+export type Via = (url: string, init: RequestInit & { signal?: AbortSignal; timeoutMs?: number }) => Promise<Response>;
+
 export interface FetchOpts {
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** route.ts: how this provider is reached (default: this device's fetch) */
+  via?: Via;
+}
+
+/** This device's own fetch for providers: native HTTP on Android/iOS, the desktop helper, else fetch. */
+export function deviceFetch(url: string, init: RequestInit & { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<Response> {
+  const { timeoutMs, ...rest } = init;
+  return isNative ? nativeFetch(url, { ...rest, timeoutMs }) : isDesktop ? desktopFetch(url, rest) : fetch(url, rest);
 }
 
 /** The caller's signal and the timeout as one signal. */
@@ -51,17 +65,24 @@ export function errorMessage(status: number, body: string): string {
   return body.trim().slice(0, 200) || `HTTP ${status}`;
 }
 
+/** One provider request with the readable errors (ProviderError) every helper here gives; the answer is ok. */
+export function providerFetch(url: string, init: RequestInit, opts: FetchOpts = {}): Promise<Response> {
+  return send(url, init, opts);
+}
+
 async function send(url: string, init: RequestInit, opts: FetchOpts): Promise<Response> {
   let res: Response;
   try {
     const signal = mergeSignal(opts);
     // native: CapacitorHttp gets its own connect/read timeouts (it cannot be aborted); every transport ends at the limit
-    const go = isNative ? nativeFetch(url, { ...init, signal, timeoutMs: opts.timeoutMs }) : isDesktop ? desktopFetch(url, { ...init, signal }) : fetch(url, { ...init, signal });
+    const go = (opts.via ?? deviceFetch)(url, { ...init, signal, timeoutMs: opts.timeoutMs });
     res = await untilAborted(go, signal);
   } catch (err) {
     const e = err as Error;
     if (e.name === 'TimeoutError') throw new ProviderError('The provider took too long to answer');
     if (e.name === 'AbortError') throw e;
+    // the route's own words (the device the model runs on is offline ...)
+    if (e instanceof ProviderError) throw e;
     // the phone app has no CORS (native HTTP): there it is the address, the server, or no network
     throw new ProviderError(
       isNative || isDesktop

@@ -4,7 +4,20 @@ import { api } from '@/core/api';
 import type { Transport } from '@/core/types';
 import { IconButton, Tabs, TextField } from '../../components';
 
-export function KeyField({ value, onChange, keyUrl, required }: { value: string; onChange: (v: string) => void; keyUrl?: string; required?: boolean }) {
+/** `note`: the hint when there is no key link */
+export function KeyField({
+  value,
+  onChange,
+  keyUrl,
+  required,
+  note = 'Stays on this device unless it runs through your Host-Caster server.',
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  keyUrl?: string;
+  required?: boolean;
+  note?: string;
+}) {
   const [show, setShow] = useState(false);
   return (
     <TextField
@@ -22,7 +35,7 @@ export function KeyField({ value, onChange, keyUrl, required }: { value: string;
             Get a key <ExternalLink size={11} style={{ display: 'inline', verticalAlign: '-1px' }} aria-hidden />
           </a>
         ) : (
-          'Stays on this device unless it runs through your Host-Caster server.'
+          note
         )
       }
     />

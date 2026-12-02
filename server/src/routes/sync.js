@@ -3,7 +3,8 @@
 // What the hosts remember about the listener (doc.memories) is sealed at rest like the secrets (AES-256-GCM, bound
 // to the user) and opened again for this user's GET; a doc from an older app without memories keeps the stored ones.
 // The listener's list (doc.tracker: what to do, what they wait for, from their mail and calendar) is sealed the same
-// way (doc.trackerSealed), and an older app's push without it keeps the stored list too.
+// way (doc.trackerSealed), and an older app's push without it keeps the stored list too. So does a push without
+// doc.sttProviders (the speech-to-text engines; an app from before them).
 // Every stored version is kept, sealed, in sync_doc_revisions (the last SYNC_DOC_REVISIONS), so an admin can put an
 // account back the way it was (restoreDocRevision). A push that says it is a device's first one (`join`) is refused when
 // it would replace most of the account (./syncGuard.js). A stored push tells the account's other open devices to pull
@@ -15,9 +16,11 @@ import { withoutBuiltinBrain } from './syncDoc.js';
 import { isDestructiveJoin } from './syncGuard.js';
 import { syncItemRoutes } from './syncItems.js';
 
-const ARRAYS = ['hosts', 'stations', 'brains', 'voices', 'playlists', 'memories', 'tracker'];
+const ARRAYS = ['hosts', 'stations', 'brains', 'voices', 'sttProviders', 'playlists', 'memories', 'tracker'];
 /** the collections an older app may leave out (its push keeps the stored ones) */
-const OPTIONAL = new Set(['memories', 'tracker']);
+const OPTIONAL = new Set(['memories', 'tracker', 'sttProviders']);
+/** optional collections stored as they come (the sealed ones are filled in the same way, see SEALED) */
+const KEPT_WHEN_MISSING = ['sttProviders'];
 /** a curated memory is ~60 cards of up to 200 characters; this only stops abuse */
 const MAX_MEMORIES = 200;
 const MAX_MEMORY_TEXT = 400;
@@ -129,7 +132,8 @@ export function restoreDocRevision(app, userId, rev, now = Date.now()) {
   const current = readDoc(app, userId);
   const deleted = { ...(doc.deleted ?? {}) };
   for (const name of ARRAYS) {
-    const list = Array.isArray(doc[name]) ? doc[name] : [];
+    // a version from before a collection existed says nothing about it: the current records stay
+    const list = Array.isArray(doc[name]) ? doc[name] : KEPT_WHEN_MISSING.includes(name) ? (current.doc?.[name] ?? []) : [];
     const kept = new Set(list.map((r) => r.id));
     for (const r of current.doc?.[name] ?? []) if (!kept.has(r.id)) deleted[`${name}:${r.id}`] = now;
     for (const id of kept) delete deleted[`${name}:${id}`];
@@ -147,12 +151,14 @@ export function restoreDocRevision(app, userId, rev, now = Date.now()) {
   return { rev: next, restoredFrom: Number(rev) };
 }
 
-/** Moves any apiKey in brains/voices into the user's secrets. */
+/** Moves any apiKey in brains, voices and speech-to-text providers into the user's secrets. */
 function sealKeys(app, userId, doc) {
   for (const [key, prefix] of [
     ['brains', 'brain'],
     ['voices', 'voice'],
+    ['sttProviders', 'stt'],
   ]) {
+    if (!Array.isArray(doc[key])) continue;
     doc[key] = doc[key].map((item) => {
       if (!item.apiKey) return item;
       const { apiKey, ...rest } = item;
@@ -180,7 +186,7 @@ export async function syncRoutes(app) {
     // an older app may still send hosts on the built-in brain: store them with none (the scripted fallback covers them)
     const doc = withoutBuiltinBrain(sealKeys(app, user.id, validate(structuredClone(req.body?.doc))));
     const current = readDoc(app, user.id);
-    for (const name of SEALED) if (doc[name] === undefined) doc[name] = current.doc?.[name] ?? [];
+    for (const name of [...SEALED, ...KEPT_WHEN_MISSING]) if (doc[name] === undefined) doc[name] = current.doc?.[name] ?? [];
     if (baseRev !== current.rev) {
       return reply.status(409).send({ error: { code: 'conflict', message: 'The doc changed on another device' }, rev: current.rev });
     }

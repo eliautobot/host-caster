@@ -211,6 +211,14 @@ export type BrainKind = 'openai' | 'anthropic' | 'builtin' | 'connector' | 'chat
 /** 'device' = direct fetch (CapacitorHttp on native); 'server' = through the Host-Caster server, which holds the key */
 export type Transport = 'device' | 'server';
 
+/**
+ * Where a model on a computer or home network runs (core/ai/local.ts, core/ai/route.ts): the device of the account
+ * (Your devices) whose network reaches it. The other devices reach it through that device; `transport` is ignored.
+ */
+export interface RunsOn {
+  deviceId: string;
+}
+
 export interface Brain extends BaseRecord {
   name: string;
   kind: BrainKind;
@@ -223,6 +231,11 @@ export interface Brain extends BaseRecord {
   model: string;
   temperature?: number;
   transport: Transport;
+  /** a local model: the device that reaches it; null = every device can reach it; missing = not decided yet (a brain
+   * made before this feature) */
+  runsOn?: RunsOn | null;
+  /** with runsOn: the brain every device uses when that device cannot be reached */
+  fallbackId?: string;
 }
 
 export interface BrainPreset {
@@ -249,6 +262,34 @@ export interface VoiceProvider extends BaseRecord {
   transport: Transport;
   /** speech model (gpt-4o-mini-tts, eleven_flash_v2_5, kokoro ...); '' = the kind's default */
   model?: string;
+  /** a local voice server: the device that reaches it (see Brain.runsOn) */
+  runsOn?: RunsOn | null;
+  /** with runsOn: the voice provider every device uses when that device cannot be reached ('device' = its own voice) */
+  fallbackId?: string;
+}
+
+/** A speech-to-text engine (core/stt): OpenAI's, or a server that speaks its API (Speaches, LocalAI ...). */
+export type SttKind = 'openai' | 'openai-compatible';
+
+/**
+ * Speech to text on calls (core/stt, core/call/recordedEars.ts): the listener's words are recorded on the device and
+ * sent here. Always called from the device (directly, or through the device it runs on); the server has no speech
+ * proxy, so `transport` stays 'device'.
+ */
+export interface SttProvider extends BaseRecord {
+  name: string;
+  kind: SttKind;
+  baseUrl?: string;
+  apiKey?: string;
+  /** replaces apiKey in synced docs; the server holds the value */
+  secretRef?: string;
+  transport: Transport;
+  /** transcription model (gpt-transcribe, Systran/faster-whisper-small, whisper-1 ...); '' = the kind's default */
+  model?: string;
+  /** a local speech server: the device that reaches it (see Brain.runsOn) */
+  runsOn?: RunsOn | null;
+  /** with runsOn: the speech-to-text provider every device uses when that device cannot be reached */
+  fallbackId?: string;
 }
 
 export interface VoiceOption {
@@ -546,6 +587,21 @@ export interface Connections {
   memory?: { fromWords?: boolean; fromListening?: boolean };
 }
 
+/**
+ * What one device uses instead (core/ai/choices.ts): brains and voices by id (a brain's 'none' = the scripted lines, a
+ * voice's 'device' = that device's own voice), and its ears ('phone' or a speech-to-text provider id).
+ */
+export interface DeviceChoice {
+  brains?: Record<string, string>;
+  voices?: Record<string, string>;
+  ears?: string;
+  /** when this device's choices last changed (ms): the sync merge keeps the newer entry per device */
+  at?: number;
+}
+
+/** per device id (Your devices); synced in settings, edited from any device */
+export type DeviceChoices = Record<string, DeviceChoice>;
+
 export interface Settings extends BaseRecord {
   id: typeof SETTINGS_ID;
   theme: ThemePref;
@@ -553,6 +609,8 @@ export interface Settings extends BaseRecord {
   activeStationId?: string;
   connections: Connections;
   onboarded: boolean;
+  /** per-device choices of brains, voices and ears (synced) */
+  deviceChoices?: DeviceChoices;
 }
 
 /** kv: offline cache rows (weather, calendar, email, news snapshots). id = the cache key. */
@@ -958,6 +1016,8 @@ export interface SyncDoc {
   stations: Station[];
   brains: Brain[];
   voices: VoiceProvider[];
+  /** speech-to-text providers (an older app's doc has none: the server keeps the stored ones) */
+  sttProviders?: SttProvider[];
   profile?: Profile;
   settings?: Partial<Settings>;
   playlists: Omit<Playlist, 'trackIds'>[];

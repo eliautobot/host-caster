@@ -161,7 +161,7 @@ export default function StationEdit({ params }: ScreenProps) {
         <Swatches label="Colour" value={draft.color} options={COLORS.some((c) => c.value === draft.color) ? COLORS : [...COLORS, { value: draft.color, label: 'Current', css: draft.color }]} onChange={(color) => set({ color })} />
       </FormSection>
 
-      <FormSection title="Music" description="Where the songs come from. Mix as many as you like.">
+      <FormSection title="Music" description="Where the songs come from. Mix as many as you like. To play only certain songs, put them in a playlist first.">
         <StationSources sources={draft.sources} onChange={(sources) => set({ sources })} />
       </FormSection>
 

@@ -119,13 +119,14 @@ const respond: Responder = (r, out) => {
 };
 
 const managers: LinkManager[] = [];
-function world(opts: { direct?: boolean; relay?: boolean; sharing?: boolean; idleMs?: number } = {}) {
+function world(opts: { direct?: boolean; relay?: boolean; sharing?: boolean; idleMs?: number; models?: boolean } = {}) {
   const net = new Map<string, FakeHub>();
   const hp = new FakeHub('player', net);
   const hs = new FakeHub('serving', net);
   hp.relay = hs.relay = opts.relay ?? true;
   const state = { works: opts.direct ?? true, tries: 0 };
   let sharing = opts.sharing ?? true;
+  let models = opts.models ?? false;
   // devices each side no longer counts as approved
   const removed = { player: new Set<string>(), serving: new Set<string>() };
   // one stand-in network for both devices (the offer side waits for the answer side's transport)
@@ -134,6 +135,11 @@ function world(opts: { direct?: boolean; relay?: boolean; sharing?: boolean; idl
     new LinkManager({
       hub,
       sharing: () => serves && sharing,
+      models: () => serves && models,
+      fetchRespond: (_r, _b, out) => {
+        out.respond({ status: 200, headers: { 'content-type': 'application/json' } });
+        void out.write(new TextEncoder().encode('{"ok":true}')).then(() => out.end());
+      },
       respond,
       direct,
       openTimeoutMs: 60,
@@ -146,7 +152,7 @@ function world(opts: { direct?: boolean; relay?: boolean; sharing?: boolean; idl
   player.start();
   serving.start();
   managers.push(player, serving);
-  return { player, serving, hp, hs, state, removed, setSharing: (on: boolean) => (sharing = on) };
+  return { player, serving, hp, hs, state, removed, setSharing: (on: boolean) => (sharing = on), setModels: (on: boolean) => (models = on) };
 }
 
 afterEach(() => {
@@ -309,5 +315,37 @@ describe('LinkManager', () => {
     expect(w.serving.stats()).toHaveLength(0);
     expect(w.player.stats()).toHaveLength(0);
     await expect(w.player.open('serving')).rejects.toMatchObject({ code: 'not_sharing' });
+  });
+
+  it('a device that shares only its models takes links for them; music asks are told it does not share', async () => {
+    const w = world({ sharing: false, models: true });
+    await expect(w.player.open('serving')).rejects.toMatchObject({ code: 'not_sharing' });
+    const link = await w.player.open('serving', 'models');
+    expect(link.hello).toMatchObject({ serves: false, models: true });
+    const got = await new Promise<string>((resolve) => {
+      let text = '';
+      link.fetch({ provider: { kind: 'brain', id: 'b1' }, method: 'GET', path: 'models', headers: {} }, undefined, {
+        resp: () => undefined,
+        data: (b) => (text += new TextDecoder().decode(b)),
+        end: () => resolve(text),
+        error: (c) => resolve(`error ${c}`),
+      });
+    });
+    expect(got).toBe('{"ok":true}');
+    // the same link, music: refused without closing it
+    await expect(w.player.open('serving')).rejects.toMatchObject({ code: 'not_sharing' });
+    expect(link.closed).toBe(false);
+    // music sharing comes on: the serving side says so on the open link
+    w.setSharing(true);
+    w.serving.sharingChanged();
+    await wait(20);
+    expect(await w.player.open('serving')).toBe(link);
+    // both off: serving links close
+    w.setSharing(false);
+    w.setModels(false);
+    w.serving.sharingChanged();
+    await wait(20);
+    expect(link.closed).toBe(true);
+    await expect(w.player.open('serving', 'models')).rejects.toBeInstanceOf(LinkError);
   });
 });

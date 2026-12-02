@@ -41,9 +41,12 @@ describe('clearAccountData and Your devices', () => {
 
     await kvSet('api:session', { token: 't', user: { id: 'u1' } });
     await seed('u1');
+    await db.sttProviders.put({ id: 's1', name: 'Speaches', kind: 'openai-compatible', baseUrl: 'http://localhost:8000/v1', transport: 'device', createdAt: 1, updatedAt: 1 });
     await clearAccountData();
     expect(await db.kv.get('devices:identity')).toBeUndefined();
     expect(await db.kv.get('devices:key')).toBeUndefined();
     expect(await db.kv.get('devices:published')).toBeUndefined();
+    // the account's speech-to-text providers go with its brains and voices
+    expect(await db.sttProviders.count()).toBe(0);
   });
 });

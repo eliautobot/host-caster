@@ -8,6 +8,9 @@ import { headers as anthropicHeaders, base as anthropicBase } from '../ai/anthro
 import { isFallback } from '../ai/brains';
 import { NoModelError } from '../ai/generate';
 import { mergeSignal, postJson, ProviderError, joinUrl, type FetchOpts } from '../ai/http';
+import { routed, routesItself } from '../ai/route';
+import { fallbackBrain } from '../ai/generate';
+import { markFellBack } from '../ai/fallback';
 import { headers as openaiHeaders, isOllama, stripThinking } from '../ai/openai';
 import { isDesktop } from '../native/desktop';
 import type { AgentMessage, Brain, ToolCall, ToolSpec } from '../types';
@@ -169,7 +172,7 @@ async function anthropicStep(brain: Brain, req: StepRequest, fo: FetchOpts): Pro
 // ---- dispatch ------------------------------------------------------------------------------------------------------
 
 const viaHelper = (brain: Brain) => isDesktop && brain.kind === 'chatgpt';
-const viaServer = (brain: Brain) => brain.transport === 'server' || brain.kind === 'chatgpt' || brain.kind === 'hostcaster';
+const viaServer = (brain: Brain) => (brain.transport === 'server' && !routesItself('brain', brain)) || brain.kind === 'chatgpt' || brain.kind === 'hostcaster';
 
 /** A model reached through the server that the server says takes no tools. */
 const refused = (err: unknown) => err instanceof ApiError && err.code === 'tools_unsupported';
@@ -177,6 +180,18 @@ const refused = (err: unknown) => err instanceof ApiError && err.code === 'tools
 const tooMany = (err: unknown) => err instanceof ApiError && err.status === 400 && /tools must be a list of at most|tools are too large/i.test(err.message);
 
 export async function modelStep(brain: Brain, req: StepRequest, opts: FetchOpts = {}): Promise<StepResult> {
+  try {
+    return await stepWith(brain, req, opts);
+  } catch (err) {
+    // the device it runs on cannot be reached: its fallback brain takes the step
+    const fb = await fallbackBrain(brain, err);
+    if (!fb) throw err;
+    markFellBack('brain', brain.id);
+    return stepWith(fb, req, opts);
+  }
+}
+
+async function stepWith(brain: Brain, req: StepRequest, opts: FetchOpts): Promise<StepResult> {
   if (isFallback(brain) || brain.kind === 'builtin') throw new NoModelError('No AI brain');
   if (brain.kind === 'connector') throw new NoModelError(`${brain.name} sends notes; it does not answer`);
   const fo: FetchOpts = { signal: opts.signal, timeoutMs: opts.timeoutMs ?? 45_000 };
@@ -198,8 +213,10 @@ export async function modelStep(brain: Brain, req: StepRequest, opts: FetchOpts 
       );
       return { text: stripThinking(r.text ?? ''), toolCalls: r.toolCalls ?? [] };
     }
-    if (brain.kind === 'anthropic') return await anthropicStep(brain, req, fo);
-    return await openaiStep(brain, req, fo);
+    // a model on one of the person's devices: its route (direct, or through that device)
+    const ro = routed('brain', brain, fo);
+    if (brain.kind === 'anthropic') return await anthropicStep(brain, req, ro);
+    return await openaiStep(brain, req, ro);
   } catch (err) {
     if (req.tools?.length && refused(err)) throw new ToolsUnsupportedError((err as Error).message);
     if (req.tools?.length && tooMany(err)) throw new TooManyToolsError((err as Error).message);

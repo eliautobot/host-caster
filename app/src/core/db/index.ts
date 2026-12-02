@@ -29,6 +29,10 @@ export {
   getVoiceProvider,
   saveVoiceProvider,
   deleteVoiceProvider,
+  listSttProviders,
+  getSttProvider,
+  saveSttProvider,
+  deleteSttProvider,
 } from './brains';
 export { addBreak, listBreaks } from './breaks';
 export { kvGet, kvSet, kvDelete } from './kv';

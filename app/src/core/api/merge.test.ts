@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Host, SyncDoc } from '../types';
+import { withChoice } from '../ai/choices';
 import { STARTER_HOSTS, STARTER_STATION } from '../db/defaults';
 import {
   accountIsEmpty,
@@ -313,3 +314,67 @@ describe('mass overwrite guard', () => {
 });
 
 const canon = (hosts: Host[]) => hosts.map((h) => JSON.stringify(h)).sort();
+
+describe('mergeDocs: per-device choices', () => {
+  const settings = (updatedAt: number, deviceChoices: NonNullable<SyncDoc['settings']>['deviceChoices']): Partial<SyncDoc> => ({
+    settings: { theme: 'dark', onboarded: true, connections: {}, updatedAt, deviceChoices },
+  });
+  const start = { pixel: { brains: { ollama: 'groq' }, at: 10 }, pc: { ears: 'phone', at: 10 } };
+
+  it('two devices editing the choices of different devices both stay', () => {
+    const base = baseOf(doc([], settings(10, start)));
+    // the PC changed the phone's brain choice; the phone, later, changed the PC's ears
+    const local = doc([], settings(20, withChoice(start, 'pixel', { kind: 'brains', from: 'ollama', value: 'none' }, 20)));
+    const remote = doc([], settings(30, withChoice(start, 'pc', { kind: 'ears', value: 'stt-1' }, 30)));
+    for (const merged of [mergeDocs(base, local, remote), mergeDocs(base, remote, local)]) {
+      expect(merged.settings?.deviceChoices?.pixel?.brains).toEqual({ ollama: 'none' });
+      expect(merged.settings?.deviceChoices?.pc?.ears).toBe('stt-1');
+    }
+  });
+
+  it('a removed choice stays removed after a merge with an older doc', () => {
+    const base = baseOf(doc([], settings(10, start)));
+    const removed = withChoice(start, 'pixel', { kind: 'brains', from: 'ollama', value: undefined }, 40);
+    const local = doc([], settings(40, removed));
+    // an older copy still holding the choice (a device that has not synced since), even with newer settings
+    const older = doc([], settings(50, { ...start, pc: { ears: 'stt-1', at: 45 } }));
+    const merged = mergeDocs(base, local, older);
+    expect(merged.settings?.deviceChoices?.pixel?.brains).toEqual({});
+    expect(merged.settings?.deviceChoices?.pc?.ears).toBe('stt-1');
+    expect(mergeDocs(base, older, local).settings?.deviceChoices?.pixel?.brains).toEqual({});
+  });
+
+  it('joining with "only the account" keeps the account\'s choices', () => {
+    const local = doc([], settings(99, { pixel: { brains: { ollama: 'none' }, at: 99 } }));
+    const remote = doc([], settings(10, start));
+    expect(mergeDocs(undefined, local, remote, Date.now(), { join: 'account' }).settings?.deviceChoices).toEqual(start);
+  });
+});
+
+describe('mergeDocs: speech-to-text providers', () => {
+  const stt = (id: string, updatedAt: number, name = id) => ({ id, name, kind: 'openai-compatible' as const, transport: 'device' as const, createdAt: 1, updatedAt });
+
+  it('merge like voices: newer edit wins, deletions travel', () => {
+    const base = baseOf(doc([], { sttProviders: [stt('a', 10), stt('b', 10)] }));
+    const local = doc([], { sttProviders: [stt('a', 20, 'a-local')] }); // b deleted here
+    const remote = doc([], { sttProviders: [stt('a', 15, 'a-remote'), stt('b', 10), stt('c', 30)] });
+    const merged = mergeDocs(base, local, remote);
+    expect(merged.sttProviders?.map((p) => `${p.id}:${p.name}`).sort()).toEqual(['a:a-local', 'c:c']);
+    expect(merged.deleted?.['sttProviders:b']).toBeGreaterThan(0);
+  });
+
+  it('a doc from an app before speech to text (no list at all) deletes nothing here', () => {
+    const base = baseOf(doc([], { sttProviders: [stt('a', 10)] }));
+    const remote = doc([]);
+    delete remote.sttProviders;
+    expect(mergeDocs(base, doc([], { sttProviders: [stt('a', 10)] }), remote).sttProviders?.map((p) => p.id)).toEqual(['a']);
+    // an empty list is a real deletion
+    expect(mergeDocs(base, doc([], { sttProviders: [stt('a', 10)] }), doc([], { sttProviders: [] })).sttProviders).toEqual([]);
+  });
+
+  it('a device joining adds its own providers (counted in the question)', () => {
+    const remote = doc([host('acct', 5)]);
+    const plan = planJoin(doc([], { sttProviders: [stt('mine', 9)] }), remote);
+    expect(plan).toMatchObject({ kind: 'ask', adds: { stt: 1 } });
+  });
+});

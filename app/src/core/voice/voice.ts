@@ -1,5 +1,9 @@
 // core/voice: speak() turns a host line into a clip; playClip() airs it over the music.
 import { getJson, joinUrl, mergeSignal, postForBlob, ProviderError } from '../ai/http';
+import { routed, routesItself } from '../ai/route';
+import { chosenVoiceId, thisDevice } from '../ai/choices';
+import { fallbackIdFor, markFellBack } from '../ai/fallback';
+import { getSettings } from '../db/profile';
 import { api, ttsProxy } from '../api';
 import { getVoiceProvider } from '../db';
 import { player } from '../player';
@@ -29,8 +33,9 @@ export async function synthesize(provider: VoiceProvider, host: Host, text: stri
   const input = speechText(text);
   const fo = { signal: opts.signal, timeoutMs: opts.timeoutMs ?? 40_000 };
   const speed = host.voice.speed || 1;
-  // Host-Caster Voices always run on the Host-Caster service (included with the plan)
-  if (provider.transport === 'server' || provider.kind === 'hostcaster') {
+  // Host-Caster Voices always run on the Host-Caster service (included with the plan); a voice server placed on one of
+  // the person's devices is always called from a device (the server cannot reach it)
+  if ((provider.transport === 'server' && !routesItself('voice', provider)) || provider.kind === 'hostcaster') {
     if (!api.available) throw new ProviderError(`${provider.name} runs through your Host-Caster server, which is not reachable`);
     return ttsProxy.speak(
       { voiceProviderId: provider.id, voiceId: host.voice.voiceId, text: input, speed, instructions: voiceInstructions(host) },
@@ -64,15 +69,42 @@ export async function synthesize(provider: VoiceProvider, host: Host, text: stri
   // style prompts: gpt-4o-mini-tts (and servers that copy its API) follow them
   if (/gpt-4o.*tts|instruct/i.test(model)) body.instructions = voiceInstructions(host);
   const headers: Record<string, string> = provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {};
-  return postForBlob(joinUrl(base, 'audio/speech'), body, headers, fo);
+  return postForBlob(joinUrl(base, 'audio/speech'), body, headers, routed('voice', provider, fo));
 }
 
-/** A host line -> a voice clip. Device voices return a 'device' clip that is spoken live by playClip. */
+/** The host as another voice provider speaks for them: its own voice name only where the engine is the same kind. */
+function speakingFor(host: Host, from: VoiceProvider | undefined, to: VoiceProvider | typeof DEVICE_VOICE_ID): Host {
+  const same = to !== DEVICE_VOICE_ID && from && from.kind === to.kind && from.id !== to.id;
+  if (to !== DEVICE_VOICE_ID && from?.id === to.id) return host;
+  return same ? host : { ...host, voice: { ...host.voice, voiceProviderId: to === DEVICE_VOICE_ID ? DEVICE_VOICE_ID : to.id, voiceId: '' } };
+}
+
+/**
+ * A host line -> a voice clip. Device voices return a 'device' clip that is spoken live by playClip. This device's
+ * choice (Settings, Voices, "On this device") may put another voice in place of the host's; a voice server on another
+ * device that cannot be reached lets its fallback speak (fallbackId), else the RouteError goes to the caller (the radio
+ * has this device's voice read the line).
+ */
 export async function speak(host: Host, text: string, opts: SpeakOptions = {}): Promise<VoiceClip> {
-  if (host.voice.voiceProviderId === DEVICE_VOICE_ID || !host.voice.voiceProviderId) return deviceClip(host, speechText(text));
-  const provider = await getVoiceProvider(host.voice.voiceProviderId);
-  if (!provider || provider.kind === 'device') return deviceClip(host, speechText(text));
-  return { kind: 'audio', blob: await synthesize(provider, host, text, opts) };
+  const own = host.voice.voiceProviderId;
+  if (own === DEVICE_VOICE_ID || !own) return deviceClip(host, speechText(text));
+  const me = thisDevice();
+  const id = me ? chosenVoiceId((await getSettings()).deviceChoices, me, own) : own;
+  const original = await getVoiceProvider(own);
+  if (id === DEVICE_VOICE_ID) return deviceClip(speakingFor(host, original, DEVICE_VOICE_ID), speechText(text));
+  const provider = id === own ? original : await getVoiceProvider(id);
+  if (!provider || provider.kind === 'device') return deviceClip(speakingFor(host, original, DEVICE_VOICE_ID), speechText(text));
+  const voiced = speakingFor(host, original, provider);
+  try {
+    return { kind: 'audio', blob: await synthesize(provider, voiced, text, opts) };
+  } catch (err) {
+    const fb = fallbackIdFor(provider, err);
+    if (!fb) throw err;
+    markFellBack('voice', provider.id);
+    const other = fb === DEVICE_VOICE_ID ? undefined : await getVoiceProvider(fb);
+    if (!other || other.kind === 'device') return deviceClip(speakingFor(host, original, DEVICE_VOICE_ID), speechText(text));
+    return { kind: 'audio', blob: await synthesize(other, speakingFor(voiced, provider, other), text, opts) };
+  }
 }
 
 /** Plays a clip over the music (audio through the player's voice gain; device clips spoken live). */
@@ -111,7 +143,7 @@ export function stopPreview(): void {
 
 export async function listVoices(provider: VoiceProvider | typeof DEVICE_VOICE_ID): Promise<VoiceOption[]> {
   if (provider === DEVICE_VOICE_ID || provider.kind === 'device') return listDeviceVoices();
-  if (provider.transport === 'server' || provider.kind === 'hostcaster') {
+  if ((provider.transport === 'server' && !routesItself('voice', provider)) || provider.kind === 'hostcaster') {
     if (!api.available) throw new ProviderError('Your Host-Caster server is not reachable');
     return (await ttsProxy.voices(provider.id, provider)).voices.map((v) => ({
       id: v.id,
@@ -142,7 +174,7 @@ export async function listVoices(provider: VoiceProvider | typeof DEVICE_VOICE_I
     const res = await getJson<{ voices?: (string | { id?: string; voice_id?: string; name?: string })[] }>(
       joinUrl(baseOf(provider), 'audio/voices'),
       headers,
-      { timeoutMs: 10_000 },
+      routed('voice', provider, { timeoutMs: 10_000 }),
     );
     const list = (res.voices ?? []).map((v) =>
       typeof v === 'string' ? kokoroVoice(v) : { id: v.id ?? v.voice_id ?? v.name ?? '', name: v.name ?? v.id ?? '' },

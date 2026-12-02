@@ -2,14 +2,19 @@
 // reused for every request, closed after 120 s without one. Direct first (WebRTC, 10 s to open), then the server
 // relay when the server relays (hub ticket). The serving side answers offers and relay-hellos only while it shares
 // (else bye 'not-sharing'); a new offer from a player replaces that player's older link (one per pair).
+// Models (v2 FETCH, gateway.ts): a device that lets the others use its models accepts links too, also when it does not
+// share music; open(device, 'models') takes a link whose HELLO says either, open(device) (music) one that shares.
 import { ephemeralPair, relaySessionKey } from '../crypto';
 import type { DeviceHub, OpenedSignal, SignalPayload } from '../types';
 import type { DirectAttempt, DirectConnector } from './peer';
 import { RelayTransport, newSid, relayTag, tagKey } from './relay';
-import { Link, type LinkRole, type LinkStats, type Responder } from './session';
+import { Link, type FetchResponder, type LinkRole, type LinkStats, type Responder } from './session';
 import type { Transport } from './transport';
 
 export type LinkFailure = 'offline' | 'not_allowed' | 'not_sharing' | 'unreachable' | 'no_hub' | 'relay_off' | 'relay_limit';
+
+/** what a link is opened for: songs (the other device must share its music) or its models (v2 FETCH) */
+export type LinkPurpose = 'music' | 'models';
 
 export class LinkError extends Error {
   override name = 'LinkError';
@@ -28,6 +33,10 @@ export interface LinkManagerOptions {
   sharing(): boolean;
   /** answers READ and ART on serving links (serve.ts) */
   respond: Responder;
+  /** this device lets the account's other devices use the models that run on it right now (gateway.ts) */
+  models?(): boolean;
+  /** answers FETCH on serving links (gateway.ts) */
+  fetchRespond?: FetchResponder;
   /**
    * `device` is an approved device of the account right now (the devices list this device holds). Links to any other
    * device close when the list changes (peersChanged, the hub's 'devices' event) and new ones are refused. Default:
@@ -125,20 +134,23 @@ export class LinkManager {
 
   // ------------------------------------------------------------------------------------------------ player side
 
-  /** An open link to `device` (made or reused). Rejects with a LinkError. */
-  open(device: string): Promise<Link> {
+  /**
+   * An open link to `device` (made or reused) for `purpose`. Rejects with a LinkError: not_sharing when it does not
+   * share its music (music) or neither shares nor lets this device use its models (models).
+   */
+  async open(device: string, purpose: LinkPurpose = 'music'): Promise<Link> {
     const cur = this.players.get(device);
-    if (cur && !cur.closed) return Promise.resolve(cur);
+    if (cur && !cur.closed) return fit(cur, purpose);
     let p = this.opening.get(device);
     if (!p) {
       p = this.connect(device).finally(() => this.opening.delete(device));
       this.opening.set(device, p);
     }
-    return p;
+    return fit(await p, purpose);
   }
 
   /** Like open(), but a link unused for a while must answer a ping first (else a new one opens). */
-  async ensure(device: string): Promise<Link> {
+  async ensure(device: string, purpose: LinkPurpose = 'music'): Promise<Link> {
     const cur = this.players.get(device);
     if (cur && !cur.closed && Date.now() - cur.stats().lastUsedAt > CHECK_AFTER_MS && !cur.active) {
       const alive = await cur.ping(4000).then(
@@ -147,7 +159,7 @@ export class LinkManager {
       );
       if (!alive) cur.close('no-answer');
     }
-    return this.open(device);
+    return this.open(device, purpose);
   }
 
   /** an open link to `device` exists (player side) */
@@ -245,7 +257,8 @@ export class LinkManager {
       const hello = await Promise.race([link.ready, failed, late]).catch((err: unknown) => {
         throw err instanceof LinkError ? err : new LinkError(link.closeReason === 'not-sharing' ? 'not_sharing' : 'unreachable', 'The connection closed');
       });
-      if (!hello.serves) throw new LinkError('not_sharing', 'The device does not share its music');
+      // the device shares its music, or lets this device use its models (it said so: an older one only the first)
+      if (!hello.serves && !hello.models) throw new LinkError('not_sharing', 'The device does not share its music');
     } catch (err) {
       link.close(asLinkError(err).code);
       throw err;
@@ -309,9 +322,14 @@ export class LinkManager {
     }
   }
 
+  /** this device answers links: it shares its music or its models */
+  private accepting(): boolean {
+    return this.opts.sharing() || Boolean(this.opts.models?.());
+  }
+
   private acceptOffer(from: string, p: Extract<SignalPayload, { kind: 'offer' }>) {
     if (!this.allowed(from)) return this.refuse(from, p.sid, 'failed');
-    if (!this.opts.sharing()) return this.refuse(from, p.sid, 'not-sharing');
+    if (!this.accepting()) return this.refuse(from, p.sid, 'not-sharing');
     if (!this.opts.direct) return this.refuse(from, p.sid, 'failed');
     if (this.attempts.has(p.sid)) return;
     this.dropServing(from, p.sid);
@@ -337,7 +355,7 @@ export class LinkManager {
 
   private async acceptRelay(from: string, p: Extract<SignalPayload, { kind: 'relay-hello' }>) {
     if (!this.allowed(from)) return this.refuse(from, p.sid, 'failed');
-    if (!this.opts.sharing()) return this.refuse(from, p.sid, 'not-sharing');
+    if (!this.accepting()) return this.refuse(from, p.sid, 'not-sharing');
     if (!this.hub.relay) return this.refuse(from, p.sid, 'failed');
     if (this.attempts.has(p.sid)) return;
     this.dropServing(from, p.sid);
@@ -367,7 +385,9 @@ export class LinkManager {
       role,
       transport,
       serves: role === 'server' && this.opts.sharing(),
+      models: role === 'server' && Boolean(this.opts.models?.()),
       respond: role === 'server' ? this.opts.respond : undefined,
+      fetch: role === 'server' ? this.opts.fetchRespond : undefined,
       idleMs: role === 'player' ? idle : idle + SERVER_IDLE_EXTRA_MS,
       helloTimeoutMs: (this.opts.openTimeoutMs ?? OPEN_TIMEOUT_MS) + 5000,
       creditWaitMs: this.opts.creditWaitMs,
@@ -403,10 +423,18 @@ export class LinkManager {
     return this.relayOnly;
   }
 
-  /** Sharing went off: serving links close (players see not_sharing on their next request). */
+  /**
+   * Sharing (music or models) changed: with neither on, serving links close (players see not_sharing on their next
+   * request); else they say the new switches again (a v2 player takes them; requests check them anyway).
+   */
   sharingChanged(): void {
-    if (this.opts.sharing()) return;
-    for (const link of this.entries.keys()) if (link.role === 'server') link.close('not-sharing');
+    const serving = [...this.entries.keys()].filter((l) => l.role === 'server');
+    if (!this.accepting()) {
+      for (const link of serving) link.close('not-sharing');
+      return;
+    }
+    const flags = { serves: this.opts.sharing(), models: Boolean(this.opts.models?.()) };
+    for (const link of serving) link.announce(flags);
   }
 
   /**
@@ -479,6 +507,13 @@ const relayKey = (t: RelayTransport) => `${t.peer}|${tagKey(t.tag)}`;
 
 /** closes decided here (the other side is told with a bye) */
 const LOCAL_REASONS = new Set(['idle', 'replaced', 'switch', 'closed', 'not-sharing', 'stopped', 'no-answer']);
+
+/** `link` fits `purpose` now (its HELLO, kept up to date by a v2 peer), else a LinkError */
+function fit(link: Link, purpose: LinkPurpose): Link {
+  const h = link.hello;
+  if (purpose === 'music' && h && !h.serves) throw new LinkError('not_sharing', 'The device does not share its music');
+  return link;
+}
 
 export function asLinkError(err: unknown): LinkError {
   if (err instanceof LinkError) return err;

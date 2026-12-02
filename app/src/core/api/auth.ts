@@ -49,7 +49,16 @@ const events = createEmitter<AuthEvents>();
 /** Bearer sessions: native, or a web app pointed at a server on another origin. */
 export const usesBearer = (): boolean => isNative || api.baseUrl !== '';
 
+/** a saved session kept while no server answered at boot: checked with the server once it answers (restore) */
+let offWaitForServer: (() => void) | undefined;
+function stopWaitingForServer(): void {
+  offWaitForServer?.();
+  offWaitForServer = undefined;
+}
+
 async function setSession(session: ApiSession | undefined): Promise<void> {
+  // a sign-in, a sign-out or a checked session settles it; nothing to check later
+  stopWaitingForServer();
   api.configure({ session });
   if (session) await kvSet(SESSION_KEY, session);
   else await kvDelete(SESSION_KEY);
@@ -175,7 +184,20 @@ export const auth = {
   async restore(): Promise<ApiSession | undefined> {
     const saved = (await kvGet<ApiSession>(SESSION_KEY))?.value;
     if (saved) api.configure({ session: saved });
-    if (!api.available) return saved; // offline: stay signed in locally, sync resumes later
+    if (!api.available) {
+      // offline (a computer that opens at sign-in before its network is up, a phone in airplane mode): stay signed in
+      // locally, and check the session once the server answers (the probe looks again by itself). That emits
+      // 'change', which starts sync and Your devices; without it they would wait for the next app start.
+      if (saved && !offWaitForServer) {
+        offWaitForServer = api.on('probe', () => {
+          if (!api.available) return;
+          stopWaitingForServer();
+          void auth.restore();
+        });
+      }
+      return saved;
+    }
+    stopWaitingForServer();
     try {
       const me = await request<{ user: ApiUser; kind: 'web' | 'app' }>('GET', '/api/me');
       const session: ApiSession = { user: me.user, kind: me.kind, token: saved?.token };

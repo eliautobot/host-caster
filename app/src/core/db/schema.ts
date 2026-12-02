@@ -13,6 +13,7 @@ import type {
   Profile,
   Settings,
   Station,
+  SttProvider,
   Track,
   VoiceProvider,
 } from '../types';
@@ -34,6 +35,7 @@ export class HostCasterDB extends Dexie {
   memories!: Table<MemoryCard, string>;
   tracker!: Table<TrackedItem, string>;
   journal!: Table<JournalEntry, string>;
+  sttProviders!: Table<SttProvider, string>;
 
   constructor(name = DB_NAME) {
     super(name);
@@ -59,6 +61,10 @@ export class HostCasterDB extends Dexie {
     // Your list (core/tracker): tasks, events, bills and invitations the hosts keep track of (synced)
     this.version(3).stores({
       tracker: 'id, status, kind, key, updatedAt',
+    });
+    // speech to text on calls (core/stt): the engines the listener's words are sent to (synced, like voices)
+    this.version(4).stores({
+      sttProviders: 'id, kind',
     });
   }
 }

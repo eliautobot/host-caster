@@ -12,7 +12,7 @@ This page lists what is stored where, what each outside service sees, and how to
 2. [On your Host-Caster server](#2-on-your-host-caster-server)
 3. [Encryption at rest](#3-encryption-at-rest)
 4. [What AI brains see](#4-what-ai-brains-see)
-5. [What voice engines see](#5-what-voice-engines-see)
+5. [What voice engines see](#5-what-voice-engines-see) (and speech to text)
 6. [Other services the app talks to](#6-other-services-the-app-talks-to)
 7. [Google and X permissions](#7-google-and-x-permissions)
 8. [AI apps (MCP)](#8-ai-apps-mcp)
@@ -34,7 +34,7 @@ Android and iOS. Other websites and apps cannot read it.
 | Music found on the device | Only if you turn it on (Library, Add music, Find music on this device or Add a music folder). The app keeps a list of the song files (name, folder, size, date, tags) and a small cover per album; the songs stay where they are and play from there. Never uploaded, never synced. |
 | Library, playlists, likes, play counts | |
 | Hosts and stations | Names, personalities, voices, schedules. |
-| Brains and voices | Addresses, models and, for **This device** connections, the API key. |
+| Brains, voices and speech to text | Addresses, models, which of your devices each one runs on and, for **This device** connections, the API key. |
 | On-air history | The lines your hosts said, with the songs around them. Stays on the device (not synced). |
 | About me | Your name, what to call you, a few lines about you, your place, life events, notes, reminders, interests and topics to avoid. |
 | Settings | Theme, connections, the address of your Host-Caster server. |
@@ -50,11 +50,16 @@ Host-Caster does not add its own encryption on the device. Anyone who can open y
 profile could read these, keys included. Use a screen lock, and a separate browser profile on shared computers.
 
 **Microphone and location** are used only when you press the button: the microphone during a call you start (Call
-the station) and until you hang up, location for "use my location" on the About me page (rounded to about 100 m).
+the station) and until you hang up, and for the Test of a speech-to-text engine in Settings; location for "use my
+location" on the About me page (rounded to about 100 m).
 
-**Calls and the hosts' chat.** A call's speech is turned into text by your phone's own recognizer (Android, iOS) or
+**Calls and the hosts' chat.** A call's speech is turned into text by your phone's own recognizer (Android, iOS), by
 your browser's speech recognition (Chrome, Edge, Safari send the audio to their maker's speech service, as they do for
-any website); Host-Caster has no speech-to-text server of its own and never keeps or uploads audio. What is kept: your
+any website), or by the speech-to-text engine you pick for that device (Settings, Speech to text; the desktop app uses
+one when you have it, it has no recognizer of its own). With an engine, the device itself hears when you start and
+stop talking, and sends only those moments, one recording each, to that engine: straight from the device, or through
+your own computer when the engine runs there (section 2a). Host-Caster has no speech-to-text server of its own; a recording is sent once and
+dropped, never kept or uploaded anywhere else. What is kept: your
 words of each call and chat message go in the journal on this device (Recently, 14 days, the same as a call-in), the
 hosts' side of a call goes in the On-air history like a break, and the chat thread stays on this device for 12 hours.
 Each turn sends your words and the conversation so far to the hosts' AI brain (section 4) and their answer to the
@@ -147,9 +152,19 @@ never stored there.
 - **Backups never carry it.** A backup file you export holds neither the key, nor a device's own key pair, nor the
   songs or covers of your other devices (also with "include keys"). Importing a backup keeps this device's own key
   and connection, so a backup can neither copy a device nor bring back an old key.
+- **Models on your own computer, from your other devices.** A brain, voice or speech-to-text engine that runs on one
+  of your devices ("Runs on Studio PC", usually its own localhost) can be used by your other devices, also away from
+  home, while Host-Caster is open there. Their requests and the answers (what the hosts are asked and write, the
+  lines they speak, the recording of your words on a call and its text) travel end-to-end encrypted over the same
+  link as the songs; the server sees only that two of your devices talk, never what they say. Your computer calls
+  only the engines your account set to run on it, at their own address, and adds their key itself (the request
+  never carries an address or a key): it is not an open proxy. It answers approved devices of your account only, and
+  only while "Let my other devices use the models on this computer" is on (Settings, Your devices, on that computer;
+  "Share my music" is not needed). When it cannot be reached, each device uses the engine you chose for that case,
+  else the short scripted lines, its own voice, its own speech recognition or typing, and says so.
 
-**Keys:** when you sign in, the app uploads your brain and voice keys to the server (encrypted) so your other
-devices can use them. Keys for **Host-Caster server** connections then leave the device; **This device** connections
+**Keys:** when you sign in, the app uploads your brain, voice and speech-to-text keys to the server (encrypted) so
+your other devices can use them. Keys for **Host-Caster server** connections then leave the device; **This device** connections
 keep a copy on the device too. Keys are never sent back to an app: apps only see a short hint like `sk-…a1b2`.
 
 ## 3. Encryption at rest
@@ -214,6 +229,12 @@ of the provider you choose (most API plans do not train on your data by default)
 Each line a host says (cleaned of emojis and markdown), the voice id, the speed and a short speaking-style
 description of the host. **This device** voices speak on your device. In some browsers the system voices are
 online voices from the browser's maker (for example Google voices in Chrome).
+
+**Speech-to-text engines** (Settings, Speech to text) get, for each time you talk on a call, one recording of your
+words (WebM/Opus, or WAV), the model name and, for most engines, your language (`en` of `en-US`), and send back the
+text. Nothing else:
+not the call so far, not your name. A cloud engine (OpenAI) has its own rules about keeping audio; an engine on your
+own computer (Speaches, LocalAI) keeps it all in your home.
 
 ## 6. Other services the app talks to
 

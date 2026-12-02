@@ -1,6 +1,11 @@
 // Your devices: the link wire protocol (contract: .work/device-share.md, "App core > C2"). One binary message = one
 // frame: u8 type, u32 request id (big-endian), payload. The same frames travel over the WebRTC data channel and the
 // server relay (sealed there, see relay.ts). Request id 0 = the link itself (HELLO, PING, PONG).
+// Version 2 adds FETCH (a request to a model on the serving device, core/devices/gateway.ts): FETCH {provider, method,
+// path, headers, size, window}, then the request body as BODY frames (requester -> server, `size` bytes in all), the
+// answer as RESP {status, headers} + DATA (within credit, as songs) + END, or ERROR. A peer says it can in HELLO
+// (`features: ['fetch']`, `models`: it answers them right now); an older peer (no features) is never sent one (it would
+// close the link on an unknown frame), the requester answers not_supported itself.
 
 export const FRAME = {
   HELLO: 1,
@@ -14,9 +19,16 @@ export const FRAME = {
   ART: 9,
   PING: 10,
   PONG: 11,
+  FETCH: 12,
+  BODY: 13,
+  RESP: 14,
 } as const;
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
+/** what this side of a link understands (HELLO features) */
+export const FEATURES = ['fetch'] as const;
+/** a FETCH's request body (audio for speech to text) */
+export const MAX_FETCH_BODY = 25 * 1024 * 1024;
 export const HEADER_BYTES = 5;
 /** largest DATA payload; smaller when the data channel's maxMessageSize says so */
 export const MAX_CHUNK = 64 * 1024;
@@ -31,8 +43,33 @@ export const MAX_WINDOW = 16 * 1024 * 1024;
 const MAX_REQ = 0xffff_ffff;
 
 /** ERROR codes on the wire */
-export type LinkErrorCode = 'not_found' | 'not_sharing' | 'busy' | 'read_failed' | 'bad_range';
-export const LINK_ERROR_CODES: readonly LinkErrorCode[] = ['not_found', 'not_sharing', 'busy', 'read_failed', 'bad_range'];
+export type LinkErrorCode =
+  | 'not_found'
+  | 'not_sharing'
+  | 'busy'
+  | 'read_failed'
+  | 'bad_range'
+  // FETCH (v2): the other device does not answer them / may not for this device or provider / a request it does not
+  // take / over a limit / the model could not be reached from there / no answer in time
+  | 'not_supported'
+  | 'not_allowed'
+  | 'bad_request'
+  | 'too_large'
+  | 'upstream_failed'
+  | 'timeout';
+export const LINK_ERROR_CODES: readonly LinkErrorCode[] = [
+  'not_found',
+  'not_sharing',
+  'busy',
+  'read_failed',
+  'bad_range',
+  'not_supported',
+  'not_allowed',
+  'bad_request',
+  'too_large',
+  'upstream_failed',
+  'timeout',
+];
 
 export interface HelloBody {
   v: number;
@@ -40,6 +77,33 @@ export interface HelloBody {
   device: string;
   /** the sender shares its music right now */
   serves: boolean;
+  /** v2: what the sender understands ('fetch') */
+  features?: string[];
+  /** v2: the sender answers FETCH for the models that run on it right now */
+  models?: boolean;
+}
+
+export type FetchProviderKind = 'brain' | 'voice' | 'stt';
+export type FetchMethod = 'GET' | 'POST';
+
+/** FETCH: a request to one of the serving device's own model providers (the URL and the key are the serving side's). */
+export interface FetchBody {
+  provider: { kind: FetchProviderKind; id: string };
+  method: FetchMethod;
+  /** relative to the provider's base URL ('chat/completions'), or from its origin ('/api/tags'); may carry a query */
+  path: string;
+  /** content-type and accept only (the serving side drops anything else) */
+  headers: Record<string, string>;
+  /** bytes of request body that follow as BODY frames */
+  size: number;
+  /** initial credit for the answer */
+  window: number;
+}
+
+/** RESP: the model's answer status and headers (then DATA, END) */
+export interface RespBody {
+  status: number;
+  headers: Record<string, string>;
 }
 
 export interface ReadBody {
@@ -81,7 +145,10 @@ export type Frame =
   | { type: 'credit'; req: number; bytes: number }
   | { type: 'art'; req: number; body: ArtBody }
   | { type: 'ping'; req: number }
-  | { type: 'pong'; req: number };
+  | { type: 'pong'; req: number }
+  | { type: 'fetch'; req: number; body: FetchBody }
+  | { type: 'body'; req: number; data: Uint8Array }
+  | { type: 'resp'; req: number; body: RespBody };
 
 export type FrameType = Frame['type'];
 
@@ -97,6 +164,9 @@ const CODE: Record<FrameType, number> = {
   art: FRAME.ART,
   ping: FRAME.PING,
   pong: FRAME.PONG,
+  fetch: FRAME.FETCH,
+  body: FRAME.BODY,
+  resp: FRAME.RESP,
 };
 const NAME = new Map<number, FrameType>(Object.entries(CODE).map(([k, v]) => [v, k as FrameType]));
 
@@ -116,8 +186,11 @@ function payloadOf(f: Frame): Uint8Array {
     case 'head':
     case 'error':
     case 'art':
+    case 'fetch':
+    case 'resp':
       return te.encode(JSON.stringify(f.body));
     case 'data':
+    case 'body':
       return f.data;
     case 'credit': {
       const out = new Uint8Array(4);
@@ -165,6 +238,22 @@ function json(bytes: Uint8Array): Record<string, unknown> {
   return v as Record<string, unknown>;
 }
 
+/** a small map of header names to values (FETCH, RESP) */
+function headerMap(v: unknown, max: number): Record<string, string> | undefined {
+  if (v === undefined) return {};
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const entries = Object.entries(v as Record<string, unknown>);
+  if (entries.length > max) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, x] of entries) {
+    if (!/^[A-Za-z0-9-]{1,64}$/.test(k) || !isText(x, 2048)) return undefined;
+    out[k.toLowerCase()] = x;
+  }
+  return out;
+}
+
+const PROVIDER_KINDS: readonly string[] = ['brain', 'voice', 'stt'];
+
 function bad(what: string): never {
   throw new ProtocolError(`Bad ${what} frame`);
 }
@@ -180,7 +269,40 @@ export function decodeFrame(bytes: Uint8Array): Frame {
     case 'hello': {
       const b = json(payload);
       if (!isCount(b.v) || !isText(b.device, 128) || typeof b.serves !== 'boolean') bad(type);
-      return { type, req, body: { v: b.v, device: b.device, serves: b.serves } };
+      const body: HelloBody = { v: b.v, device: b.device, serves: b.serves };
+      if (Array.isArray(b.features)) body.features = b.features.filter((x): x is string => isText(x, 32)).slice(0, 16);
+      if (typeof b.models === 'boolean') body.models = b.models;
+      return { type, req, body };
+    }
+    case 'fetch': {
+      const b = json(payload);
+      const p = b.provider as { kind?: unknown; id?: unknown } | undefined;
+      const headers = headerMap(b.headers, 16);
+      if (
+        !p ||
+        typeof p !== 'object' ||
+        !PROVIDER_KINDS.includes(p.kind as string) ||
+        !isText(p.id, 128) ||
+        !p.id ||
+        (b.method !== 'GET' && b.method !== 'POST') ||
+        !isText(b.path, 1024) ||
+        !b.path ||
+        !headers ||
+        !isCount(b.size) ||
+        !isCount(b.window)
+      )
+        bad(type);
+      return {
+        type,
+        req,
+        body: { provider: { kind: p.kind as FetchProviderKind, id: p.id }, method: b.method, path: b.path, headers, size: b.size, window: b.window },
+      };
+    }
+    case 'resp': {
+      const b = json(payload);
+      const headers = headerMap(b.headers, 32);
+      if (!Number.isInteger(b.status) || (b.status as number) < 100 || (b.status as number) > 599 || !headers) bad(type);
+      return { type, req, body: { status: b.status as number, headers } };
     }
     case 'read': {
       const b = json(payload);
@@ -208,7 +330,8 @@ export function decodeFrame(bytes: Uint8Array): Frame {
       if (payload.length !== 4) bad(type);
       return { type, req, bytes: new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, false) };
     case 'data':
-      return { type, req, data: payload };
+    case 'body':
+      return { type, req, data: payload } as Frame;
     case 'end':
     case 'cancel':
     case 'ping':

@@ -61,13 +61,25 @@ on-air log), then deletes the old one; `index.html` moves the theme key the same
   place); lists skip them and the playlist says "N songs on another device". `remoteKey` (`'youtube:LL'`): imported
   from a service, so another device's import fills this playlist instead of making a second one.
 - `hosts`: see Host below. `stations`: see Station below.
-- `brains`: AI provider connections `{ id, name, kind, preset?, baseUrl?, apiKey?, model, temperature?, transport }`.
-- `voices`: voice provider connections `{ id, name, kind, baseUrl?, apiKey?, transport }`.
+- `brains`: AI provider connections `{ id, name, kind, preset?, baseUrl?, apiKey?, model, temperature?, transport,
+  runsOn?, fallbackId? }`. `runsOn` (a model on a computer or home network, `core/ai/place.ts`): `{ deviceId }` = the
+  device of Your devices that reaches it (the others use it through that device), `null` = every device reaches it,
+  missing = not decided (made before). `fallbackId`: with `runsOn`, the brain every device uses while that device
+  cannot be reached.
+- `voices`: voice provider connections `{ id, name, kind, baseUrl?, apiKey?, transport, model?, runsOn?,
+  fallbackId? }` (`fallbackId` may be `'device'`: each device's own voice).
+- `sttProviders` (schema v4): speech-to-text engines for calls `{ id, name, kind: 'openai'|'openai-compatible',
+  baseUrl?, apiKey?, secretRef?, model?, transport: 'device', runsOn?, fallbackId? }`. Synced like voices; always
+  called from the device (no server route).
 - `breaks`: on-air log `{ id, stationId, at, lines: [{ hostId, text }], topics: string[], songBefore?, songAfter? }`.
 - `profile` (single row id `'me'`): `{ name, callMe, about, location?: { name, lat, lon }, units: 'metric'|'imperial',
   lifeEvents: [{ id, title, date: 'YYYY-MM-DD', yearly: boolean, notes? }], notes: [{ id, text, until? }],
   reminders: [{ id, text, at }], interests: string[], avoidTopics: string[] }`.
-- `settings` (single row id `'app'`): `{ theme, serverUrl?, activeStationId?, connections: {...}, onboarded }`.
+- `settings` (single row id `'app'`): `{ theme, serverUrl?, activeStationId?, connections: {...}, onboarded,
+  deviceChoices? }`. `deviceChoices[deviceId] = { brains?: { [brainId]: brainId | 'none' }, voices?: { [voiceId]:
+  voiceId | 'device' }, ears?: 'phone' | sttId, at }` (`core/ai/choices.ts`): on that device a host whose brain or
+  voice is X uses Y instead, and what it listens with on calls; edited from any device, synced, merged per device by
+  `at`. A device not on Your devices keeps its ears choice in kv `stt:ears`.
 - `kv`: misc cache (weather, calendar, email, news snapshots with `fetchedAt`), used offline.
 - `memories` (schema v2): what the hosts remember, `MemoryCard { id, text (<= 200), kind: 'about'|'people'|
   'preferences'|'routines'|'plans'|'jokes', source: 'callin'|'app'|'listening'|'you', learnedAt, expiresAt?, pinned?,
@@ -192,15 +204,41 @@ LocalAI, any custom URL), `anthropic` (Messages API), `builtin` (the scripted fa
 pushes notes and segments; see Server), `chatgpt` (the user's ChatGPT plan via Sign in with ChatGPT; always the
 `'server'` transport: the server keeps each user's ChatGPT sign-in and calls the Responses API). Presets in `core/ai/presets.ts` (name, kind, baseUrl, default model, key
 URL, local: boolean). `listModels(brain)`, `testBrain(brain)`.
-Transport: `'device'` (direct fetch; on native `CapacitorHttp` so no CORS, LAN and localhost work offline) or
-`'server'` (POST `/api/ai/chat`, server holds the key). New entries start on `'device'`; the brain and voice sheets
-offer `'server'` when signed in.
+Transport: `'device'` (direct fetch; on native `CapacitorHttp` so no CORS, LAN and localhost work offline; the desktop
+app's helper `/proxy`) or `'server'` (POST `/api/ai/chat`, server holds the key). New entries start on `'device'`; the
+brain and voice sheets offer `'server'` when signed in.
+
+Models on the person's own computer (`core/ai/`): `local.ts` `isLocalAddress(url)` (localhost, 127/8, ::1, private
+ranges, link-local, `*.local`, tailnet 100.64/10 and `*.ts.net`); `place.ts` which providers can carry `runsOn`
+(local OpenAI-shaped and Anthropic brains, OpenAI-shaped voices and speech to text) and the default (this device when
+it is on Your devices). `route.ts` is the one routing point for brain, voice and speech-to-text requests
+(`FetchOpts.via` in `http.ts`): not placed -> as before (the transport decides); placed here -> this device's fetch;
+placed on another device H -> a direct try first only for a LAN/tailnet address (never localhost) this device reached
+in the last 10 minutes (kv `models:lan`, a 1.5 s model-list probe), else through H over the Your devices link (a
+`FETCH`, see Your devices). A provider with `runsOn` ignores `transport`. H offline / the link failing / H refusing
+throw a `RouteError` (`state`, `code` `route_brain|route_voice|route_stt` for the on-air notice's Fix link); the
+callers fall back (`fallback.ts`: the provider's `fallbackId`, else the scripted lines, the device voice, the device's
+own speech recognition or typing). `status.ts` keeps per provider `{ route: direct|via-device|server, state:
+ok|unreachable|device-offline|model-error, deviceName?, detail?, fellBack?, at }` from the last real call and from
+`check.ts` (the model list through the route, when Brains/Voices/Speech to text open and when H comes online or goes
+offline); `statusText.ts` words it for the cards, Home's banner (`ui/radio/ModelBanner.tsx`) and the notice.
+`choices.ts` resolves `settings.deviceChoices` for this device (`setThisDevice` from core/devices).
 
 `core/voice/` voices. `speak(host, text) => Promise<VoiceClip>` where `VoiceClip = { kind: 'audio', blob } |
 { kind: 'device', text, voiceId, rate, pitch }` (device speech is spoken live by `voice.playClip`).
 Kinds: `device` (built in: Web Speech on web, native TTS plugin on Android/iOS), `openai` (`/v1/audio/speech`,
 gpt-4o-mini-tts with `instructions` from the host's style), `elevenlabs`, `openai-compatible` (Kokoro, Chatterbox,
-Qwen3-TTS, Orpheus, openedai-speech ...). `listVoices(voiceProvider)`, `previewVoice(host)`.
+Qwen3-TTS, Orpheus, openedai-speech ...). `listVoices(voiceProvider)`, `previewVoice(host)`. Local voice servers are
+routed like brains (`routed('voice', p, ...)`); this device's choice may put another voice in place of the host's.
+
+`core/stt/` speech to text from a provider (calls). `presets.ts`: Speaches (`http://localhost:8000/v1`,
+`Systran/faster-whisper-small`), LocalAI (`:8080/v1`, `whisper-1`), OpenAI (`gpt-transcribe`), other server.
+`transcribe.ts`: `transcriptionRequest(p, audio, { language })` (multipart `file` + `model`, `language` ISO 639-1
+except for gpt-transcribe, `response_format=json` for OpenAI-compatible servers, the key only on a direct call),
+`parseTranscription` (`{text}`, verbose `segments`, plain text), `transcribe(p, audio)` routed (`routed('stt', ...)`),
+`transcribeWithFallback` (the provider's `fallbackId` on a `RouteError`). `choose.ts`: `pickEars({ choice, providers,
+recognizer, me })`: the device's choice, else its own recognizer, else (the desktop app, a browser without one) a
+provider placed on it, one placed nowhere, or the first.
 
 `core/context/` builds the packet the hosts talk from:
 ```
@@ -421,7 +459,16 @@ schemas, token, caps). Tests: `actions.test.ts`, `when.test.ts`, `injection.test
 - `mouth.ts`: each reply is cut into sentences; the first is voiced and played as soon as it is ready while the next
   two are voiced behind it (the host's own voice engine, 9 s per sentence, else this device's voice). `ears.ts`: the
   phone's recognizer (`@capgo/capacitor-speech-recognition`, partial results, no popup, per-session events), Web Speech
-  in browsers, else typing (there is no server or own-key speech-to-text). `music.ts`: own player = a 280 ms fade and
+  in browsers, or `RecordedEars` (`recordedEars.ts`) for a speech-to-text provider (`callEars()` picks by the device's
+"listen with", `core/stt/choose.ts`), else typing. `RecordedEars`: the microphone (`mic.ts`: getUserMedia with echo
+cancellation, PCM chunks through a ScriptProcessor, a WebM/Opus or Ogg/Opus MediaRecorder clip where supported),
+voice activity detection (`vad.ts`: 20 ms frame energy against a noise floor that follows the room, onset 120 ms of
+voice in 200 ms, end after 700 ms of quiet, 20 s cap; over a host (`overHost`) stricter, and `onVoice` stops the host
+at once), captions `Listening...` then the words, the clip or a WAV 16 kHz mono cut around the words (`wav.ts`), then
+`transcribe`. Out of reach (`RouteError`, or the device it runs on known offline before anyone talks): the device's own
+recognizer takes over for the call, else typing with the reason (`NoSpeech.note`); a refusal (key, model) at once and
+a slow answer the second time in a row also end in typing. Phones let go of the microphone after each turn; a
+computer keeps it 20 s (it listens while the host speaks). `release()` at the end of the call. `music.ts`: own player = a 280 ms fade and
   pause, then play with a fade-in; any-app mode (Android) = the other app paused through its media controls and
   `audioFocus.hold()` (full transient focus, `NowPlaying.holdForCall`), released and played again only if it was
   playing. `ring.ts`: the ring and pickup click rendered to a WAV on the device. `live.ts`: `liveCall` (one call at a
@@ -580,11 +627,15 @@ devices whose merges kept differing could never ping-pong fast). A device withou
 up) keeps the other triggers. A round asked for while one runs runs again after it, pulling when it was asked to pull
 (the running round may have read the server before the change).
 
-- **The doc** (`sync_docs`, one JSON per account with a rev): hosts, stations, brains, voices, profile, settings,
+- **The doc** (`sync_docs`, one JSON per account with a rev): hosts, stations, brains, voices, speech-to-text
+  providers (`sttProviders`; a push without the list, from an older app, keeps the stored one, and a merge with a
+  remote doc that has no list changes nothing here), profile, settings,
   playlist names, memory cards (`memories`; the server seals them at rest with the secrets key, bound to the account,
   as `memoriesSealed`, and opens them for the owner's GET; a doc from an older app without `memories` keeps them),
   and Your list (`tracker`, sealed the same way as `trackerSealed`, at most 1,500 items). Three-way merge per record (`core/api/merge.ts`): newer `updatedAt` wins, deletions travel as
-  tombstones (`deleted`, 90 days). An untouched starter record (`seed-*`, never saved since seeding or still the
+  tombstones (`deleted`, 90 days). `settings.deviceChoices` merges per device (the entry with the newer `at`), so two
+  devices editing the choices of different devices both stay and a removed choice stays removed. API keys of brains,
+  voices and speech-to-text providers become `secretRef`s (`brain:`, `voice:`, `stt:<id>`) on the server. An untouched starter record (`seed-*`, never saved since seeding or still the
   starter content; a save that changes nothing keeps `updatedAt`) never wins over an edited one.
 - **Joining** (a device's first sync with an account, no base): the account's records, profile and settings win over
   the device's copies (only an untouched starter of the account gives way to an edit made on the device), the
@@ -713,6 +764,20 @@ the same account that the person approved. Same code in both editions (`server/s
   hub's `devices` event, then the refreshed list) every link and try to a device that is not approved any more closes
   on both sides, and a request from one gets ERROR not_sharing and its link closes. An answer that waits 3 min for
   credit (a player that stopped reading and never cancelled) ends with ERROR read_failed, so its slot frees.
+- **Models through a device** (protocol v2, `link/protocol.ts`; HELLO carries `features: ['fetch']` and `models`,
+  an older peer without them is never sent one and the requester says it needs a newer Host-Caster): a `FETCH` asks the device a brain, voice or speech-to-text model runs on to call it, `{ provider:
+  { kind: 'brain'|'voice'|'stt', id }, method, path, headers (content-type, accept), size }` then the request body in
+  BODY frames (up to 25 MB, e.g. a recording), answered with RESP `{ status, headers }`, DATA chunks with credit, END
+  (streamed: long answers and TTS audio flow; CANCEL stops the model call). The requester side is `modelFetch.ts`
+  (`fetchThroughDevice` returns a normal `Response`; `setModelLinks` for `core/ai/route.ts`); the serving side is
+  `gateway.ts` (`ModelGateway`): only approved devices of the account, only a provider in THIS device's synced records
+  with `runsOn` = this device and a local address, only the paths its kind uses (`chat/completions`, `models`, Ollama's
+  `/api/tags`, LM Studio's `/api/v0/models`, `v1/messages`, `audio/speech`, `audio/voices`, `audio/transcriptions`),
+  the URL built from the provider's own base URL (never from the request), the key added here, at most 4 at once per
+  device (busy), answers up to 50 MB, 60 s idle. The desktop app calls the model through its helper (`desktopFetch`,
+  no CORS); phones may serve too; browsers never do. `modelShare.ts`: "Let my other devices use the models on this
+  computer" (kv `models:serve`, on unless turned off; serving needs a provider placed here). Music sharing is not
+  needed: a link can be "models only".
 - **Playing** (`stream.ts`, `receive.ts`, `bridges/`): `resolveTrackUrl` case `remote` checks the device is online
   (or a link is open) and the link opens, then returns a local URL the media element reads with byte ranges: the
   desktop app's `app://host-caster/_remote/<device>/<song>` (`desktop/main/remoteStream.js`, IPC to the page), the

@@ -1,13 +1,19 @@
 // The listener's side of a call: speech to text, one utterance at a time, with live captions and the end of speech
 // found by the recognizer itself. Android/iOS: the phone's own recognizer (no popup, partial results). Browsers: the
-// Web Speech API where it exists (Chrome, Edge, Safari). There is no server or own-key speech-to-text in Host-Caster,
-// so a browser without Web Speech (Firefox), or with no speech service behind it (the desktop app's built-in Chromium
-// ends every try with 'network'), takes typed words in the call instead.
+// Web Speech API where it exists (Chrome, Edge, Safari). A device can listen with a speech-to-text provider instead
+// (Settings, Speech to text: recordedEars.ts); the desktop app, whose Chromium has no speech service behind Web Speech,
+// does by default when the account has one. With neither, the call takes typed words.
 import { SpeechRecognition } from '@capgo/capacitor-speech-recognition';
 import { ensureSpeechPermission, isDesktop, isNative, speechSupport } from '../native';
 import { HostCasterAudio } from '../native/plugin';
 import { hasPlugin, platform } from '../native/platform';
+import { chosenEars, thisDevice } from '../ai/choices';
+import { listSttProviders } from '../db/brains';
+import { getSettings } from '../db/profile';
+import { kvGet } from '../db/kv';
+import { LOCAL_EARS_KEY, pickEars } from '../stt/choose';
 import { MicBlocked, NoSpeech, type Ears, type ListenOptions } from './session';
+import { sttEars } from './sttEars';
 
 interface WebResultEvent {
   results: ArrayLike<ArrayLike<{ transcript: string }>>;
@@ -68,7 +74,7 @@ function webEars(lang: string): Ears {
         rec.onerror = (e) => {
           if (e.error === 'not-allowed' || e.error === 'service-not-allowed') end(() => reject(new MicBlocked('Microphone access was blocked')));
           // no speech service it can reach, no microphone, or not this language: the call goes on by typing
-          else if (e.error === 'network' || e.error === 'audio-capture' || e.error === 'language-not-supported') end(() => reject(new NoSpeech(e.error)));
+          else if (e.error === 'network' || e.error === 'audio-capture' || e.error === 'language-not-supported') end(() => reject(new NoSpeech(String(e.error))));
         };
         rec.onend = () => end(() => (opts.signal.aborted ? reject(new Error('aborted')) : resolve(text)));
         const timer = setTimeout(() => rec.stop(), opts.maxMs);
@@ -168,12 +174,33 @@ export function useEars(ears: Ears | undefined): void {
   override = ears;
 }
 
-/** The best way this device has to hear the listener. */
+/** This device has speech recognition of its own: the phone's recognizer, or the browser's (not the desktop app). */
+export async function hasOwnRecognizer(): Promise<boolean> {
+  if (isNative) return (await speechSupport()) === 'native';
+  // the desktop app: Electron's Chromium has the Web Speech API but no Google speech service behind it
+  if (isDesktop) return false;
+  return Boolean(webCtor());
+}
+
+/** This device's own speech recognition, or none. */
+async function ownEars(language: string): Promise<Ears> {
+  if (!(await hasOwnRecognizer())) return noEars;
+  return isNative ? nativeEars(language) : webEars(language);
+}
+
+/**
+ * The best way this device has to hear the listener: its "listen with" choice (Settings, Speech to text), else its
+ * own recognizer, else (the desktop app, a browser without one) a speech-to-text provider of the account.
+ */
 export async function callEars(lang?: string): Promise<Ears> {
   if (override) return override;
   const language = lang || (typeof navigator !== 'undefined' && navigator.language) || 'en-US';
-  if (isNative) return (await speechSupport()) === 'native' ? nativeEars(language) : noEars;
-  // the desktop app: Electron's Chromium has the Web Speech API but no Google speech service behind it
-  if (isDesktop) return noEars;
-  return webCtor() ? webEars(language) : noEars;
+  const own = await ownEars(language);
+  const [settings, providers] = await Promise.all([getSettings(), listSttProviders()]);
+  const me = thisDevice();
+  // a device not on Your devices keeps its choice to itself
+  const choice = me ? chosenEars(settings.deviceChoices, me) : (await kvGet<string>(LOCAL_EARS_KEY))?.value || undefined;
+  const pick = pickEars({ choice, providers, recognizer: own.kind !== 'none', me });
+  if (pick.kind === 'phone') return own;
+  return sttEars(pick.provider, language, own.kind !== 'none' ? own : undefined);
 }

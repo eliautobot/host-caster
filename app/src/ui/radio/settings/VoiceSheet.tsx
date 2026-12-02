@@ -13,6 +13,9 @@ import { runAction } from '../../actions';
 import { Button, IconButton, Select, Sheet, TextField, toast } from '../../components';
 import { FieldGrid, StatusLine } from '../form';
 import { KeyField, TransportField } from './fields';
+import { RunsOnField, useDefaultRunsOn } from './RunsOn';
+import { DeviceChoices, FallbackField } from './ModelPlace';
+import { placeForSave } from '@/core/ai/place';
 
 type VoiceDraft = Draft<VoiceProvider> & { preset?: string };
 
@@ -26,7 +29,7 @@ const voiceLabel = (v: VoiceOption) => [v.name, v.language, v.premium ? 'Premium
 
 /** Add or edit a speech engine: preset, address, key, model, list voices, play a sample, save. */
 export function VoiceSheet({ open, onClose, provider }: { open: boolean; onClose: () => void; provider?: VoiceProvider }) {
-  const { saveVoice, removeVoice } = useBrains();
+  const { saveVoice, removeVoice, voices: allVoices } = useBrains();
   const hosts = useHosts((s) => s.hosts);
   const [draft, setDraft] = useState<VoiceDraft | undefined>(provider);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
@@ -45,6 +48,7 @@ export function VoiceSheet({ open, onClose, provider }: { open: boolean; onClose
 
   const preset = getVoicePreset(draft?.preset ?? (draft?.kind === 'hostcaster' ? 'hostcaster' : undefined));
   const set = (patch: Partial<VoiceDraft>) => setDraft((d) => (d ? { ...d, ...patch } : d));
+  const placed = useDefaultRunsOn('voice', open, draft, setDraft);
   const included = usePlan((s) => s.status?.includes.voices);
   // online edition: voice servers on the user's own computer or network connect from this device only
   const localOnly = isOnline() && draft?.kind !== 'hostcaster' && PRIVATE_URL.test(draft?.baseUrl ?? '');
@@ -94,7 +98,9 @@ export function VoiceSheet({ open, onClose, provider }: { open: boolean; onClose
       if (draft.kind === 'hostcaster' && !usePlan.getState().status?.includes.voices) throw new Error('Host-Caster Voices come with the Voices, Everything or Premium plan');
       if (draft.kind !== 'elevenlabs' && draft.kind !== 'openai' && draft.kind !== 'hostcaster' && !draft.baseUrl?.trim()) throw new Error('Add the server address');
       const { preset: _p, ...rec } = draft;
-      await saveVoice({ ...(provider ?? {}), ...rec, name: rec.name.trim() || 'Voice', baseUrl: rec.baseUrl?.trim(), ...(localOnly ? { transport: 'device' as const } : {}) });
+      await saveVoice(
+        placeForSave('voice', { ...(provider ?? {}), ...rec, name: rec.name.trim() || 'Voice', baseUrl: rec.baseUrl?.trim(), ...(localOnly ? { transport: 'device' as const } : {}) }),
+      );
       toast.success(`${rec.name} saved`, 'Pick it for a host in the host editor.');
       onClose();
     });
@@ -182,7 +188,17 @@ export function VoiceSheet({ open, onClose, provider }: { open: boolean; onClose
             <KeyField value={draft.apiKey ?? ''} onChange={(apiKey) => set({ apiKey })} keyUrl={preset?.keyUrl} required={preset?.keyRequired} />
             <TextField label="Model" value={draft.model ?? ''} placeholder="tts-1" spellCheck={false} onChange={(model) => set({ model })} />
           </FieldGrid>
-          <TransportField value={draft.transport} onChange={(transport) => set({ transport })} deviceOnly={localOnly} />
+          <RunsOnField
+            kind="voice"
+            draft={draft}
+            onChange={(runsOn) => {
+              placed();
+              set({ runsOn });
+            }}
+          />
+          <FallbackField kind="voice" draft={{ ...draft, id: provider?.id ?? 'draft' }} providers={allVoices} onChange={(fallbackId) => set({ fallbackId })} />
+          {!draft.runsOn?.deviceId && <TransportField value={draft.transport} onChange={(transport) => set({ transport })} deviceOnly={localOnly} />}
+          {provider && <DeviceChoices kind="voice" provider={provider} providers={allVoices} />}
           <div className="aw-modelrow">
             {voices.length ? (
               <Select label="Try a voice" value={voiceId} onChange={setVoiceId} options={voices.slice(0, 300).map((v) => ({ value: v.id, label: voiceLabel(v) }))} />

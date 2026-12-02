@@ -4,6 +4,11 @@
 // (app://host-caster/_remote/...), the Android app's bridge (/_hostcaster_remote_/<token>/...), the service worker
 // (/_hc_remote/... on the web), else a blob of the whole song downloaded first.
 // startLinks(ctx) runs the links once this device has the account key (devices index), stopLinks() at sign-out.
+import { deviceFetch } from '../ai/http';
+import { setThisDevice } from '../ai/choices';
+import { setModelLinks } from '../ai/route';
+import { isDesktop } from '../native/desktop';
+import { isNative } from '../native/platform';
 import { DeviceOfflineError, PlaybackError } from '../player/errors';
 import type { PlayerState, Track } from '../types';
 import type { ArtFetcher } from './catalog';
@@ -16,6 +21,9 @@ import { webrtcConnector } from './link/peer';
 import { BLOB_MAX_BYTES, abortRemoteBlobs, dropRemoteBlobs, fetchArt, handleRangeRequest, remoteSongBlobUrl, setBlobPins } from './receive';
 import { offlineText, remoteDeviceName, setRemoteLookup, unreachableText } from './remoteInfo';
 import { parseRemoteRef } from './remoteTracks';
+import { ModelGateway } from './gateway';
+import { fetchThroughDevice } from './modelFetch';
+import { localProvider, modelShare } from './modelShare';
 import { Server } from './serve';
 import type { DeviceHub, DevicesState } from './types';
 
@@ -29,10 +37,25 @@ export function startLinks(ctx: LinkContext): LinkManager {
   stopLinks();
   const approved = ctx.approved ? (id: string) => ctx.approved!(id) : undefined;
   server = new Server({ sharing: () => ctx.sharing(), song: (id) => ctx.localSong(id), art: (a) => ctx.localArt(a), approved });
-  const links = new LinkManager({ hub: ctx.hub, sharing: () => ctx.sharing(), respond: server.respond, direct: webrtcConnector(), approved });
+  const links = new LinkManager({
+    hub: ctx.hub,
+    sharing: () => ctx.sharing(),
+    respond: server.respond,
+    models: ctx.models ? () => ctx.models!() : undefined,
+    fetchRespond: ctx.fetchRespond,
+    direct: webrtcConnector(),
+    approved,
+  });
   links.start();
   server.onActive((n) => ctx.onStreams?.(n));
   setLinks({ ctx, links });
+  // models on another device of the account, through the links (core/ai/route.ts)
+  setModelLinks({
+    me: () => ctx.hub.me ?? undefined,
+    deviceName: (id) => ctx.deviceName(id),
+    online: (id) => ctx.isOnline(id) || links.hasLink(id),
+    fetch: (deviceId, provider, req, signal) => fetchThroughDevice(links, deviceId, provider, req, signal),
+  });
   setRemoteLookup({ name: (id) => ctx.deviceName(id), available: (id) => ctx.isOnline(id) || links.hasLink(id) });
   const handle = (r: Parameters<typeof handleRangeRequest>[0], s: Parameters<typeof handleRangeRequest>[1], signal: AbortSignal) => handleRangeRequest(r, s, signal);
   bridgeStops = [startDesktopBridge(handle), startAndroidBridge(handle), startSwBridge(handle)].filter((s): s is () => void => Boolean(s));
@@ -40,6 +63,7 @@ export function startLinks(ctx: LinkContext): LinkManager {
 }
 
 export function stopLinks(): void {
+  setModelLinks(undefined);
   for (const stop of bridgeStops) stop();
   bridgeStops = [];
   currentLinks()?.links.stop();
@@ -89,8 +113,41 @@ export function wireLinks(host: LinkHost): () => void {
   let sharing = false;
   let peers = '';
   const away = watchAway(host);
+  // the models that run on this device, for the others (a browser tab never answers)
+  const gateway = new ModelGateway({
+    me: () => host.state.me?.id,
+    enabled: () => modelShare.state.enabled,
+    approved: (id) => approvedIn(host.state, id),
+    provider: localProvider,
+    fetch: (url, init) => deviceFetch(url, init),
+  });
+  gateway.onActive((n) => modelShare.setActive(n));
+  let modelsOn = false;
+  const offModels = modelShare.on(() => {
+    const now = modelShare.serving();
+    if (running && now !== modelsOn) sharingChanged();
+    modelsOn = now;
+  });
+  let online: string | undefined;
   const sync = (s: DevicesState) => {
     const ready = s.phase === 'ready' && Boolean(s.me);
+    // this device's per-device choices of brains, voices and ears apply while it is on Your devices
+    setThisDevice(ready ? s.me!.id : undefined);
+    if (ready) modelShare.start(s.me!.id, isDesktop || isNative);
+    else modelShare.stop();
+    // a device came online or went offline: the models that run on it are checked again (their status on the cards)
+    const nowOnline = s.devices
+      .filter((d) => d.status === 'approved' && d.id !== s.me?.id && d.online)
+      .map((d) => d.id)
+      .sort()
+      .join(',');
+    if (ready && online !== undefined && nowOnline !== online) {
+      const before = new Set(online.split(',').filter(Boolean));
+      const after = new Set(nowOnline.split(',').filter(Boolean));
+      const changed = [...before, ...after].filter((id) => before.has(id) !== after.has(id));
+      if (changed.length) void import('../ai/check').then((m) => changed.forEach((id) => void m.recheckDevice(id)));
+    }
+    online = ready ? nowOnline : undefined;
     if (ready && !running) {
       running = true;
       peers = approvedKey(s);
@@ -103,7 +160,14 @@ export function wireLinks(host: LinkHost): () => void {
         deviceName: (id) => host.deviceName(id),
         isOnline: (id) => host.isOnline(id),
         onStreams: (n) => host.setActiveStreams(n),
+        models: () => modelShare.serving(),
+        fetchRespond: gateway.respond,
       });
+      // once presence has settled: how the models on the other devices are reached from here (Home's banner)
+      const meId = s.me!.id;
+      setTimeout(() => {
+        if (running) void import('../ai/check').then((m) => m.checkPlacedElsewhere(meId)).catch(() => undefined);
+      }, 4000);
       host.setArtFetcher((id, art) => fetchArt(id, art));
     } else if (!ready && running) {
       running = false;
@@ -112,7 +176,8 @@ export function wireLinks(host: LinkHost): () => void {
       host.setActiveStreams(0);
     }
     const now = sharingIn(s);
-    if (running && sharing && !now) sharingChanged();
+    // off: serving links close unless models still need them; on: open links hear it (HELLO again)
+    if (running && sharing !== now) sharingChanged();
     sharing = now;
     // a device was removed or denied (the hub's 'devices' event, then the service's refresh): its links close
     const key = approvedKey(s);
@@ -123,7 +188,9 @@ export function wireLinks(host: LinkHost): () => void {
   const off = host.on('change', sync);
   return () => {
     off();
+    offModels();
     away();
+    modelShare.stop();
     if (running) stopLinks();
     running = false;
   };

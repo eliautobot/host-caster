@@ -14,7 +14,7 @@ import { db } from '../db/db';
 import { kvDelete, kvGet, kvSet } from '../db/kv';
 import { migrateDocBrains } from '../db/noBrain';
 import { desktop } from '../native/desktop';
-import { PROFILE_ID, SETTINGS_ID, type Brain, type Playlist, type Settings, type SyncDoc, type VoiceProvider } from '../types';
+import { PROFILE_ID, SETTINGS_ID, type Brain, type Playlist, type Settings, type SttProvider, type SyncDoc, type VoiceProvider } from '../types';
 import { createEmitter } from '../util/emitter';
 import { api, ApiError, isOffline, request } from './client';
 import { isSyncedTrack } from './itemMerge';
@@ -35,7 +35,7 @@ const NUDGE_DELAY = 400;
 const NUDGE_GAP = 3000;
 
 /** Settings fields that follow the account; the rest (serverUrl) stays on this device. */
-const SYNCED_SETTINGS = ['theme', 'activeStationId', 'connections', 'onboarded', 'createdAt', 'updatedAt'] as const;
+const SYNCED_SETTINGS = ['theme', 'activeStationId', 'connections', 'onboarded', 'deviceChoices', 'createdAt', 'updatedAt'] as const;
 
 /** 'choice': waiting for the person to say whether this device's own data joins the account (`join`) */
 export type SyncStatus = 'off' | 'idle' | 'syncing' | 'offline' | 'error' | 'choice';
@@ -68,7 +68,7 @@ const setState = (patch: Partial<SyncState>) => {
 
 // ---- local doc ------------------------------------------------------------------------------------------------------
 
-const refFor = (kind: 'brain' | 'voice', rec: { id: string; secretRef?: string }) => rec.secretRef || `${kind}:${rec.id}`;
+const refFor = (kind: 'brain' | 'voice' | 'stt', rec: { id: string; secretRef?: string }) => rec.secretRef || `${kind}:${rec.id}`;
 
 function keyHash(value: string): string {
   let h = 2166136261;
@@ -78,11 +78,12 @@ function keyHash(value: string): string {
 
 /** Reads this device's syncable data (keys stripped, secretRefs filled in). */
 export async function readLocalDoc(): Promise<{ doc: SyncDoc; keys: { ref: string; value: string }[] }> {
-  const [hosts, stations, brains, voices, playlists, profile, settings, memories, tracker] = await Promise.all([
+  const [hosts, stations, brains, voices, sttProviders, playlists, profile, settings, memories, tracker] = await Promise.all([
     db.hosts.toArray(),
     db.stations.toArray(),
     db.brains.toArray(),
     db.voices.toArray(),
+    db.sttProviders.toArray(),
     db.playlists.toArray(),
     db.profile.get(PROFILE_ID),
     db.settings.get(SETTINGS_ID),
@@ -90,7 +91,7 @@ export async function readLocalDoc(): Promise<{ doc: SyncDoc; keys: { ref: strin
     db.tracker.toArray(),
   ]);
   const keys: { ref: string; value: string }[] = [];
-  const strip = <T extends Brain | VoiceProvider>(kind: 'brain' | 'voice', rec: T): T => {
+  const strip = <T extends Brain | VoiceProvider | SttProvider>(kind: 'brain' | 'voice' | 'stt', rec: T): T => {
     const { apiKey, ...rest } = rec;
     if (!apiKey) return rest as T;
     const ref = refFor(kind, rec);
@@ -106,6 +107,7 @@ export async function readLocalDoc(): Promise<{ doc: SyncDoc; keys: { ref: strin
       stations,
       brains: brains.filter((b) => b.kind !== 'builtin').map((b) => strip('brain', b)), // the scripted fallback is never stored
       voices: voices.map((v) => strip('voice', v)),
+      sttProviders: sttProviders.map((p) => strip('stt', p)),
       playlists: playlists.map(({ trackIds: _t, ...meta }) => meta),
       memories,
       tracker,
@@ -118,8 +120,8 @@ export async function readLocalDoc(): Promise<{ doc: SyncDoc; keys: { ref: strin
 
 /** Uploads keys that changed since the last upload; server transport keys then leave this device. */
 async function uploadKeys(all: { ref: string; value: string }[], doc: SyncDoc): Promise<void> {
-  // only keys of brains and voices the account holds (never those of records a join leaves out)
-  const refs = new Set([...doc.brains, ...doc.voices].map((r) => r.secretRef).filter(Boolean));
+  // only keys of brains, voices and speech-to-text providers the account holds (never those of records a join leaves out)
+  const refs = new Set([...doc.brains, ...doc.voices, ...(doc.sttProviders ?? [])].map((r) => r.secretRef).filter(Boolean));
   const keys = all.filter((k) => refs.has(k.ref));
   if (!keys.length) return;
   const sent = (await kvGet<Record<string, string>>(KEYS_KEY))?.value ?? {};
@@ -131,9 +133,9 @@ async function uploadKeys(all: { ref: string; value: string }[], doc: SyncDoc): 
   }
   await kvSet(KEYS_KEY, sent);
   // The server holds keys for 'server' transport now; 'device' transport keeps its key (direct calls need it).
-  await db.transaction('rw', [db.brains, db.voices], async () => {
-    for (const table of [db.brains, db.voices] as const) {
-      const kind = table === db.brains ? 'brain' : 'voice';
+  await db.transaction('rw', [db.brains, db.voices, db.sttProviders], async () => {
+    for (const table of [db.brains, db.voices, db.sttProviders] as const) {
+      const kind = table === db.brains ? 'brain' : table === db.voices ? 'voice' : 'stt';
       await (table as typeof db.brains).toCollection().modify((rec: Brain) => {
         if (!rec.apiKey) return;
         rec.secretRef = refFor(kind, rec);
@@ -145,7 +147,7 @@ async function uploadKeys(all: { ref: string; value: string }[], doc: SyncDoc): 
 
 /** Writes the merged doc into IndexedDB, keeping device-only fields (apiKey, trackIds, serverUrl). */
 async function applyLocal(merged: SyncDoc, local: SyncDoc): Promise<void> {
-  const tables = { hosts: db.hosts, stations: db.stations, brains: db.brains, voices: db.voices, playlists: db.playlists, memories: db.memories, tracker: db.tracker };
+  const tables = { hosts: db.hosts, stations: db.stations, brains: db.brains, voices: db.voices, sttProviders: db.sttProviders, playlists: db.playlists, memories: db.memories, tracker: db.tracker };
   await db.transaction('rw', [...Object.values(tables), db.profile, db.settings], async () => {
     for (const c of COLLECTIONS) {
       const table = tables[c] as unknown as typeof db.hosts;
@@ -162,7 +164,7 @@ async function applyLocal(merged: SyncDoc, local: SyncDoc): Promise<void> {
       const rows = changed.map((r) => {
         const prev = existing.get(r.id) as Record<string, unknown> | undefined;
         const row: Record<string, unknown> = { ...r };
-        if (c === 'brains' || c === 'voices') {
+        if (c === 'brains' || c === 'voices' || c === 'sttProviders') {
           if (prev?.apiKey && (prev.secretRef === row.secretRef || !row.secretRef)) row.apiKey = prev.apiKey;
         }
         if (c === 'playlists') row.trackIds = (prev as Playlist | undefined)?.trackIds ?? [];
@@ -414,7 +416,7 @@ export const sync = {
     if (!api.session) return;
     if (state.status === 'off') setState({ status: 'idle' });
     watch ??= liveQuery(async () => {
-      const [h, s, b, v, p, pr, st, m, tr] = await Promise.all([
+      const [h, s, b, v, p, pr, st, m, tr, sp] = await Promise.all([
         db.hosts.toArray(),
         db.stations.toArray(),
         db.brains.toArray(),
@@ -424,9 +426,10 @@ export const sync = {
         db.settings.get(SETTINGS_ID),
         db.memories.toArray(),
         db.tracker.toArray(),
+        db.sttProviders.toArray(),
       ]);
       const ids = (rows: { id: string; updatedAt: number }[]) => rows.map((r) => `${r.id}@${r.updatedAt}`).sort().join(',');
-      return [ids(h), ids(s), ids(b), ids(v), ids(p), ids(m), ids(tr), pr?.updatedAt, st?.updatedAt, b.some((x) => x.apiKey), v.some((x) => x.apiKey)].join('|');
+      return [ids(h), ids(s), ids(b), ids(v), ids(p), ids(m), ids(tr), ids(sp), pr?.updatedAt, st?.updatedAt, b.some((x) => x.apiKey), v.some((x) => x.apiKey), sp.some((x) => x.apiKey)].join('|');
     }).subscribe({
       next: (fp) => {
         if (fp === lastFingerprint) return;

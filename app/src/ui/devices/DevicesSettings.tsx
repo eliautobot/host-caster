@@ -27,6 +27,7 @@ import { serverLibraryAvailable } from '@/core/library';
 import type { AccountDevice, DevicesState } from '@/core/devices/types';
 import { navigate } from '@/state/router';
 import { Badge, Button, Card, IconButton, Sheet, Skeleton, TextField, Toggle, cx, toast } from '../components';
+import { ModelsShare } from '../radio/settings/ModelsShare';
 import { ActionMenu, type MenuItem } from '../library/ActionMenu';
 import { Actions, ConfirmSheet, Hint, SectionCard } from '../screens/settings/account/parts';
 import { ApprovalCheck, canApprove, useApproval } from './approval';
@@ -530,6 +531,7 @@ function ThisDevice({ state, me }: { state: DevicesState; me: AccountDevice }) {
       ) : (
         <Hint icon={MonitorSmartphone}>{servesNote('web')}</Hint>
       )}
+      <ModelsShare />
       <RenameSheet device={renaming ? me : undefined} onClose={() => setRenaming(false)} self />
     </Card>
   );

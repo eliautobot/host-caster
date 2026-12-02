@@ -25,6 +25,7 @@ import type { ScreenProps } from '.';
 import './Home.css';
 import { UsageBanner } from '../online/parts';
 import { FallbackBanner, NoAiLine } from '../radio/fallback';
+import { ModelBanner } from '../radio/ModelBanner';
 import { HomeList } from '../list/HomeList';
 
 /** External links open in the system browser on the phone app. */
@@ -65,6 +66,7 @@ export default function Home(_: ScreenProps) {
     <Page eyebrow={today} title={name ? `${greeting()}, ${name}` : greeting()} tint={station?.color}>
       <UsageBanner />
       <FallbackBanner hosts={onMic} />
+      <ModelBanner hosts={onMic} />
       {station && (
         <section className="aw-hero" style={{ '--c': station.color } as CSSProperties} aria-label="Your station">
           <div className="aw-hero__art">

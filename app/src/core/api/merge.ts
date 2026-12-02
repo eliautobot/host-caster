@@ -2,14 +2,17 @@
 // per collection), local = this device now, remote = the server doc. Newer edits win per record; deletions travel
 // as tombstones ('<collection>:<id>' -> deletedAt) and lose to an edit made after them.
 // A device joining an account (no base) never overwrites the account: see mergeDocs and planJoin.
+import { mergedChoices } from '../ai/choices';
 import { STARTER_HOSTS, STARTER_STATION } from '../db/defaults';
 import type { SyncDoc } from '../types';
 import { contentOf, stableStringify } from '../util/stable';
 
 export { stableStringify };
 
-export const COLLECTIONS = ['hosts', 'stations', 'brains', 'voices', 'playlists', 'memories', 'tracker'] as const;
+export const COLLECTIONS = ['hosts', 'stations', 'brains', 'voices', 'sttProviders', 'playlists', 'memories', 'tracker'] as const;
 export type Collection = (typeof COLLECTIONS)[number];
+/** collections added after the first sync docs: a remote doc without the key says nothing about them */
+const LATER_COLLECTIONS = new Set<Collection>(['sttProviders']);
 
 interface Rec {
   id: string;
@@ -59,7 +62,7 @@ export function isUntouchedSeed(r: Rec): boolean {
 export type JoinMode = 'add' | 'add-new' | 'account';
 
 export function emptyDoc(): SyncDoc {
-  return { hosts: [], stations: [], brains: [], voices: [], playlists: [], memories: [], tracker: [], deleted: {} };
+  return { hosts: [], stations: [], brains: [], voices: [], sttProviders: [], playlists: [], memories: [], tracker: [], deleted: {} };
 }
 
 export function stampsOf(doc: SyncDoc): SyncBase['stamps'] {
@@ -73,7 +76,7 @@ export function localTombstones(base: SyncBase | undefined, local: SyncDoc, now 
   const out: Record<string, number> = {};
   if (!base) return out;
   for (const c of COLLECTIONS) {
-    const ids = new Set((local[c] as Rec[]).map((r) => r.id));
+    const ids = new Set(((local[c] ?? []) as Rec[]).map((r) => r.id));
     for (const id of Object.keys(base.stamps[c] ?? {})) if (!ids.has(id)) out[`${c}:${id}`] = now;
   }
   return out;
@@ -182,7 +185,9 @@ export function mergeDocs(
   const tombs = mergeTombstones(r.deleted, base?.deleted, localTombstones(base, local, now));
   const merged = emptyDoc();
   for (const c of COLLECTIONS) {
-    (merged[c] as Rec[]) = mergeCollection(c, base?.stamps[c], local[c] as Rec[], (r[c] ?? []) as Rec[], tombs, join, accountDeleted);
+    // a doc stored by an older app (through a server that predates the collection) does not know it: nothing changed
+    const theirs = r[c] ?? (remote && LATER_COLLECTIONS.has(c) ? local[c] : undefined);
+    (merged[c] as Rec[]) = mergeCollection(c, base?.stamps[c], (local[c] ?? []) as Rec[], (theirs ?? []) as Rec[], tombs, join, accountDeleted);
   }
   // a record that survived (edited after a delete) clears its tombstone
   for (const c of COLLECTIONS) for (const rec of merged[c] as Rec[]) delete tombs[`${c}:${rec.id}`];
@@ -202,6 +207,8 @@ export function mergeDocs(
       connections: join === 'account' ? { ...rs.connections } : { ...older.connections, ...newest.connections },
       onboarded: Boolean(ls.onboarded || rs.onboarded),
     };
+    // per-device choices: per device the entry changed last (two devices editing different devices both stay)
+    if (ls.deviceChoices || rs.deviceChoices) merged.settings.deviceChoices = join === 'account' ? rs.deviceChoices : mergedChoices(older.deviceChoices, newest.deviceChoices);
   } else merged.settings = ls ?? rs;
   return merged;
 }
@@ -214,6 +221,8 @@ export interface JoinAdds {
   stations: string[];
   brains: number;
   voices: number;
+  /** speech-to-text providers */
+  stt: number;
   playlists: number;
   memories: number;
   tracker: number;
@@ -243,6 +252,7 @@ export function planJoin(local: SyncDoc, remote: SyncDoc | null, songs = 0, now 
     stations: fresh('stations').map(label),
     brains: fresh('brains').length,
     voices: fresh('voices').length,
+    stt: fresh('sttProviders').length,
     playlists: fresh('playlists').length,
     memories: fresh('memories').length,
     tracker: fresh('tracker').length,
@@ -250,7 +260,7 @@ export function planJoin(local: SyncDoc, remote: SyncDoc | null, songs = 0, now 
     songs,
   };
   const any =
-    adds.hosts.length || adds.stations.length || adds.brains || adds.voices || adds.playlists || adds.memories || adds.tracker || adds.profile || songs;
+    adds.hosts.length || adds.stations.length || adds.brains || adds.voices || adds.stt || adds.playlists || adds.memories || adds.tracker || adds.profile || songs;
   return any ? { kind: 'ask', adds } : { kind: 'merge' };
 }
 

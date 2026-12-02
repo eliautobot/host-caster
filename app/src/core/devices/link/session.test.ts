@@ -96,8 +96,8 @@ const joined = (chunks: Uint8Array[]) => {
 describe('link session', () => {
   it('exchanges HELLO and answers a ping', async () => {
     const { player, server } = pair(memoryResponder({}));
-    await expect(player.ready).resolves.toEqual({ v: 1, device: 'B', serves: true });
-    await expect(server.ready).resolves.toEqual({ v: 1, device: 'A', serves: false });
+    await expect(player.ready).resolves.toEqual({ v: 2, device: 'B', serves: true, features: ['fetch'], models: false });
+    await expect(server.ready).resolves.toEqual({ v: 2, device: 'A', serves: false, features: ['fetch'] });
     expect(await player.ping()).toBeGreaterThanOrEqual(0);
   });
 

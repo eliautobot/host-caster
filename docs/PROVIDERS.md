@@ -9,6 +9,7 @@ You set these up in the app:
 
 - **Settings, Brains**: AI models your hosts think with.
 - **Settings, Voices**: speech engines.
+- **Settings, Speech to text**: what hears you when you call the station.
 - **Settings, Music services**: Spotify, YouTube, your Subsonic or Navidrome server, internet radio, other apps.
 - **Settings, Connections**: calendar, email, weather, news and AI apps.
 
@@ -20,6 +21,7 @@ Then open a host (**Hosts**, pick one) and choose its brain and voice. Each host
 2. [Running a model on your own computer](#2-running-a-model-on-your-own-computer)
 3. [This device or Host-Caster server](#3-this-device-or-host-caster-server)
 4. [Voices](#4-voices)
+   - [4a. Speech to text](#4a-speech-to-text)
 5. [AI apps (ChatGPT, Claude and others talk to your hosts)](#5-ai-apps)
 6. [Music sources](#6-music-sources)
 7. [Spotify, step by step](#7-spotify-step-by-step)
@@ -135,6 +137,33 @@ billion parameters are plenty. Three things decide whether the app can reach it:
 The first answer after a model loads can take 30 seconds or more. Host-Caster starts writing a break well before the
 song ends; if it is still not ready, the break is skipped and the music simply goes on.
 
+### Use it from your other devices ("Runs on")
+
+When you add a brain, voice or speech-to-text engine whose address is on your computer or home network (`localhost`,
+`192.168.x.x`, `10.x.x.x`, a `.local` name, a Tailscale address) on a device that is on **Your devices**, it is set to
+**Runs on** that device. Your other devices then use it **through that device**, over the same end-to-end encrypted
+link as your music, also away from home (mobile data, work), as long as Host-Caster is open there. Nothing to open on
+your router, and the model can keep listening on its own machine only (`localhost`): points 1 to 3 above matter only
+for the device it runs on.
+
+- On that computer (or phone): Settings, Your devices, **Let my other devices use the models on this computer**. It
+  is on when a model runs there; "Share my music" is not needed.
+- **Runs on** has a picker: another of your computers or phones, or **Any device can reach it** (a server every device
+  reaches by itself; then each device calls it directly, as before).
+- A model on your home network (not `localhost`) that a device reached by itself in the last 10 minutes is tried
+  directly first; otherwise, and always for `localhost`, the request goes through the device it runs on.
+- **When <device> can't be reached**: another brain, voice or speech-to-text engine that every device uses
+  meanwhile. Without one the hosts read short scripted lines, speak with each device's own voice, and calls use the
+  device's own speech recognition or typing. The card in Settings, Home and the on-air notice say so, with a **Fix**
+  link.
+- **On this device: use it / use another**: a device can use another brain or voice in place of one, always (for
+  example a phone that never uses the computer's model). Set it for any of your devices, from any of them.
+- Made before Runs on existed: the device that reaches the model asks once, "Is this model on this computer?".
+
+The device a model runs on calls only the models your account set to run on it, at their own address, with their own
+key (your other devices never send an address or a key), for your approved devices only. At most 4 requests at once
+per device, up to 25 MB up (a recording) and 50 MB down. See [PRIVACY.md](PRIVACY.md#2a-your-devices).
+
 ## 3. This device or Host-Caster server
 
 Every brain and voice has a **Connect from** switch:
@@ -148,7 +177,12 @@ Every brain and voice has a **Connect from** switch:
 | Limits | web app: CORS and https rules (section 2) | the server must reach the provider; private addresses need `FETCH_ALLOW` |
 
 On Android and iOS, **This device** uses the phone's own network stack: no CORS, plain http on your home network
-works, and a model on your LAN works with no internet at all.
+works, and a model on your LAN works with no internet at all. The desktop app calls providers from the computer too
+(no CORS).
+
+A brain, voice or speech-to-text engine that **Runs on** one of your devices (section 2) is always called from your
+devices (directly, or through the device it runs on), whatever this switch says: your Host-Caster server cannot reach a
+model on your computer's `localhost`. Speech to text has no server route at all: it is always called from the device.
 
 When you are signed in, keys are also saved on your server (encrypted) so they come along to your other devices.
 See [PRIVACY.md](PRIVACY.md).
@@ -174,7 +208,36 @@ offers OpenAI's voice names (most servers accept them). Speed works on every eng
 directions are removed before a line is spoken.
 
 The same **Connect from** switch (section 3) applies to voices. The same network rules apply to local voice
-servers (section 2).
+servers (section 2), and so does **Runs on**: a voice server on your computer speaks for your phone away from home.
+
+## 4a. Speech to text
+
+When you call the station, your words become text one turn at a time. Each device listens with its own speech
+recognition (the phone's recognizer, or the browser's in Chrome, Edge and Safari) or with a **speech-to-text engine**
+you add in **Settings, Speech to text**. The desktop app has no recognition of its own, so it uses an engine when you
+have one (else you type your side of the call). Pick what each device uses under **On this device listen with**, and
+for your other devices below it.
+
+With an engine, the device hears when you start and stop talking (about 0.7 s of quiet ends a turn, 20 s at most;
+tapping the microphone button ends it at once), then sends that recording (WebM/Opus where the device can make it, else WAV 16 kHz mono)
+to the engine and shows your words. On a computer, talking over a host stops them as soon as you start. **Test** in
+the engine's settings records one short sentence and shows what the engine heard.
+
+| Preset | Kind | Default address | Model | Key | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Speaches | OpenAI-compatible | `http://localhost:8000/v1` | `Systran/faster-whisper-small` | none | Free and local ([speaches.ai](https://speaches.ai), faster-whisper). Download the model first: `uvx speaches-cli model download Systran/faster-whisper-small`. For the web app set `ALLOW_ORIGINS`. |
+| LocalAI | OpenAI-compatible | `http://localhost:8080/v1` | `whisper-1` | none | Free and local ([localai.io](https://localai.io), whisper.cpp and other engines). Install a whisper model first. |
+| OpenAI | OpenAI | `https://api.openai.com/v1` | `gpt-transcribe` | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | Accurate in many languages, in the cloud. |
+| Other server | OpenAI-compatible | you type it | `whisper-1` | optional | Any server with `/v1/audio/transcriptions`. |
+
+Every engine gets `POST <address>/audio/transcriptions` as a form with `file` and `model`, and, except
+`gpt-transcribe` (it finds the language itself), `language` (`en` of `en-US`); OpenAI-compatible servers also get
+`response_format=json`. A server that does not speak this API is not supported.
+
+An engine on your computer works for your phone away from home through **Runs on** (section 2): the recording goes
+end-to-end encrypted to the computer, which passes it to the engine on its own `localhost`. When the computer cannot be
+reached, the engine set under **When <device> can't be reached** takes over, else the phone listens with its own
+recognizer (or you type).
 
 ## 5. AI apps
 
