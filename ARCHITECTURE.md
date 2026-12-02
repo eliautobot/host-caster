@@ -901,7 +901,7 @@ on the written file, marker `update-installed.json` in userData, then Windows: t
 temp copy beside it, fsync, mode kept (>= 755), re-hash, rename over `APPIMAGE` (not writable: copy to Downloads,
 `saved`), a shell closes inherited fds, waits for the pid and execs the new file with the same args (no links,
 no --hidden) and a cleaned env; .deb: `xdg-open` (`HOSTCASTER_XDG_OPEN`), `opened`. States to the page:
-downloading/verifying/restarting/saved/opened/failed (`code`, plain `message`); `ui/update/updateNow.ts` turns them
+downloading/verifying/restarting/saved/opened/failed (`code`, plain `message`); `ui/update/updateNowView.ts` turns them
 into the card (Update now, Try again, Download / Download instead, Later; waits while a call is live), `UpdateNow.tsx`
 renders it. At start: `takeMarker` (this version: "Updated to x.y.z" toast once; a pending .deb or Downloads AppImage
 waits up to 14 days; others removed) and `cleanup` of the temp folders (again after 2 min). The data folder is never

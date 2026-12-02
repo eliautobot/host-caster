@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DesktopUpdate, DesktopUpdateInstall } from '@/core/native';
-import { CALL_FIRST, DOWNLOAD_HINT, updateNowView } from './updateNow';
+import { CALL_FIRST, DOWNLOAD_HINT, updateNowView } from './updateNowView';
 
 const MB = 1024 * 1024;
 const update = (over: Partial<DesktopUpdate> = {}): DesktopUpdate => ({

@@ -6,7 +6,7 @@ import { desktop, type DesktopUpdate } from '@/core/native';
 import { installDesktopUpdate, useDesktop } from '@/state/desktop';
 import { useLiveCall } from '@/state/call';
 import { Button, toast } from '../components';
-import { updateNowView, type UpdateNowView } from './updateNow';
+import { updateNowView, type UpdateNowView } from './updateNowView';
 
 /** The card's state for `update`: Update now's progress and whether a call is on. */
 export function useUpdateNowView(update: DesktopUpdate | undefined): UpdateNowView {
