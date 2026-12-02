@@ -234,7 +234,18 @@ async function launch(exe = EXE) {
   const page = await app.firstWindow({ timeout: 60000 });
   await page.waitForLoadState('domcontentloaded');
   // the app opens (and upgrades) its database before its first render (app/src/core/db/db.ts initDb)
-  await page.locator('#root *').first().waitFor({ timeout: 60000 });
+  try {
+    await page.locator('#root *').first().waitFor({ timeout: 60000 });
+  } catch (err) {
+    // say why: what the window shows and the app's own log, so a failure on a CI system can be read without a rerun
+    await shot(page, 'no-render');
+    const text = await page.evaluate(() => document.body?.innerText ?? '').catch(() => '');
+    const userData = await app.evaluate(({ app: a }) => a.getPath('userData')).catch(() => undefined);
+    console.log(`the page did not render: url ${page.url()}, text ${JSON.stringify(text.slice(0, 300))}`);
+    if (userData) console.log(`last app log lines:\n${logLines(userData).slice(-15).join('\n')}`);
+    await app.close().catch(() => undefined);
+    throw err;
+  }
   return { app, page };
 }
 

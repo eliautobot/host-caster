@@ -297,6 +297,9 @@ jobs:
             hdiutil detach "$work/dmg" > /dev/null
           }
           echo "::notice title=Update now::not offered on macOS (the Mac app updates by Download); only the upgrade from the previous release is tested here"
+          # every build is ad-hoc signed with its own identity, so macOS asks (in a window nobody answers on a runner)
+          # before a newer build may read the keychain item an older one made; a mock keychain keeps the test unattended
+          export HC_ARGS="--use-mock-keychain"
           old="$(node e2e/previous-release.mjs mac-dmg "$work/prev")"
           [ -n "$old" ] || exit 0
           export HC_EXE="$apps/Host-Caster.app/Contents/MacOS/Host-Caster" HC_STATE="$work/dmg.json"
