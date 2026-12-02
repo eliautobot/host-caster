@@ -181,7 +181,10 @@ It waits while a call is on (finish the call first). If something goes wrong it 
 **Download** (always there, the only button on macOS and in the Windows zip) opens the Download page in your browser
 with the file for each system and the first-open steps; install it over the old version. The Mac app is ad-hoc signed,
 not signed with an Apple Developer ID: macOS would not let such an app replace itself safely, so it updates by Download
-until it has one. **Later** hides that version for 3 days (a version that is no longer supported says **Not now**).
+until it has one. For the same reason macOS asks for your password once after each update ("Host-Caster wants to use
+your confidential information stored in 'Host-Caster Safe Storage'"): each build has its own ad-hoc identity, and the
+keychain asks before a new one opens the key an older one saved. Choose **Always Allow**; nothing is lost either way.
+**Later** hides that version for 3 days (a version that is no longer supported says **Not now**).
 
 **Your data stays.** Updating never touches the data folder (your library, stations, hosts, music folders, settings,
 sign-in; see below): Update now writes only into a temporary folder that only you can open
