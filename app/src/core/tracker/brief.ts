@@ -21,6 +21,8 @@ export interface ListBrief {
   spoken: string[]
   /** items the hosts ask a yes/no question about ("did you get it done?", "should I tick it off?") */
   asks?: string[]
+  /** each item's words (what, who), in `ids` order: which break line brings it up (core/radio/lineItems.ts) */
+  about?: string[]
 }
 
 export const LIST_RULE =
@@ -151,6 +153,7 @@ export async function listBrief(opts: { now: number; morning?: boolean; callIn?:
     ids: picks.map((p) => p.item.id),
     spoken: picks.map((p) => spokenLine(p.item, p.why, opts.now, tz)),
     asks: picks.filter((p) => p.why === 'overdue' || p.why === 'looks-done').map((p) => p.item.id),
+    about: picks.map((p) => [speakable(p.item.what, 140), p.item.who ? speakable(p.item.who, 40) : ''].filter(Boolean).join(' ')),
   }
 }
 
@@ -170,6 +173,10 @@ export async function lastListAsk(now = Date.now()): Promise<{ itemId: string; a
 }
 export async function clearListAsk(): Promise<void> {
   await kvSet(ASKED_KEY, null)
+}
+/** Undo of a quick answer: the question the hosts asked is open again. */
+export async function restoreListAsk(a: { itemId: string; at: number }): Promise<void> {
+  await kvSet(ASKED_KEY, a)
 }
 
 export async function markListAired(ids: string[], now = Date.now(), asks: string[] = []): Promise<void> {

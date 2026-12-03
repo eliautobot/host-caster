@@ -2,6 +2,7 @@
 // fences, prose around it, or plain "Name: text" lines.
 import { extractJson } from '../ai/json';
 import type { BreakLine, Host } from '../types';
+import { refIds, takeTags } from './lineItems';
 
 const ACTIONS = /laugh|chuckle|giggle|sigh|pause|beat|music|sfx|sound|applause|cheer|smil|grin|clears|whisper|excited|upbeat|warmly|softly|intro|outro|jingle/i;
 
@@ -48,6 +49,9 @@ interface RawLine {
   line?: unknown;
   says?: unknown;
   content?: unknown;
+  /** the YOUR LIST items the line brings up, when the model gives them as a field ("items": ["L1"]) */
+  items?: unknown;
+  tags?: unknown;
 }
 
 function rawLines(value: unknown): RawLine[] | undefined {
@@ -110,20 +114,27 @@ export function lenientLines(raw: string): RawLine[] {
   return out;
 }
 
-/** Parses a whole-break script. Throws when nothing speakable comes out. */
-export function parseScript(raw: string, hosts: Host[], maxLines = 10): BreakLine[] {
+/**
+ * Parses a whole-break script. Throws when nothing speakable comes out. `ids` = the YOUR LIST items in order: a line's
+ * [L1] tags become its `items` (and never reach the voices).
+ */
+export function parseScript(raw: string, hosts: Host[], maxLines = 10, ids: readonly string[] = []): BreakLine[] {
   if (!hosts.length) throw new Error('No hosts');
   const names = hosts.map((h) => h.name);
   const out: BreakLine[] = [];
   let next = 0;
-  const push = (who: string | undefined, text: string) => {
+  const push = (who: string | undefined, text: string, fields: string[] = []) => {
     const host = (who && matchHost(who, hosts)) || hosts[next % hosts.length]!;
-    const clean = cleanLine(text, names);
+    const tags = takeTags(text, ids);
+    const items = [...new Set([...tags.items, ...fields])];
+    const clean = cleanLine(tags.text, names);
     if (!clean || !/[a-z0-9]/i.test(clean)) return;
     // the same host twice in a row: join into one line
     const prev = out[out.length - 1];
-    if (prev && prev.hostId === host.id && hosts.length > 1) prev.text = `${prev.text} ${clean}`;
-    else out.push({ hostId: host.id, text: clean });
+    if (prev && prev.hostId === host.id && hosts.length > 1) {
+      prev.text = `${prev.text} ${clean}`;
+      if (items.length) prev.items = [...new Set([...(prev.items ?? []), ...items])];
+    } else out.push({ hostId: host.id, text: clean, ...(items.length ? { items } : {}) });
     next = hosts.indexOf(host) + 1;
   };
 
@@ -141,7 +152,8 @@ export function parseScript(raw: string, hosts: Host[], maxLines = 10): BreakLin
       }
       const who = [l.host, l.speaker, l.name].find((x) => typeof x === 'string') as string | undefined;
       const text = [l.text, l.line, l.says, l.content].find((x) => typeof x === 'string') as string | undefined;
-      if (text) for (const part of splitDebris(who, text)) push(part.host, part.text);
+      const fields = ids.length ? refIds(l.items ?? l.tags, ids) : [];
+      if (text) splitDebris(who, text).forEach((part, n) => push(part.host, part.text, n ? [] : fields));
     }
   } else {
     // plain text: "Maya: ...", or just paragraphs

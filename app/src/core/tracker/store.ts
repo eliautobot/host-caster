@@ -202,6 +202,21 @@ export function dismiss(id: string, now = Date.now()): Promise<TrackedItem | und
   return updateItem(id, { status: 'dismissed', suggestDone: undefined }, now)
 }
 
+/**
+ * Puts an item back as it was before a change (an undo). Its updatedAt moves on so the undo syncs; how often the hosts
+ * brought it up stays as it is now.
+ */
+export function restoreItem(before: TrackedItem, now = Date.now()): Promise<TrackedItem> {
+  return serial(async () => {
+    const cur = await db.tracker.get(before.id)
+    const next: TrackedItem = { ...before, mentions: cur?.mentions ?? before.mentions, updatedAt: Math.max(now, (cur?.updatedAt ?? 0) + 1) }
+    if (!next.mentions) delete next.mentions
+    await db.tracker.put(next)
+    trackerEvents.emit('change', { item: next })
+    return next
+  })
+}
+
 export function removeItems(ids: string[]): Promise<void> {
   return serial(async () => {
     await db.tracker.bulkDelete(ids)

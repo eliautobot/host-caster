@@ -15,6 +15,7 @@ import { Avatar, AvatarStack, Badge, Button, Card, Chip, EmptyState, IconButton,
 import { Page } from '../layout/Page';
 import { LikedCard, PlaylistCard } from '../library/cards';
 import '../library/library.css';
+import { QuickAnswers } from '../radio/quick/QuickAnswers';
 import { CallButtons } from '../call/CallButtons';
 import { BreakCard } from '../radio/history/BreakCard';
 import { useBreaks } from '../radio/history/useBreaks';
@@ -129,6 +130,7 @@ export default function Home(_: ScreenProps) {
                 “{r.caption}”
               </p>
             )}
+            {onAir && <QuickAnswers variant="home" />}
             <div className="aw-hero__actions">
               {onAir ? (
                 <Button variant="primary" size="lg" icon={AudioLines} onClick={() => navigate('/now-playing')}>

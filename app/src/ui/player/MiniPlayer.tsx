@@ -5,6 +5,7 @@ import { navigate } from '@/state/router';
 import { Artwork, IconButton, StationArt } from '../components';
 import { LibraryDialogs } from '../library/dialogs';
 import { OnAirStrip } from '../radio/OnAirStrip';
+import { QuickChip } from '../radio/quick/QuickChip';
 import { usePlayerErrors } from './hooks';
 import { useArtColor } from './useArtColor';
 import { usePlayerView } from './usePlayerView';
@@ -23,6 +24,7 @@ export function MiniPlayer() {
   return (
     <div className="aw-mini-dock">
       <OnAirStrip variant="mini" />
+      <QuickChip variant="mini" />
       <YouTubeHiddenChip variant="mini" />
       <FocusChip station={v.r.onAir ? v.station : undefined} variant="mini" />
       <div className="aw-mini" style={{ '--c': color } as CSSProperties}>

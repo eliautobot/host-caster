@@ -74,7 +74,8 @@ on-air log), then deletes the old one; `index.html` moves the theme key the same
 - `sttProviders` (schema v4): speech-to-text engines for calls `{ id, name, kind: 'openai'|'openai-compatible',
   baseUrl?, apiKey?, secretRef?, model?, transport: 'device', runsOn?, fallbackId? }`. Synced like voices; always
   called from the device (no server route).
-- `breaks`: on-air log `{ id, stationId, at, lines: [{ hostId, text }], topics: string[], songBefore?, songAfter? }`.
+- `breaks`: on-air log `{ id, stationId, at, lines: [{ hostId, text }], topics: string[], songBefore?, songAfter? }`
+  (the words only: a line's Your list `items` never reach the log).
 - `profile` (single row id `'me'`): `{ name, callMe, about, location?: { name, lat, lon }, units: 'metric'|'imperial',
   lifeEvents: [{ id, title, date: 'YYYY-MM-DD', yearly: boolean, notes? }], notes: [{ id, text, until? }],
   reminders: [{ id, text, at }], interests: string[], avoidTopics: string[] }`.
@@ -193,6 +194,20 @@ Song requests (a call-in "play X", or `request_song` from an AI app via the inbo
 the library (`core/radio/requests.ts`), played next with `player.playNext`, and named once per break (a call-in: in the
 answer; a request that is the next song: only in the intro line); a request that is not in the library is answered
 honestly. Aired breaks live in `breaks` (On-air history screen `#/on-air`).
+Quick answers (which line is about which Your list item; `core/radio/lineItems.ts` pure): every `BreakLine` may carry
+`items` (the Your list ids it brings up) and `asks` (those it asks a yes/no about), ids only, never in the `breaks` log.
+The prompt's YOUR LIST lines are tagged `[L1]`, `[L2]` and `TAG_RULE` asks the writer to end a line that brings an item
+up with its tag; `parseScript` and the turn-by-turn writer take the tags out (`takeTags`; `[L1, L2]`, `(L1)`, an
+`"items": ["L1"]` field) before the voices and the captions ever see them. `prepare.ts` then runs `tagLines`: an item the
+writer tagged keeps the writer's lines; an item it never tagged goes on the lines that say two of its words (or its only
+word; else, loosely, the first line with one telling word: a name, "electric"); the scripted fallback tags its own Your
+list lines. A line that brings up nothing gets nothing. An item in `packet.tracker.asks` is an ask on its lines with a
+question mark (all its lines when none has one). On air, `radio.air` drives `core/tracker/quick.ts` line by line:
+`lineStarted` when a line starts (its cards show), `lineEnded` when it was said (`AirHooks.onLineEnd`; the hide timer
+starts), `breakOver(cut)` at the end (cut = stopped before the last line ended: Next, Stop, a call; its cards leave at
+once); `radio.stop()` clears them too. The quick answers the listener tapped since the last break ride into the next
+break's facts (`packet.listAnswers`, QUICK ANSWERS + `ANSWERS_RULE`: settled, never asked again, a word of thanks at
+most; the scripted fallback thanks them for a ticked-off item) and are told once (`answersTold` when that break aired).
 Station focus ("Playing only" chips; `core/radio/focus.ts` pure, `focusOrder.ts`, `focusStore.ts`): a station can play
 only some artists or albums, per device (like the tuned station, never synced): kv `station:focus:<stationId>` =
 `{ picks: [{ kind: 'artist' | 'album', name, artist? }], scope: 'station' | 'library' }` until it is cleared (several
@@ -443,6 +458,23 @@ confirms, the APP acts (below).
   read-only `my_list` lookup (`agent/tools.ts`); careful items say so.
 - `commands.ts`: the listener's own words, read by code with any brain: "remind me to ... <when>", "add X to Your
   list" (`parseTrackerCommand`, times via `actions/when.ts`), "I sent the quotes" (`matchDone`, asks when two fit).
+- `quick.ts` (quick answers on air, per device, in memory only): `QuickState { cards, undo? }`, a card =
+  `{ itemId, what, kind, set, shownAt, hideAt?, speaking, held, answered? }`, shown for an open item that is not a
+  careful/new-sender warning when its line starts (`lineStarted`), `hideAt` = `HIDE_AFTER_MS` (45 s) after its line
+  ended; `holdCard(id, 'pointer' | 'focus', on)` pauses the timer (at least `AFTER_HOLD_MS` 5 s once let go); at most
+  `MAX_CARDS` 8 (the oldest waiting ones go). Button sets (`setFor`): `ask` Yes · No · Not sure (an item the line asks
+  about), `invite` Going · Snooze · Dismiss, `reply` Replied · Snooze · Not needed (an email to-do that asks for an
+  answer), else `task` Done · Snooze · Dismiss. `quickEvents` ('change').
+- `quickAnswer.ts`: `answerQuick(id, answer)` changes only Your list, nothing outside the app (no mail, no invitation
+  answer, no Google Tasks): Done / Yes / Replied / Going = `markDone(.., 'you')` (Yes also closes the hosts' question,
+  `lastListAsk`); Snooze = `snoozeUntil` (tomorrow 9:00, or nearer the due time when sooner: an hour before a timed item,
+  the morning of a dated one, halfway when that is close); Not sure = 3 h (or sooner by the same rule); No = still open,
+  `suggestDone` cleared, snoozed like Snooze; Dismiss / Not needed = `dismiss`. The card shows its answer
+  (`ANSWERED_MS`), then leaves; the last answer has an Undo for `UNDO_MS` 6 s (`undoQuick`: `restoreItem` puts the
+  item back exactly, with a newer `updatedAt` so it syncs; the question and the card come back). `answerFacts` /
+  `answersTold`: the answers for the next break (3 h at most, 4 at a time). The UI: `ui/radio/quick/` (`QuickAnswers`
+  under the on-air line on Now Playing and Home, 3 cards on a phone and 4 on a desktop with "+N more"; `QuickChip` on
+  the player bar and mini player elsewhere, which also holds the one polite live region).
 
 `core/actions/` the fixed things the hosts can do in other accounts (`types.ts`), proposed by the agent's tools
 (`agent/kit`): level 2 (ask first, their own accounts, server executed): `calendar.add`, `calendar.update`,

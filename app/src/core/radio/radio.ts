@@ -28,6 +28,8 @@ import { maybeNotionRecap, takeNotionWrite } from './notionWrite';
 import { takeActionTurn, type ActionTurn } from '../actions/callin';
 import { addItem } from '../tracker/store';
 import { markListAired } from '../tracker/brief';
+import { answersTold } from '../tracker/quickAnswer';
+import { breakOver as quickBreakOver, clearCards, lineEnded as quickLineEnded, lineStarted as quickLineStarted } from '../tracker/quick';
 import { nextInboxTurn } from '../actions/inbox';
 import type { FollowUp } from '../agent/followup';
 import { callInTurn } from './callinAgent';
@@ -251,6 +253,8 @@ class Radio {
 
   stop(): void {
     this.session++;
+    // off air: no quick answers left on screen
+    clearCards();
     this.away.stop();
     this.offs.forEach((off) => off());
     this.offs = [];
@@ -802,6 +806,8 @@ class Radio {
       this.onAirSegments = b.plan.items.map((i) => i.segment);
       this.onAirBreak = { id: `on-air-${now}`, createdAt: now, updatedAt: now, stationId: b.station.id, at: now, lines: b.lines, topics: planTopicKeys(b.plan), songBefore: b.songBefore, songAfter: b.songAfter };
       let aired: Promise<void> | undefined;
+      // quick answers: a break stopped before its last line was said takes its cards away
+      let saidAll = false;
       try {
         aired = airBreak(b, mode, {
           signal: airing.signal,
@@ -811,6 +817,12 @@ class Radio {
             this.set({ speakingHostId: line.hostId, caption: line.text, lineIndex: i });
             this.emitter.emit('line', line);
             if (i === 0) this.report(line.hostId);
+            if (line.items?.length) void quickLineStarted(line);
+          },
+          onLineEnd: (line: BreakLine, i: number) => {
+            if (session !== this.session) return;
+            quickLineEnded(line);
+            if (i === b.lines.length - 1) saidAll = true;
           },
         });
         await untilAborted(aired, airing.signal);
@@ -825,6 +837,7 @@ class Radio {
       } finally {
         clearTimeout(cap);
         this.onAirBreak = undefined;
+        quickBreakOver(airing.signal.aborted && !saidAll);
         if (session === this.session) {
           const notice = standInNotice(b);
           this.set({ phase: 'music', speakingHostId: undefined, caption: undefined, script: undefined, lineIndex: undefined, ...notice });
@@ -901,14 +914,16 @@ class Radio {
     const brk: Break = await addBreak({
       stationId: station.id,
       at: Date.now(),
-      // a time-only line left out on air (its time was not ready) is not in the log either
-      lines: b.lines.filter((l) => l.text),
+      // a time-only line left out on air (its time was not ready) is not in the log either; the log keeps the words only
+      lines: b.lines.filter((l) => l.text).map((l) => ({ hostId: l.hostId, text: l.text })),
       topics: planTopicKeys(b.plan),
       songBefore: b.songBefore,
       songAfter: b.songAfter,
     });
     await markInboxUsed(b.plan.items.filter((i) => i.segment === 'inbox').map((i) => i.key.slice('inbox:'.length)));
     if (b.packet.tracker?.ids.length) void markListAired(b.packet.tracker.ids, Date.now(), b.packet.tracker.asks).catch(() => undefined);
+    // the quick answers it carried are told
+    if (b.packet.listAnswers?.ids.length) answersTold(b.packet.listAnswers.ids);
     // told on air: never again
     const told = b.plan.items.filter((i) => i.segment === 'headsUp').map((i) => i.key.slice('headsup:'.length));
     if (told.length) {

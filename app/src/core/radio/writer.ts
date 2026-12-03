@@ -6,6 +6,7 @@ import type { Brain, BreakLine, ContextPacket, Host, Station } from '../types';
 import { builtinTurn, writeBuiltinBreak } from './builtin';
 import type { BreakPlan } from './planner';
 import { buildScriptPrompt, buildTurnPrompt, scriptMaxTokens } from './prompt';
+import { takeTags } from './lineItems';
 import { parseScript, parseTurn } from './script';
 
 export interface WriteInput {
@@ -61,6 +62,7 @@ export async function writeBreak(input: WriteInput): Promise<WrittenBreak> {
 
   if (mode === 'script') {
     const brain = brainOf(hosts[0]!, brains);
+    const ids = packet.tracker?.ids ?? [];
     const prompt = buildScriptPrompt(station, hosts, plan, packet);
     const ask = () =>
       generate(
@@ -71,13 +73,13 @@ export async function writeBreak(input: WriteInput): Promise<WrittenBreak> {
     let lines: BreakLine[];
     let raw = await ask();
     try {
-      lines = parseScript(raw, hosts, plan.lines + 2);
+      lines = parseScript(raw, hosts, plan.lines + 2, ids);
     } catch (err) {
       // small local models now and then answer with nothing usable (an empty object, a lone brace): ask once more
       if (signal?.aborted || !/did not write any lines/.test(String(err))) throw err;
       console.warn('[hostcaster] unreadable script, asking the brain again:', raw.slice(0, 160));
       raw = await ask();
-      lines = parseScript(raw, hosts, plan.lines + 2);
+      lines = parseScript(raw, hosts, plan.lines + 2, ids);
     }
     return { mode, lines: ensureIntro(lines, plan, packet) };
   }
@@ -89,6 +91,7 @@ export async function writeBreak(input: WriteInput): Promise<WrittenBreak> {
     const brain = brainOf(speaker, brains);
     try {
       let text: string;
+      let items: string[] = [];
       if (isFallback(brain)) text = builtinTurn(station, hosts, speaker, plan, packet, turn, { rand: input.rand });
       else {
         const p = buildTurnPrompt(station, hosts, speaker, plan, packet, transcript, turn);
@@ -97,9 +100,12 @@ export async function writeBreak(input: WriteInput): Promise<WrittenBreak> {
           { system: p.system, messages: [{ role: 'user', content: p.user }], maxTokens: 220 },
           { signal, timeoutMs: input.timeoutMs },
         );
-        text = parseTurn(raw, speaker, hosts, transcript.map((l) => l.text));
+        // its [L1] tags say which YOUR LIST items it brings up (never spoken)
+        const tags = takeTags(raw, packet.tracker?.ids);
+        items = tags.items;
+        text = parseTurn(tags.text, speaker, hosts, transcript.map((l) => l.text));
       }
-      transcript.push({ hostId: speaker.id, text });
+      transcript.push({ hostId: speaker.id, text, ...(items.length ? { items } : {}) });
     } catch (err) {
       // a host dropped out mid-break: air what we have (two or more lines), else give up on this break
       if (transcript.length >= 2 && !signal?.aborted) break;

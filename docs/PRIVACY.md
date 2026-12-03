@@ -201,7 +201,8 @@ When a host writes a break, the brain you picked for that host gets one request 
 - when you ask the hosts to add something to Notion (on a call or from an AI app), your words, so the station's
   brain can tell what to add (one to-do or one note, nothing else);
 - the one or two items from Your list a break brings up (what, when, where it came from; never links, email
-  addresses or codes), and, when you ask the hosts to do something (section 12), your words with the titles of your
+  addresses or codes) and the quick answers you tapped since the last break (an item's words and, say, that you
+  tapped Done), and, when you ask the hosts to do something (section 12), your words with the titles of your
   open invitations and Google tasks, so the brain can tell which one you mean;
 - the last few breaks, so the hosts do not repeat themselves;
 - your words when you call in;
@@ -400,6 +401,11 @@ Calendar and Google Tasks for you. Two rules hold everywhere:
   email addresses and codes are never read on air.
 - **How the hosts bring it up:** one item a break (two in the morning rundown), at most 4 an hour, the same item not
   again for hours. Mail that suggests something is done ("thanks for the quotes") only makes the hosts ask.
+- **Quick answers:** while a host talks about an item, a card with buttons (Done, Snooze, Dismiss; Yes, No, Not sure
+  for a question; Replied, Going, Not needed) lets you answer with one tap. A tap only changes Your list on your
+  device (and syncs like any change to it): it never replies to an email, answers an invitation or changes Google
+  Tasks. Which cards are up and what you tapped are kept in memory only, so the next break knows; nothing new is
+  stored.
 - **Where it is kept:** on your device. Signed in, it syncs with your synced document; the server keeps it
   **encrypted at rest** like the memory cards (section 3). It is in the backup file you export. Deleting your account
   deletes the server's copy.

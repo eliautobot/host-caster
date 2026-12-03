@@ -12,6 +12,7 @@ import { linesAroundAction } from '../actions/echo';
 import { trackFromPacket } from '../tracker/sync';
 import { chatNoteForAir } from '../call/onair';
 import { listBrief } from '../tracker/brief';
+import { answerFacts } from '../tracker/quickAnswer';
 import { memoryBrief, quieterNow } from '../memory/brief';
 import { memoryFromInbox } from '../memory';
 import { dossiersForPacket, inboxForBreak, markBreakPreparing, researchDesk } from '../agent/research';
@@ -25,6 +26,7 @@ import { stationHost } from './notionWrite';
 import type { SongRequest } from './requests';
 import type { FocusTurn } from './focusLines';
 import { writeBreak, writeMode, type WriteMode, type WrittenBreak } from './writer';
+import { tagLines } from './lineItems';
 import { noteVoiceMs, planAirTime, type RelativeTime, type TimeLine } from './airtime';
 
 export interface PreparedBreak {
@@ -207,6 +209,9 @@ async function prepareWith(input: PrepareInput, t0: number, hosts: Host[], brain
   try {
     if (plan.kind !== 'headsup' && (await getSettings()).connections.tracker?.enabled !== false) {
       packet.tracker = await listBrief({ now: airAt, morning: !!plan.rundown && new Date(airAt).getHours() < 12, callIn: input.kind === 'callin' });
+      // what the listener answered on the cards since: the hosts never ask again, and may say a word about it
+      const answers = answerFacts(airAt);
+      if (answers.lines.length) packet.listAnswers = answers;
     }
   } catch {
     // Your list is optional: a break never waits on it
@@ -237,6 +242,8 @@ async function prepareWith(input: PrepareInput, t0: number, hosts: Host[], brain
   // the action's exact words (the read-back, the done line) are code's, said last by the lead host
   // (the model's lines never say it again, ask it again, or claim what has not happened: core/actions/echo.ts)
   if (plan.action?.line && hosts[0]) written = { ...written, lines: [...linesAroundAction(written.lines, plan.action), { hostId: hosts[0].id, text: plan.action.line }] };
+  // which line brings up which Your list item: the writer's tags, else the item's words (quick answers)
+  written = { ...written, lines: tagLines(written.lines, packet.tracker) };
   const writeMs = Date.now() - tw;
   input.onStage?.('voicing');
   const byId = new Map(hosts.map((h) => [h.id, h]));

@@ -9,6 +9,8 @@ import { memoryFact, memoryTask } from '../memory/commands';
 import { actionFact, actionTask } from '../actions/callin';
 import { MEMORY_RULE, memorySheet } from '../memory/brief';
 import { LIST_RULE, listSheet } from '../tracker/brief';
+import { ANSWERS_HEAD, ANSWERS_RULE } from '../tracker/quickAnswer';
+import { TAG_RULE, taggedListLines } from './lineItems';
 import { DAY_SEGMENTS, factFor, noteKey, requestIsNext, type BreakPlan } from './planner';
 import { focusFact, focusTurnFact } from './focusLines';
 import { emailSpoken, eventSpoken, fitsPartOfDay, PART_OF_DAY_WORDS, weatherSpoken, whenSpoken } from './speakable';
@@ -62,6 +64,8 @@ const RULES = (packet: ContextPacket, words: number, plan?: BreakPlan) =>
       : '',
     packet.memory?.facts.length || packet.memory?.recently.length ? MEMORY_RULE : '',
     packet.tracker?.lines.length ? LIST_RULE : '',
+    packet.tracker?.lines.length ? TAG_RULE : '',
+    packet.listAnswers?.lines.length ? ANSWERS_RULE : '',
     'Say numbers the way a person would, in words.',
     plan?.items.some((i) => i.segment === 'time')
       ? `Never say the clock time yourself: only the last line says it, written exactly as ${TIME_SLOT} (the real time is put in on air). Times of events and reminders from FACTS are fine.`
@@ -204,7 +208,9 @@ export function factsSheet(plan: BreakPlan, packet: ContextPacket, station: Stat
     focusFact(packet),
     ...topicFacts(plan, packet, now),
     memorySheet(packet.memory),
-    listSheet(packet.tracker),
+    // tagged [L1], [L2]: the writer marks the lines that bring an item up (quick answers show while they are said)
+    packet.tracker?.lines.length ? listSheet({ ...packet.tracker, lines: taggedListLines(packet.tracker) }) : '',
+    packet.listAnswers?.lines.length ? `${ANSWERS_HEAD}\n${packet.listAnswers.lines.join('\n')}` : '',
   ];
   return lines.filter(Boolean).join('\n');
 }

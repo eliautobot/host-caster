@@ -13,6 +13,7 @@ import { Queue } from '../player/Queue';
 import { useArtColor, useArtworkUrl } from '../player/useArtColor';
 import { usePlayerView } from '../player/usePlayerView';
 import { OnAirStrip } from '../radio/OnAirStrip';
+import { QuickAnswers } from '../radio/quick/QuickAnswers';
 import { YouTubeHiddenChip } from '../player/YouTubeHiddenChip';
 import { FocusChip } from '../radio/focus/FocusChips';
 import { ServiceVideoSlot } from './services/ServiceVideoSlot';
@@ -109,6 +110,7 @@ export default function NowPlaying({ query }: ScreenProps) {
           <Scrubber variant="sheet" />
           <Transport size="lg" />
           <OnAirStrip variant="sheet" />
+          <QuickAnswers variant="sheet" />
           <YouTubeHiddenChip variant="sheet" />
           <FocusChip station={v.r.onAir ? v.station : undefined} variant="sheet" />
           {desktop && (

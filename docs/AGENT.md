@@ -153,6 +153,13 @@ once more after 9 s (remote brains; a local model is never cut short). The on-ai
 follow-up ITEMS, heads-ups with their notes); its answer rides into the break only when it used a tool or was asked
 something, else the break reacts to the call as always.
 
+Quick answers (ARCHITECTURE.md, Quick answers): a break's writer tags each line that brings up a YOUR LIST item
+(`[L1]` at its end, taken out before it is spoken), so the item's card shows while that line is said. What the listener
+taps (Done, Snooze, Yes, ...) changes only Your list; the next break's FACTS carry it as QUICK ANSWERS ("Pay the
+electric bill": they tapped Done. It is ticked off.) with the rule that they are settled: never ask about them again,
+a word of thanks at most. The live call and the call-in agent read Your list as it is now, so an answered item is
+already done, snoozed or gone there.
+
 Models without native tool calls use the JSON way (`{"tool": .., "args": ..}` / `{"done": ..}`, `agent/loop.ts`)
 with the same tools, writes included. The server takes up to 64 tools a request (64 KB together, `ai/wire.js`); an
 older server's "too many tools" sends that one turn the JSON way without changing the brain's remembered mode.

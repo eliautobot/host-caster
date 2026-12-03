@@ -375,6 +375,10 @@ export interface Dossier {
 export interface BreakLine {
   hostId: string;
   text: string;
+  /** the Your list items this line brings up (ids only; core/radio/lineItems.ts): quick answers show while it is said */
+  items?: string[];
+  /** of those, the ones this line asks the listener a yes/no question about ("did you get it done?") */
+  asks?: string[];
 }
 
 export interface Break extends BaseRecord {
@@ -804,7 +808,9 @@ export interface ContextPacket {
   /** what the hosts remember about the listener, picked for this break (core/memory/brief.ts) */
   memory?: MemoryBrief;
   /** Your list items this break may bring up (core/tracker/brief.ts) */
-  tracker?: { lines: string[]; ids: string[]; spoken: string[]; asks?: string[] };
+  tracker?: { lines: string[]; ids: string[]; spoken: string[]; asks?: string[]; about?: string[] };
+  /** quick answers the listener tapped since the last break (core/tracker/quickAnswer.ts): settled, never asked again */
+  listAnswers?: { lines: string[]; ids: string[]; spoken: string[] };
 }
 
 export interface MemoryBrief {

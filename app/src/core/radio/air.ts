@@ -22,6 +22,8 @@ export type AirMode = 'hold' | 'over' | 'anyapp';
 
 export interface AirHooks {
   onLine(line: BreakLine, index: number): void;
+  /** the line was said (quick answers start their hide timer here) */
+  onLineEnd?(line: BreakLine, index: number): void;
   signal?: AbortSignal;
   /** play the station ident first */
   chime?: boolean;
@@ -207,6 +209,7 @@ export async function airBreak(b: PreparedBreak, mode: AirMode, hooks: AirHooks)
       if (signal?.aborted) return;
       hooks.onLine(line, i);
       await playWithActivity(clip, host?.language, mode);
+      hooks.onLineEnd?.(line, i);
       if (i < lines.length - 1) await sleep(lines[i + 1]!.hostId === line.hostId ? 150 : 260, signal);
     }
     // let the last word ring out before the music comes back up (a music service such as YouTube takes longer than

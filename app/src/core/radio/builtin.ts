@@ -49,6 +49,8 @@ export function fill(template: string, vars: Vars): string {
 interface Beat {
   text: string;
   kind: 'opening' | 'callin' | 'outro' | 'topic' | 'intro' | 'filler';
+  /** the Your list items it brings up (its line gets them: quick answers) */
+  items?: string[];
 }
 
 class Composer {
@@ -203,7 +205,12 @@ export function writeBuiltinBreak(
   if (plan.notion) beats.push({ kind: 'callin', text: notionSpoken(plan.notion, (bank, vars) => c.pick(bank, vars), plan.kind) });
   if (plan.memory) beats.push({ kind: 'callin', text: memorySpoken(plan.memory) });
   // Your list: a reminder, a follow-up or what is due (the scripted fallback says it plainly)
-  for (const text of packet.tracker?.spoken ?? []) beats.push({ kind: 'callin', text });
+  // a quick answer on screen: a word of thanks (once)
+  if (packet.listAnswers?.spoken[0]) beats.push({ kind: 'callin', text: packet.listAnswers.spoken[0] });
+  (packet.tracker?.spoken ?? []).forEach((text, n) => {
+    const id = packet.tracker?.ids[n];
+    beats.push({ kind: 'callin', text, ...(id ? { items: [id] } : {}) });
+  });
   if (plan.request) {
     const r = plan.request;
     const from = plan.requestFrom === 'app' ? B.REQUEST_APP_LEAD : B.REQUEST_LEAD;
@@ -256,11 +263,12 @@ export function joinLines(a: string, b: string): string {
 }
 
 function assign(c: Composer, beats: Beat[], hosts: Host[], target: number, part: PartOfDay): BreakLine[] {
-  const lines: { host: Host; text: string }[] = [];
+  const lines: { host: Host; text: string; items?: string[] }[] = [];
+  const both = (a: { items?: string[] }, b: { items?: string[] }) => (a.items || b.items ? { items: [...new Set([...(a.items ?? []), ...(b.items ?? [])])] } : {});
   let turn = 0;
   for (const beat of beats) {
     const host = hosts[turn % hosts.length]!;
-    lines.push({ host, text: beat.text });
+    lines.push({ host, text: beat.text, ...(beat.items ? { items: beat.items } : {}) });
     turn++;
   }
   // too few lines: the other host reacts after a topic (or the lead adds a station ID)
@@ -280,12 +288,12 @@ function assign(c: Composer, beats: Beat[], hosts: Host[], target: number, part:
     const i = Math.max(0, lines.length - 3);
     const a = lines[i]!;
     const b = lines[i + 1]!;
-    lines.splice(i, 2, { host: a.host, text: joinLines(a.text, b.text) });
+    lines.splice(i, 2, { host: a.host, text: joinLines(a.text, b.text), ...both(a, b) });
   }
   // fix host order after inserts: no host twice in a row when there are several
   for (let i = 1; i < lines.length && hosts.length > 1; i++) {
     if (lines[i]!.host.id === lines[i - 1]!.host.id) {
-      lines[i - 1]!.text = `${lines[i - 1]!.text} ${lines[i]!.text}`;
+      lines[i - 1] = { ...lines[i - 1]!, text: `${lines[i - 1]!.text} ${lines[i]!.text}`, ...both(lines[i - 1]!, lines[i]!) };
       lines.splice(i, 1);
       i--;
     }
@@ -298,7 +306,7 @@ function assign(c: Composer, beats: Beat[], hosts: Host[], target: number, part:
     const cp = phrases[Math.floor(c.chance(0.5) ? 0 : phrases.length - 1)]!.replace(/[.!?]*$/, '');
     first.text = `${cp}! ${first.text}`;
   }
-  return lines.map((l) => ({ hostId: l.host.id, text: l.text.replace(/\s+/g, ' ').trim() }));
+  return lines.map((l) => ({ hostId: l.host.id, text: l.text.replace(/\s+/g, ' ').trim(), ...(l.items?.length ? { items: l.items } : {}) }));
 }
 
 /** One scripted line for a host with no AI brain in a turn-by-turn break (next to an AI host). */

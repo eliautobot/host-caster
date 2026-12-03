@@ -7,6 +7,7 @@ import { Artwork, IconButton, StationArt, cx } from '../components';
 import { LibraryDialogs } from '../library/dialogs';
 import { DropOverlay } from '../library/importUi';
 import { OnAirStrip } from '../radio/OnAirStrip';
+import { QuickChip } from '../radio/quick/QuickChip';
 import { AddToPlaylistButton } from './AddToPlaylistButton';
 import { Scrubber, Transport, VolumeControl } from './controls';
 import { usePlayerErrors, usePlayerShortcuts } from './hooks';
@@ -77,6 +78,7 @@ export function PlayerBar() {
 
       <div className="aw-playerbar__side">
         <OnAirStrip variant="bar" className="aw-playerbar__onair" />
+        <QuickChip variant="bar" />
         <YouTubeHiddenChip variant="bar" />
         <FocusChip station={v.r.onAir ? v.station : undefined} variant="bar" />
         <IconButton

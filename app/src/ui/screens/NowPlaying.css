@@ -255,6 +255,36 @@
   .aw-np .aw-onair--sheet {
     margin-top: calc(var(--space-2) * -1);
   }
+
+  /* quick answers up (a host brings up something on Your list): the cover shrinks smoothly to make room under the
+     host card, and when several are up they scroll in their own space; the cover grows back when they leave */
+  .aw-np__player {
+    min-height: 0;
+  }
+
+  .aw-np__art {
+    transition:
+      width 420ms var(--ease),
+      min-width 420ms var(--ease);
+  }
+
+  .aw-np__player:has(.aw-qa--sheet) .aw-np__art {
+    width: min(100%, calc(100dvh - 700px), 420px);
+    min-width: 120px;
+  }
+
+  .aw-np .aw-qa--sheet {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+@media (max-width: 899px) and (prefers-reduced-motion: reduce) {
+  .aw-np__art {
+    transition: none;
+  }
 }
 
 /* desktop: player left, queue right */
