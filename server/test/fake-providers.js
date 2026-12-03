@@ -150,7 +150,9 @@ export async function startFakeProviders(t) {
                 { id: 'e2', status: 'cancelled', summary: 'Gone', start: { dateTime: new Date(now + 3600e3).toISOString() } },
                 { id: 'e3', summary: 'Declined', start: { dateTime: new Date(now + 3600e3).toISOString() }, attendees: [{ self: true, responseStatus: 'declined' }] },
               ]
-            : [{ id: 'f1', summary: 'Birthday', start: { date: new Date(now + 86400e3).toISOString().slice(0, 10) }, end: { date: new Date(now + 2 * 86400e3).toISOString().slice(0, 10) } }];
+            : // all day the day after tomorrow: its midnight is always more than a day away, so it sorts after the
+              // Dentist (3 h away) at any hour (tomorrow's date started within 3 h after 21:00 UTC and the order flipped)
+              [{ id: 'f1', summary: 'Birthday', start: { date: new Date(now + 2 * 86400e3).toISOString().slice(0, 10) }, end: { date: new Date(now + 3 * 86400e3).toISOString().slice(0, 10) } }];
         return json(res, 200, { items });
       }
       // the heads-up watch: where the mailbox is now, and what arrived since (m1 a promotion, m2 important)
