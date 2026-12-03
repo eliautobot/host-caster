@@ -797,6 +797,8 @@ export interface ContextPacket {
   headsUps?: HeadsUp[];
   /** the listener hid the YouTube video (phone and desktop apps): YouTube songs wait until it shows again */
   youtubeHidden?: boolean;
+  /** the station plays only an artist or album on this device (core/radio/focus.ts), asked for by the listener */
+  focus?: { words: string; names: string[]; scope: 'station' | 'library'; at: number };
   /** answers to questions from the listener's AI app, by inbox item id */
   inboxAnswers?: Record<string, { answer: string; found: boolean }>;
   /** what the hosts remember about the listener, picked for this break (core/memory/brief.ts) */

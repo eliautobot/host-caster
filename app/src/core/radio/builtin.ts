@@ -8,6 +8,7 @@ import { FUN_FACTS } from './facts';
 import { notionSpoken } from './notionAsk';
 import { memorySpoken } from '../memory/commands';
 import { factFor, noteKey, requestIsNext, type BreakPlan } from './planner';
+import { focusTurnLine } from './focusLines';
 import { emailSpoken, eventSpoken, greetingFor, PART_OF_DAY_WORDS, fitsPartOfDay, whenSpoken } from './speakable';
 import { TIME_SLOT } from './airtime';
 import { scriptedSay } from '../agent/changes';
@@ -196,7 +197,9 @@ export function writeBuiltinBreak(
     // a question about something the hosts said: the answer, from the items' own fields and dossiers
     const listener = packet.listener.callMe || packet.listener.name.split(' ')[0] || '';
     beats.push({ kind: 'callin', text: listener ? c.pick(B.CALLIN_OPEN, { listener }) : c.pick(B.CALLIN_OPEN_ANON, {}) }, { kind: 'callin', text: plan.followUp.answer });
-  } else if (plan.callIn) beats.push(...callInBeats(c, plan.request || plan.notion || plan.memory || plan.action ? '' : plan.callIn, packet, now));
+  } else if (plan.callIn) beats.push(...callInBeats(c, plan.request || plan.focus || plan.notion || plan.memory || plan.action ? '' : plan.callIn, packet, now));
+  // only an artist or album, everything again, the whole library offered: the host's own words for it
+  if (plan.focus) beats.push({ kind: 'callin', text: `${plan.focus.from === 'app' ? `${c.pick(B.REQUEST_APP_LEAD, {})} ` : ''}${focusTurnLine(plan.focus)}` });
   if (plan.notion) beats.push({ kind: 'callin', text: notionSpoken(plan.notion, (bank, vars) => c.pick(bank, vars), plan.kind) });
   if (plan.memory) beats.push({ kind: 'callin', text: memorySpoken(plan.memory) });
   // Your list: a reminder, a follow-up or what is due (the scripted fallback says it plainly)

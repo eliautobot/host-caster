@@ -7,12 +7,14 @@ import { Artwork, IconButton, StationArt, Tabs, cx } from '../components';
 import { useIsDesktop } from '../hooks/useMediaQuery';
 import { usePlayContext } from '../library/play';
 import { TrackMenuButton } from '../library/TrackMenu';
+import { AddToPlaylistButton } from '../player/AddToPlaylistButton';
 import { Scrubber, Transport, VolumeControl } from '../player/controls';
 import { Queue } from '../player/Queue';
 import { useArtColor, useArtworkUrl } from '../player/useArtColor';
 import { usePlayerView } from '../player/usePlayerView';
 import { OnAirStrip } from '../radio/OnAirStrip';
 import { YouTubeHiddenChip } from '../player/YouTubeHiddenChip';
+import { FocusChip } from '../radio/focus/FocusChips';
 import { ServiceVideoSlot } from './services/ServiceVideoSlot';
 import { OnDevice } from '../devices/OnDevice';
 import type { ScreenProps } from '.';
@@ -101,12 +103,14 @@ export default function NowPlaying({ query }: ScreenProps) {
                 onClick={() => void runAction(() => toggleLike(t))}
               />
             )}
+            <AddToPlaylistButton track={t} size="lg" className="aw-np__addto" />
           </div>
 
           <Scrubber variant="sheet" />
           <Transport size="lg" />
           <OnAirStrip variant="sheet" />
           <YouTubeHiddenChip variant="sheet" />
+          <FocusChip station={v.r.onAir ? v.station : undefined} variant="sheet" />
           {desktop && (
             <div className="aw-np__extras">
               <VolumeControl width={200} />

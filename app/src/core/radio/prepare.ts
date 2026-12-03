@@ -23,6 +23,7 @@ import { planBreak, type BreakKind, type BreakPlan } from './planner';
 import type { NotionWrite } from './notionAsk';
 import { stationHost } from './notionWrite';
 import type { SongRequest } from './requests';
+import type { FocusTurn } from './focusLines';
 import { writeBreak, writeMode, type WriteMode, type WrittenBreak } from './writer';
 import { noteVoiceMs, planAirTime, type RelativeTime, type TimeLine } from './airtime';
 
@@ -65,6 +66,8 @@ export interface PrepareInput {
   signal?: AbortSignal;
   /** a song request (call-in or AI app) already queued next, or not found */
   request?: SongRequest;
+  /** only an artist or album, everything again, the whole library offered (call-in or AI app): already done */
+  focus?: FocusTurn;
   /** a Notion ask (call-in or AI app) already sent: the break confirms it */
   notion?: NotionWrite;
   /** a break on air right now and not in the log yet (talk over the intro): counts as the latest break */
@@ -190,7 +193,7 @@ async function prepareWith(input: PrepareInput, t0: number, hosts: Host[], brain
   // a call-in question about something on air: looked up now (about 20 s at most)
   const followUp =
     input.answer ??
-    (input.kind === 'callin' && input.callIn && !input.request && !input.notion && !input.action
+    (input.kind === 'callin' && input.callIn && !input.request && !input.focus && !input.notion && !input.action
       ? await answerFollowUp({ said: input.callIn, packet, hosts, brains, settings: await getSettings(), deadline: Date.now() + FOLLOW_UP_MS, signal, onLookup: input.onLookup }).catch((err) => {
           if (signal?.aborted) throw err;
           return undefined;
@@ -198,7 +201,7 @@ async function prepareWith(input: PrepareInput, t0: number, hosts: Host[], brain
       : undefined);
   // what the hosts remember: the patterns steer the plan, then the cards and the journal for its topics
   packet.memory = { facts: [], recently: [], ids: [], quieter: await quieterNow(airAt).catch(() => []) };
-  const plan = planBreak(station, packet, packet.recentBreaks, { kind: input.kind, callIn: input.callIn, hostCount: hosts.length, request: input.request, notion: input.notion, followUp, memory: input.memory, action: input.action, now: airAt });
+  const plan = planBreak(station, packet, packet.recentBreaks, { kind: input.kind, callIn: input.callIn, hostCount: hosts.length, request: input.request, focus: input.focus, notion: input.notion, followUp, memory: input.memory, action: input.action, now: airAt });
   packet.memory = await memoryBrief(packet, { keys: plan.items.map((i) => i.key), callIn: input.callIn, opening: plan.kind === 'opening', now: airAt }).catch(() => packet.memory);
   // Your list: a reminder whose time came, a follow-up, something due soon, the morning rundown (bounded per hour)
   try {

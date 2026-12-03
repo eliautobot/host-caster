@@ -16,6 +16,11 @@
   min-width: 0;
 }
 
+.aw-playerbar__addto {
+  flex: none;
+  margin-left: calc(var(--space-2) * -1);
+}
+
 .aw-playerbar__art {
   flex: none;
   border-radius: 10px;

@@ -11,6 +11,8 @@ import { feedsReachable, getCalendar, getEmail, getInbox, getNews } from './sour
 import { getNotionNotes } from './notion';
 import { getWeather } from './weather';
 import { videoHidden } from '../services/youtube/videoWindow';
+import { canFocus, focusPacket } from '../radio/focus';
+import { getFocusRecord } from '../radio/focusStore';
 
 /**
  * Breaks the planner remembers: enough for its item cooldowns (a headline rests 12 hours, a mail 6) to hold over a
@@ -68,6 +70,9 @@ export async function buildContext(station: Station, songs: ContextSongs = {}, o
   const reminders = seg.reminders ? dueReminders(profile.reminders, nowMs) : [];
   // something important that just changed (calendar or mail) and was not told yet: it opens the break
   const headsUps = (await pendingHeadsUps().catch(() => [])).filter((h) => (h.mailId ? seg.email : seg.calendar));
+  // only an artist or album, as the listener asked (on this device): the hosts may mention it now and then
+  const focused = canFocus(station) ? await getFocusRecord(station.id) : undefined;
+  const focus = focused ? focusPacket(focused.focus, focused.at) : undefined;
 
   return {
     now: {
@@ -98,5 +103,6 @@ export async function buildContext(station: Station, songs: ContextSongs = {}, o
     recentBreaks,
     ...(headsUps.length ? { headsUps } : {}),
     ...(videoHidden() ? { youtubeHidden: true } : {}),
+    ...(focus ? { focus } : {}),
   };
 }

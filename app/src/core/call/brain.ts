@@ -28,6 +28,8 @@ import { hostCard, songLabel } from '../radio/prompt';
 import { notionFact, notionSpoken, notionTask, type NotionWrite } from '../radio/notionAsk';
 import { stationBrain, takeNotionWrite } from '../radio/notionWrite';
 import { isMood, isSongRequest, offlineAnswer, requestQuery, type SongRequest } from '../radio/requests';
+import { focusTurnFact, focusTurnLine, type FocusTurn } from '../radio/focusLines';
+import { takeFocusTurn } from '../radio/focusTake';
 import { listBrief, listSheet, LIST_RULE } from '../tracker/brief';
 import { speakable } from '../tracker/safety';
 import { loadBrains, loadLineup } from '../radio/prepare';
@@ -44,6 +46,8 @@ export interface CallHooks {
   nowPlaying?: () => TrackSummary | undefined;
   /** the radio's queue for the play_song tool (songs play next; after a call: right after it) */
   music?: MusicHooks;
+  /** only an artist or album, everything again, a yes to the whole library (default: core/radio/focusTake.ts) */
+  focus?: (said: string) => Promise<FocusTurn | undefined>;
 }
 
 export interface HostsBrain extends CallBrain {
@@ -176,6 +180,7 @@ interface Done {
   exact?: string;
   action?: ActionTurn;
   memory?: MemoryChange;
+  focus?: FocusTurn;
 }
 
 /** Builds the hosts' side of a call (voice) or chat (text) for the station. */
@@ -224,6 +229,15 @@ export async function hostsBrain(station: Station, mode: CallMode, hooks: CallHo
       void noteGotIt(said);
     }
     void noteSaid(said, 'call');
+    // only an artist or album, everything again, a yes to the whole library: done by code (with or without an AI)
+    const focus = await (hooks.focus ?? ((s: string) => takeFocusTurn(s, station)))(said).catch(() => undefined);
+    if (focus) {
+      d.focus = focus;
+      d.facts.push(focusTurnFact(focus));
+      d.tasks.push('Answer about the music as WHAT JUST HAPPENED says, in a few words.');
+      d.scripted.push(focusTurnLine(focus));
+      return d;
+    }
     // with an AI brain the agent decides what to do with its tools; the patterns below are the scripted fallback's
     if (answerBrain) return d;
     const memory = await takeMemoryCommand(said, 'call').catch(() => undefined);
@@ -334,7 +348,8 @@ export async function hostsBrain(station: Station, mode: CallMode, hooks: CallHo
       said,
       heard,
       ctx: toolCtx,
-      music: hooks.music,
+      // the music was already decided by code this turn (only an artist or album): no song on top of it
+      music: d.focus ? undefined : hooks.music,
       maxSteps: 4,
       maxCalls: 5,
       deadline,
@@ -400,6 +415,7 @@ export async function hostsBrain(station: Station, mode: CallMode, hooks: CallHo
         ...(action?.kind === 'asked' && action.action ? { actionId: action.action.id } : {}),
         ...(notice ? { notice } : {}),
         ...(remembered ? { remembered } : {}),
+        ...(d.focus?.did === 'offered' ? { offer: { id: d.focus.offerId, what: d.focus.pick.kind === 'album' ? `the album ${d.focus.pick.name}` : d.focus.pick.name } } : {}),
       };
     },
   };

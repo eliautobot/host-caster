@@ -1,0 +1,97 @@
+/* "Add to a playlist" picker (PlaylistPicker.tsx); rows share .aw-pick from library.css */
+
+/* stays at the top while the list scrolls (the sheet body has a small top padding, covered here) */
+.aw-picker__search {
+  position: sticky;
+  top: calc(-1 * var(--space-2));
+  z-index: 1;
+  margin: calc(-1 * var(--space-2)) 0 var(--space-2);
+  padding: var(--space-2) 0;
+  background: var(--surface-2);
+}
+
+.aw-pick:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.aw-pick[aria-busy='true'] {
+  opacity: 0.7;
+}
+
+.aw-pick--locked {
+  cursor: default;
+}
+
+.aw-pick--locked > :not(.aw-pickbox) {
+  opacity: 0.55;
+}
+
+@media (hover: hover) {
+  .aw-pick--locked:hover {
+    background: none;
+  }
+}
+
+/* the check box on the right: empty ring, filled with a check (in), or a dash (some of the songs) */
+.aw-pickbox {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 2px solid var(--line-strong);
+  border-radius: 50%;
+  color: var(--accent-ink);
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+
+.aw-pickbox svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 3;
+}
+
+.aw-pickbox--in,
+.aw-pickbox--some {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.aw-pick--locked .aw-pickbox {
+  opacity: 0.45;
+}
+
+.aw-pick--locked .aw-pickbox--in,
+.aw-pick--locked .aw-pickbox--some {
+  border-color: var(--text-3);
+  background: var(--text-3);
+  color: var(--surface);
+}
+
+.aw-picker__new {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 60px;
+  padding: 8px;
+}
+
+.aw-picker__name {
+  flex: 1;
+  min-width: 0;
+}
+
+.aw-picker__section {
+  margin: var(--space-3) 8px var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text-2);
+}
+
+.aw-picker__none {
+  padding: var(--space-3) 8px;
+  color: var(--text-2);
+}

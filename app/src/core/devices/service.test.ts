@@ -214,7 +214,11 @@ describe('DevicesService', () => {
     expect(server.rows.find((r) => r.id === aId)!.catalog!.count).toBe(2);
     expect(a.svc.state.sharedSongs).toBe(2);
     // the sealed catalog says nothing readable
-    expect(server.rows.find((r) => r.id === aId)!.catalog!.sealed).not.toMatch(/Song|Ada|Blue|mp3/);
+    // (only base64 characters, so no title, artist or file name can show; plain 3-letter words like 'Ada' turn up in
+    // random base64 now and then, so the check looks for what base64 never holds: spaces, quotes, dots)
+    const sealed = server.rows.find((r) => r.id === aId)!.catalog!.sealed;
+    expect(sealed).toMatch(/^[A-Za-z0-9+/_=-]+$/);
+    expect(sealed).not.toMatch(/Song \d|"artist"|"album"|\.mp3/);
 
     const b = device(server, 'u1', { platform: 'web' });
     await b.svc.start();

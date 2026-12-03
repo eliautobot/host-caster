@@ -14,10 +14,13 @@ import { planTopicKeys, shouldBreakAfter, type BreakKind } from './planner';
 import { skippedNotice, standInNotice } from './notice';
 import { deviceStandIn, loadLineup, prepareBreak, warmUpBrains, type PreparedBreak } from './prepare';
 import { speak } from '../voice/voice';
-import { extendQueue, stationQueue } from './queue';
+import { playOrder, stationQueue, type StationQueue } from './queue';
+import { clearFocus, onFocusChange } from './focusStore';
+import type { FocusTurn } from './focusLines';
+import { takeFocusTurn } from './focusTake';
 import { StationDevices } from './devicesBack';
 import { DeviceOfflineError } from '../player/errors';
-import { isMood, isSongRequest, nextInboxRequest, queueRequest, queueTrack, requestQuery, type SongRequest } from './requests';
+import { isMood, isSongRequest, nextInboxAsk, queueRequest, queueTrack, requestQuery, type InboxAsk, type SongRequest } from './requests';
 import type { MusicHooks } from '../agent/kit/types';
 import type { NotionWrite } from './notionAsk';
 import { learnFromWords, memoryOnPlay, noteBreak, noteGotIt, noteHeadsUp, noteRequested, noteSaid, startMemory, takeMemoryCommand, type MemoryChange } from '../memory';
@@ -103,6 +106,8 @@ class Radio {
   private refreshing?: Promise<void>;
   private refreshAgain = false;
   private airing?: AbortController;
+  /** an AI app's request set the focus while a break is being written: that break says so (no rewrite of it) */
+  private focusInPrep = false;
 
   get state(): RadioState {
     return this._state;
@@ -183,7 +188,8 @@ class Radio {
       if (now?.playing) void this.onAnyAppTrack(now);
       return;
     }
-    const queue = q.live ? q.tracks : extendQueue(q.tracks, station.shuffle);
+    this.focusEnded(station, q);
+    const queue = playOrder(q, station.shuffle);
     await player.load(queue, 0);
     await player.play();
   }
@@ -215,7 +221,9 @@ class Radio {
     const q = await stationQueue(station);
     if (session !== this.session || q.live || q.anyApp || !q.tracks.length) return;
     this.away.built(q);
-    const queue = extendQueue(q.tracks, station.shuffle);
+    this.focusEnded(station, q);
+    const current = player.state.track?.id;
+    const queue = playOrder(q, station.shuffle, { after: current });
     if (this.away.halted) {
       // it stopped only because a device went offline, while on air: it starts again by itself
       this.away.halted = false;
@@ -223,9 +231,22 @@ class Radio {
       if (session === this.session) await player.play();
       return;
     }
-    const current = player.state.track?.id;
     player.clearUpcoming();
-    await player.addToQueue(queue.filter((t) => t.id !== current));
+    // a focus's order already goes on after the song on now (a one-song album plays again after it)
+    await player.addToQueue(q.focus ? (queue[0]?.id === current ? queue.slice(1) : queue) : queue.filter((t) => t.id !== current));
+  }
+
+  /** The focus changed: what plays next is built again, and a break already written for the old next song is rewritten. */
+  private async refocus(): Promise<void> {
+    const session = this.session;
+    const quiet = this.focusInPrep;
+    await this.refreshQueue().catch(() => undefined);
+    if (session === this.session && !quiet) this.rewritePending();
+  }
+
+  /** The station's focus (only an artist or album) has no songs left: it ends, and the station plays everything. */
+  private focusEnded(station: Station, q: StationQueue) {
+    if (q.focusEnded) void clearFocus(station.id, 'ended').catch(() => undefined);
   }
 
   stop(): void {
@@ -293,10 +314,12 @@ class Radio {
       this.later(() => {
         if (!settled && !hold && session === this.session) hold = this.sayHoldLine(station).catch(() => undefined);
       }, HOLD_LINE_AFTER_MS);
+    // only an artist or album, everything again, a yes to the whole library: done by code first (focusTake.ts)
+    const focus = prompt?.trim() ? await takeFocusTurn(said, station).catch(() => undefined) : undefined;
     // with an AI brain, one agent turn does what they asked with the hosts' tools and writes the answer (agent/kit)
-    const turn = prompt?.trim() ? await callInTurn(station, said, { music: this.musicHooks(), onLookup }).catch(() => undefined) : undefined;
+    const turn = prompt?.trim() && !focus ? await callInTurn(station, said, { music: this.musicHooks(), onLookup }).catch(() => undefined) : undefined;
     let { memory, request, notion, action } = turn ?? {};
-    if (!turn && prompt?.trim()) {
+    if (!turn && !focus && prompt?.trim()) {
       // the scripted fallback's plain command reader: "remember that ...", "play ...", a Notion note, Your list
       memory = await takeMemoryCommand(said, 'call').catch(() => undefined);
       request = memory ? undefined : await this.takeRequest(said);
@@ -308,7 +331,7 @@ class Radio {
       // Your list ("remind me to ...", "I sent the quotes") and a yes or no to what the hosts asked before
       action = !memory && !request && !notion ? await takeActionTurn({ said, origin: 'call-in' }).catch(() => undefined) : undefined;
     }
-    const ready = await this.prepare(station, 'callin', said, new AbortController(), under, undefined, undefined, request, undefined, notion, onLookup, memory, action, turn?.answer);
+    const ready = await this.prepare(station, 'callin', said, new AbortController(), under, undefined, undefined, request, undefined, notion, onLookup, memory, action, turn?.answer, focus);
     settled = true;
     // anything else worth remembering: learned while the answer airs (never in the way of it)
     if (prompt?.trim() && !memory) void learnFromWords(said, 'call', { stationId: station.id });
@@ -405,6 +428,8 @@ class Radio {
       player.on('error', (err) => live() && err instanceof DeviceOfflineError && this.away.offline(player.state.track)),
       player.on('trackend', () => live() && this.away.ended()),
       player.on('state', (st) => live() && this.away.state(st.status)),
+      // only an artist or album (focusStore.ts): what plays next is built again, the song on now plays on
+      onFocusChange((c) => live() && c.why !== 'ended' && c.stationId === this.station?.id && void this.refocus()),
     );
   }
 
@@ -459,8 +484,9 @@ class Radio {
     const left = s0.track?.id === track.id ? (s0.durationMs || track.durationMs) - s0.positionMs : track.durationMs;
     const deadline = left > 0 ? Date.now() + left : undefined;
     entry.promise = (async () => {
-      // a song an AI app asked for (request_song over MCP) is queued next and announced in this break
-      const request = await this.beforeBreak(this.inboxRequest(), controller.signal);
+      // a song an AI app asked for (request_song over MCP) is queued next and announced in this break (or only an
+      // artist or album: Up next is built again before this break names the next song)
+      const ask = await this.beforeBreak(this.inboxRequest(), controller.signal);
       // an AI app asked the hosts to do something (the agent, or the plain reader without AI): Your list or Notion now,
       // anything in another account asked in this break (only the listener's yes runs it)
       const inbox = await this.beforeBreak(nextInboxTurn(station), controller.signal);
@@ -470,7 +496,7 @@ class Radio {
       // songs that cannot play here (checked ahead by the player) leave the queue before the host names one
       await player.aheadReady(4000);
       const q = player.state;
-      return this.prepare(station, kind, undefined, controller, track, this.nextTrack(), q.queue.slice(q.index + 1, q.index + 4), request, deadline, notion, undefined, undefined, action);
+      return this.prepare(station, kind, undefined, controller, track, this.nextTrack(), q.queue.slice(q.index + 1, q.index + 4), ask?.request, deadline, notion, undefined, undefined, action, undefined, ask?.focus);
     })().then((b) => {
       entry.done = true;
       entry.ready = b;
@@ -680,19 +706,34 @@ class Radio {
   /** After a request is queued: noted, and a break already written for the old next song is written again. */
   private queued(request: SongRequest): SongRequest {
     if (request.found) void noteRequested(request.found);
+    if (request.found) this.rewritePending();
+    return request;
+  }
+
+  /** A break already written for the song on now would introduce the old next song: it is written again. */
+  private rewritePending() {
     const cur = this.current;
-    if (request.found && cur && this.pending?.trackId === cur.id) {
+    if (cur && this.pending?.trackId === cur.id) {
       this.pending.controller.abort();
       this.pending = undefined;
       this.startPrep(cur);
     }
-    return request;
   }
 
-  /** The oldest song request from an AI app (MCP inbox), queued next. */
-  private async inboxRequest(): Promise<SongRequest | undefined> {
+  /** The oldest song request from an AI app (MCP inbox): a song queued next, or only an artist or album (focusTake.ts). */
+  private async inboxRequest(): Promise<InboxAsk | undefined> {
     if (this.anyAppMode || this.live || player.state.live) return undefined;
-    return nextInboxRequest(this.current?.id);
+    const station = this.station;
+    this.focusInPrep = true;
+    let ask: InboxAsk | undefined;
+    try {
+      ask = await nextInboxAsk(this.current?.id, (text) => takeFocusTurn(text, station, { from: 'app', intent: true }));
+    } finally {
+      this.focusInPrep = false;
+    }
+    // the focus changed: what plays next is built before the break names it
+    if (ask?.focus) await this.refreshQueue().catch(() => undefined);
+    return ask;
   }
 
   // ------------------------------------------------------------------------------------------------ prepare / air
@@ -712,6 +753,7 @@ class Radio {
     memory?: MemoryChange,
     action?: ActionTurn,
     answer?: FollowUp,
+    focus?: FocusTurn,
   ): Promise<PreparedBreak | undefined> {
     const session = this.session;
     const showPrep = kind === 'callin';
@@ -724,7 +766,7 @@ class Radio {
     try {
       // the race: a break is never left waiting on work that ignores the stop (it is retried with the next song)
       const b = await untilAborted(
-        prepareBreak({ station, kind, callIn, songBefore, songAfter, upcoming, request, notion, deadline, signal: controller.signal, onAir: this.onAirBreak, onLookup, memory, action, answer }),
+        prepareBreak({ station, kind, callIn, songBefore, songAfter, upcoming, request, notion, deadline, signal: controller.signal, onAir: this.onAirBreak, onLookup, memory, action, answer, focus }),
         controller.signal,
       );
       if (session === this.session && kind !== 'callin') this.notePrep(b.tookMs);

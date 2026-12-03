@@ -36,6 +36,21 @@ export {
   updatePlaylist,
   type PlaylistImportResult,
 } from './playlists';
+export {
+  PICK_SEARCH_FROM,
+  addSongsToPlaylist,
+  createPlaylistWith,
+  pickAction,
+  pickList,
+  pickState,
+  playlistLockedReason,
+  removeSongsFromPlaylist,
+  restoreToPlaylist,
+  type PickList,
+  type PickRow,
+  type PickState,
+  type Removed,
+} from './playlistPick';
 export { addStream, addStreams, normalizeStreamUrl } from './streams';
 export { deleteTracks, setLiked, storageUsage, toggleLike, type StorageUsage } from './tracks';
 export {

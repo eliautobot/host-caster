@@ -8,6 +8,7 @@ import { useActiveStation } from '@/state/stations';
 import { useTracker } from '@/state/tracker';
 import { useIsDesktop } from '../hooks/useMediaQuery';
 import { ActionCard } from '../actions/ActionCard';
+import { FocusOfferCard } from '../radio/focus/FocusOfferCard';
 import { Avatar, AvatarStack, Chip, IconButton, Link, Sheet, TextArea, Toggle, cx } from '../components';
 import { ReportBreakSheet, type ReportTarget } from '../radio/ReportBreakSheet';
 import { lineup } from '../screens/parts/StationCard';
@@ -98,6 +99,7 @@ function Thread({ messages }: { messages: ChatMessage[] }) {
                 </span>
               )}
               {card && <NewCard key={card.id} action={card} />}
+              {m.offer && !m.pending && <FocusOfferCard offer={m.offer} className="aw-chat__action" />}
             </div>
           </div>
         );

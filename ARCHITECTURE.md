@@ -59,7 +59,10 @@ on-air log), then deletes the old one; `index.html` moves the theme key the same
 - `playlists`: `{ id, name, description?, trackIds: string[], coverId?, source: 'local'|'spotify'|'youtube'|'m3u'|
   'subsonic', remoteKey? }`. `trackIds` may hold ids with no track here (a file added on another device keeps its
   place); lists skip them and the playlist says "N songs on another device". `remoteKey` (`'youtube:LL'`): imported
-  from a service, so another device's import fills this playlist instead of making a second one.
+  from a service, so another device's import fills this playlist instead of making a second one. The "Add to a
+  playlist" picker (beside the like heart and in the song menu; core/library/playlistPick.ts) adds songs to and takes
+  them out of `local` and `m3u` playlists only: `spotify`, `youtube` and `subsonic` ones are filled again by their next
+  import, and a locked one (`nameSealed`) is only shown, greyed out with the reason.
 - `hosts`: see Host below. `stations`: see Station below.
 - `brains`: AI provider connections `{ id, name, kind, preset?, baseUrl?, apiKey?, model, temperature?, transport,
   runsOn?, fallbackId? }`. `runsOn` (a model on a computer or home network, `core/ai/place.ts`): `{ deviceId }` = the
@@ -190,6 +193,42 @@ Song requests (a call-in "play X", or `request_song` from an AI app via the inbo
 the library (`core/radio/requests.ts`), played next with `player.playNext`, and named once per break (a call-in: in the
 answer; a request that is the next song: only in the intro line); a request that is not in the library is answered
 honestly. Aired breaks live in `breaks` (On-air history screen `#/on-air`).
+Station focus ("Playing only" chips; `core/radio/focus.ts` pure, `focusOrder.ts`, `focusStore.ts`): a station can play
+only some artists or albums, per device (like the tuned station, never synced): kv `station:focus:<stationId>` =
+`{ picks: [{ kind: 'artist' | 'album', name, artist? }], scope: 'station' | 'library' }` until it is cleared (several
+picks = any of them). An artist matches the track artist, the part before "feat.", featured artists (also "(feat. X)"
+in the title) and the album artist; an album its name and album artist ("Various artists" or none = any). `stationQueue`
+reads the focus and keeps only the station's own songs that match (scope `library`: the whole library's, with the same
+rules for other devices and songs that cannot play); none left (removed, device offline) = everything, with
+`focusEnded`: the radio clears it and the UI says so once. `playOrder` puts them in order (`focusOrder`): each album pick
+is a stream in album order (disc, track number, else the order added) and repeats until cleared; all artist picks
+together are one stream, shuffled per the station (reshuffled each time round, never the same song twice at the seam),
+else in the station's order. Mixed picks take turns, one song each, in the order they were picked (an album keeps its
+own order between the turns, so every pick is heard within a few songs); a song in an album pick plays only as part of
+that album. A change (`onFocusChange`) rebuilds Up next on air: the song on now plays on, its stream goes on after it the
+first time round (an album continues where it is, then starts over from its first song), and a break already written
+for the old next song is written again. Breaks keep their schedule. Streams and any-music-app stations have no focus
+(`canFocus`; the UI hides it). The break context gets `packet.focus` and the FACTS line "PLAYING ONLY ... the listener
+asked for it" (`focusLines.ts`): the hosts may mention it when it was set after the last break or none of the last
+three breaks named it, else "no need to bring it up". UI: the station's Up next (`ui/radio/focus/`): a search "Play
+only an artist or album" over the station's own songs (`focusSuggestions`: Artists / Albums with song counts and
+covers; an album also by its artist), the chip row "Playing only: [..x] Play everything" ("From your library:" for
+scope library), and a small chip on the player bar, mini player, Now Playing and the station on Home.
+Music requests about the focus (`focusAsk.ts` pure, `focusTake.ts`): calls and Message the hosts (`call/brain.ts`
+`act`, with or without an AI), call-ins (`radio.talkNow`) and AI apps' `request_song` (`requests.nextInboxAsk`) first
+go through `takeFocusTurn`; one song (undefined) goes on as a song request. Reading the words: "play everything (again)",
+"back to the whole station", "stop playing only" clear it; "album"/"record"/"lp" -> album; "artist", "band", "some X",
+"songs by X", "only X" -> artist (an album when only an album has that name); "just play X" -> an artist or album by
+that name, else the song; otherwise an exact name (title -> song, artist -> artist, album -> album), else the best match
+by words (a name inside the request: "rumours by fleetwood mac" is the album, "dreams by fleetwood mac" the song).
+"also"/"add"/"too" adds a pick, anything else replaces the focus. The station's own songs are searched first; not there
+but in the library: the hosts offer the whole library (`makeOffer`, 15 minutes) and the listener's next turn answers it
+(a plain yes sets the focus with scope `library`; no or anything else ends it) or the chat's Yes/No card
+(`TurnReply.offer` -> `ChatMessage.offer`, `hostChat.answerOffer`); only on an offline device: where it is; nowhere: an
+artist or album ask says so (today's not-found words). What happened rides on `plan.focus` / the call's facts
+(`FocusTurn`: set, cleared, everything, offered, accepted, declined, missing, offline) with the host's own line for the
+scripted fallback ("Rumours it is, on repeat until you say otherwise."); with an AI the turn gets the facts and
+`play_song` is off for it (code already decided the music). A call-in that code handled skips the agent turn.
 Notion asks (`core/radio/notionAsk.ts` pure, `notionWrite.ts` effects): a call-in, or an AI-app note/segment in the
 inbox, that asks to add something ("add oat milk to my list") is read by the station's brain into one checked action
 (`add_todo` / `add_note` / `none`, made of the listener's own words) or by the offline reader, sent to

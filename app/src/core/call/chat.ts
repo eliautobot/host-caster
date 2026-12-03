@@ -7,7 +7,10 @@ import { radio } from '../radio';
 import { summarize } from '../context/context';
 import { createEmitter } from '../util/emitter';
 import { hostsBrain, type HostsBrain } from './brain';
-import type { CallLine } from './session';
+import { focusTurnLine } from '../radio/focusLines';
+import { onFocusOffer } from '../radio/focusStore';
+import { answerFocusOffer } from '../radio/focusTake';
+import type { CallLine, FocusOfferView } from './session';
 
 export interface ChatMessage {
   id: number;
@@ -23,6 +26,8 @@ export interface ChatMessage {
   notice?: string;
   /** what the hosts now remember ("remember that ...") */
   remembered?: string;
+  /** the hosts offered the whole library for an artist or album: Yes/No buttons under the message */
+  offer?: FocusOfferView;
 }
 
 export interface ChatState {
@@ -53,6 +58,11 @@ class HostChat {
   private brain?: { station: string; at: number; p: Promise<HostsBrain> };
   private loaded?: Promise<void>;
   private controller?: AbortController;
+
+  constructor() {
+    // the hosts' offer of the whole library ended another way (the next message, a newer offer, 15 minutes)
+    onFocusOffer((e) => e.outcome && this.offerEnded(e.outcome.id, e.outcome.is));
+  }
 
   get state(): ChatState {
     return this._state;
@@ -154,7 +164,7 @@ class HostChat {
         if (i === 0) this.patch(msg.id, { hostId: l.hostId });
         await this.reveal(msg.id, l.text, controller.signal);
         const last = i === lines.length - 1;
-        this.patch(msg.id, { text: l.text, pending: false, ...(last && reply.actionId ? { actionId: reply.actionId } : {}), ...(last && reply.notice ? { notice: reply.notice } : {}), ...(last && reply.remembered ? { remembered: reply.remembered } : {}) });
+        this.patch(msg.id, { text: l.text, pending: false, ...(last && reply.actionId ? { actionId: reply.actionId } : {}), ...(last && reply.offer ? { offer: reply.offer } : {}), ...(last && reply.notice ? { notice: reply.notice } : {}), ...(last && reply.remembered ? { remembered: reply.remembered } : {}) });
         if (!this._state.open) this.set({ unread: this._state.unread + 1 });
       }
     } catch (err) {
@@ -164,6 +174,21 @@ class HostChat {
       if (this.controller === controller) this.set({ busy: false, lookingUp: false });
       this.save();
     }
+  }
+
+  /** The Yes/No buttons under the hosts' offer of the whole library: the host answers in the thread. */
+  async answerOffer(id: string, yes: boolean): Promise<void> {
+    const msg = this._state.messages.find((m) => m.offer?.id === id);
+    if (!msg?.offer || msg.offer.answer) return;
+    const turn = await answerFocusOffer(id, yes).catch(() => undefined);
+    this.offerEnded(id, turn ? (yes ? 'yes' : 'no') : 'gone');
+    if (turn) this.add({ who: 'host', hostId: msg.hostId, text: focusTurnLine(turn) });
+    this.save();
+  }
+
+  private offerEnded(id: string, answer: 'yes' | 'no' | 'gone') {
+    const msg = this._state.messages.find((m) => m.offer?.id === id);
+    if (msg?.offer && !msg.offer.answer) this.patch(msg.id, { offer: { ...msg.offer, answer } });
   }
 
   /** The answer comes in a few words at a time, starting at once. */

@@ -10,6 +10,7 @@ import { Artwork, Button, EmptyState, IconButton, cx } from '../components';
 import { NowBars } from '../library/TrackList';
 import { usePlayContext } from '../library/play';
 import { useReorder } from '../library/useReorder';
+import { StationFocusPanel } from '../radio/focus/StationFocusPanel';
 import './player.css';
 
 const MAX_ROWS = 200;
@@ -39,6 +40,8 @@ export const Queue = memo(function Queue() {
         </div>
         <NowBars playing={p.status === 'playing'} />
       </div>
+
+      <StationFocusPanel />
 
       <div className="aw-queue__head">
         <p className="aw-queue__label">{from ? `Up next from ${from}` : 'Up next'}</p>

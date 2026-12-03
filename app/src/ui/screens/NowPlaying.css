@@ -163,6 +163,12 @@
   flex: none;
 }
 
+/* "Add to a playlist" sits right beside the heart */
+.aw-np__addto {
+  flex: none;
+  margin-left: calc(var(--space-2) * -1);
+}
+
 .aw-np .aw-scrub--sheet {
   margin-top: calc(var(--space-2) * -1);
 }

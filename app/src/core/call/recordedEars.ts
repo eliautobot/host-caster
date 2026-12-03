@@ -69,7 +69,8 @@ export class RecordedEars implements Ears {
     this.active++;
     clearTimeout(this.idle);
     try {
-      const mic = await this.openMic();
+      // the microphone may wait on a permission prompt nobody answers yet: typed words (an abort) still go through
+      const mic = await untilAborted(this.openMic(), opts.signal);
       const audio = await this.capture(mic, opts);
       if (!audio) return '';
       if (!this.deps.keepOpenMs) this.closeMic();
@@ -237,4 +238,23 @@ export class RecordedEars implements Ears {
     if (refused || this.failures >= 2) return new NoSpeech(msg, `${this.deps.name} could not turn your words into text (${msg.replace(/\.$/, '')}). Type your side of the call.`);
     return err instanceof Error ? err : new Error(msg);
   }
+}
+
+/** `p`, or a rejection ('aborted') as soon as `signal` aborts; `p` itself goes on (an opened microphone is kept). */
+function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error('aborted'));
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new Error('aborted'));
+    signal.addEventListener('abort', stop, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener('abort', stop);
+        resolve(v);
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', stop);
+        reject(err);
+      },
+    );
+  });
 }

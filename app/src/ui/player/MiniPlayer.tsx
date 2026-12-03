@@ -9,6 +9,7 @@ import { usePlayerErrors } from './hooks';
 import { useArtColor } from './useArtColor';
 import { usePlayerView } from './usePlayerView';
 import { YouTubeHiddenChip } from './YouTubeHiddenChip';
+import { FocusChip } from '../radio/focus/FocusChips';
 import { useOnDeviceSuffix } from '../devices/OnDevice';
 import './player.css';
 
@@ -23,6 +24,7 @@ export function MiniPlayer() {
     <div className="aw-mini-dock">
       <OnAirStrip variant="mini" />
       <YouTubeHiddenChip variant="mini" />
+      <FocusChip station={v.r.onAir ? v.station : undefined} variant="mini" />
       <div className="aw-mini" style={{ '--c': color } as CSSProperties}>
         <button type="button" className="aw-mini__open" onClick={() => navigate('/now-playing')} aria-label="Open Now Playing">
           {v.track ? (

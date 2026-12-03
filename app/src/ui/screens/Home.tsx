@@ -20,6 +20,7 @@ import { BreakCard } from '../radio/history/BreakCard';
 import { useBreaks } from '../radio/history/useBreaks';
 import '../radio/history/history.css';
 import { lineup } from './parts/StationCard';
+import { FocusChip } from '../radio/focus/FocusChips';
 import { SEGMENT_META } from './parts/segments';
 import type { ScreenProps } from '.';
 import './Home.css';
@@ -91,6 +92,7 @@ export default function Home(_: ScreenProps) {
                 </span>
               </div>
             )}
+            <FocusChip station={station} variant="home" />
             {onAir && r.notice && r.phase !== 'talking' && (
               <p className="aw-hero__notice" role="status">
                 <AlertTriangle aria-hidden />

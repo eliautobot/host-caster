@@ -257,7 +257,7 @@ Tools the assistant gets:
 | `list_hosts` | Your hosts with a short description. |
 | `send_note_to_hosts` (`text`, optional `until`) | A note the hosts work into the next breaks (a plan, a mood, good news). Expires after 24 hours or at `until`. |
 | `queue_segment` (`text`, optional `hostName`) | A topic, story or shout-out for the next break, for a host you name or any. |
-| `request_song` (`query`) | Asks the station to play a song from your music. |
+| `request_song` (`query`) | Asks the station to play a song from your music, or only an artist or album ("only Fleetwood Mac", "the album Rumours"; "everything" plays the whole station again). |
 | `add_life_event` (`title`, `date`, optional `yearly`) | A birthday, anniversary or trip the hosts remember. |
 
 Try: "Tell my Host-Caster hosts I just got the job" or "Ask Host-Caster to play something by Fleetwood Mac".

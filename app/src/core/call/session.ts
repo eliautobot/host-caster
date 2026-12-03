@@ -31,6 +31,16 @@ export interface TurnReply {
   notice?: string;
   /** "remember that ...": what the hosts now remember */
   remembered?: string;
+  /** the hosts offered the whole library for an artist or album (core/radio/focusTake.ts): the chat's Yes/No buttons */
+  offer?: FocusOfferView;
+}
+
+export interface FocusOfferView {
+  id: string;
+  /** "Fleetwood Mac", "the album Rumours" */
+  what: string;
+  /** how it ended: yes, no, or gone (it timed out, or the listener went on to something else) */
+  answer?: 'yes' | 'no' | 'gone';
 }
 
 export interface CallBrain {

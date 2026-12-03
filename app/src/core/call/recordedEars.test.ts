@@ -220,4 +220,22 @@ describe('RecordedEars', () => {
     await expect(e.listen(opts().o)).rejects.toBeInstanceOf(MicBlocked);
     expect(openMic).toHaveBeenCalledTimes(2);
   });
+
+  it('a microphone waiting on a permission prompt: typed words (an abort) still go through at once', async () => {
+    let allow: (m: Mic) => void = () => undefined;
+    const mic = new FakeMic();
+    const openMic = vi.fn(() => new Promise<Mic>((r) => (allow = r)));
+    const { e } = ears({ openMic });
+    const o = opts();
+    const heard = settle(e.listen(o.o));
+    o.signal.abort();
+    expect(((await heard) as Error).message).toBe('aborted');
+    // the prompt is answered later: the next listen uses that microphone (no second prompt)
+    allow(mic);
+    const next = opts();
+    const again = settle(e.listen(next.o));
+    next.signal.abort();
+    await again;
+    expect(openMic).toHaveBeenCalledTimes(1);
+  });
 });

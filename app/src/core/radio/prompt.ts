@@ -10,6 +10,7 @@ import { actionFact, actionTask } from '../actions/callin';
 import { MEMORY_RULE, memorySheet } from '../memory/brief';
 import { LIST_RULE, listSheet } from '../tracker/brief';
 import { DAY_SEGMENTS, factFor, noteKey, requestIsNext, type BreakPlan } from './planner';
+import { focusFact, focusTurnFact } from './focusLines';
 import { emailSpoken, eventSpoken, fitsPartOfDay, PART_OF_DAY_WORDS, weatherSpoken, whenSpoken } from './speakable';
 import { TIME_SLOT } from './airtime';
 
@@ -190,6 +191,7 @@ export function factsSheet(plan: BreakPlan, packet: ContextPacket, station: Stat
       : plan.request
         ? `SONG REQUEST ${plan.requestFrom === 'app' ? "from the listener's AI assistant" : 'from the listener'}: ${q(plan.request.query)}. It is NOT in their music library, so it cannot play. Say so kindly; they can add it to their library.`
         : '',
+    plan.focus ? focusTurnFact(plan.focus) : '',
     notionFact(plan),
     memoryFact(plan.memory),
     actionFact(plan.action),
@@ -199,6 +201,7 @@ export function factsSheet(plan: BreakPlan, packet: ContextPacket, station: Stat
     packet.youtubeHidden
       ? 'YOUTUBE VIDEO HIDDEN: the listener hid the YouTube video, so their YouTube songs wait and other songs play meanwhile. You may say so once, briefly and warmly (for example: the YouTube songs wait until you bring the video back). Never blame or nag.'
       : '',
+    focusFact(packet),
     ...topicFacts(plan, packet, now),
     memorySheet(packet.memory),
     listSheet(packet.tracker),
@@ -260,6 +263,8 @@ function task(plan: BreakPlan, hosts: Host[], packet: ContextPacket): string {
         : `The listener just called in and said: ${q(plan.callIn)}. Answer them on air first, warmly and directly.${answer} If they ask for something you cannot do, say so kindly.`,
     );
   }
+  // only an artist or album / everything again / the whole library offered: said once, true to its FACT
+  if (plan.focus) parts.push(plan.kind === 'callin' ? 'Answer what they asked about the music with its FACT, once.' : "Tell the listener, once and briefly, what their AI assistant asked about the music (its FACT).");
   if (plan.notion) parts.push(notionTask(plan));
   if (plan.memory) parts.push(memoryTask(plan.memory));
   if (plan.action) parts.push(actionTask(plan.action));

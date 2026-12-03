@@ -1,15 +1,14 @@
 // Library dialogs, opened from anywhere (menus, Now Playing). <LibraryDialogs /> is mounted once by the player chrome.
 import { useEffect, useState } from 'react';
 import { create } from 'zustand';
-import { Check, ListPlus, Plus, Radio } from 'lucide-react';
-import { addStream, addToPlaylist, createPlaylist, updatePlaylist } from '@/core/library';
+import { Check, ListPlus, Radio } from 'lucide-react';
+import { addStream, createPlaylist, updatePlaylist } from '@/core/library';
 import type { Playlist, Track } from '@/core/types';
-import { useLibrary } from '@/state/library';
 import { navigate } from '@/state/router';
 import { runAction } from '../actions';
 import { Button, Sheet, TextArea, TextField, toast } from '../components';
-import { PlaylistCover } from './covers';
 import { DeviceMusicSheet } from './DeviceMusicSheet';
+import { PlaylistPicker } from './PlaylistPicker';
 import { playTracks } from './play';
 
 type Dialog =
@@ -22,6 +21,7 @@ type Dialog =
 const useDialogs = create<{ dialog?: Dialog }>(() => ({}));
 
 export const dialogs = {
+  /** the "Add to a playlist" picker (PlaylistPicker.tsx): check marks, tap to add or take out, New playlist */
   addToPlaylist: (tracks: Track[]) => useDialogs.setState({ dialog: { kind: 'addToPlaylist', tracks } }),
   newPlaylist: (tracks?: Track[]) => useDialogs.setState({ dialog: { kind: 'playlist', tracks } }),
   editPlaylist: (edit: Playlist) => useDialogs.setState({ dialog: { kind: 'playlist', edit } }),
@@ -43,64 +43,12 @@ export function LibraryDialogs() {
   const open = Boolean(dialog);
   return (
     <>
-      <AddToPlaylistSheet open={open && d?.kind === 'addToPlaylist'} tracks={d?.kind === 'addToPlaylist' ? d.tracks : []} />
+      <PlaylistPicker open={open && d?.kind === 'addToPlaylist'} tracks={d?.kind === 'addToPlaylist' ? d.tracks : []} onClose={dialogs.close} />
       <PlaylistSheet open={open && d?.kind === 'playlist'} d={d?.kind === 'playlist' ? d : undefined} />
       <StreamSheet open={open && d?.kind === 'stream'} />
       <DeviceMusicSheet open={open && d?.kind === 'device'} />
       <ConfirmSheet open={open && d?.kind === 'confirm'} d={d?.kind === 'confirm' ? d : undefined} />
     </>
-  );
-}
-
-function AddToPlaylistSheet({ open, tracks }: { open: boolean; tracks: Track[] }) {
-  const playlists = useLibrary((s) => s.playlists);
-  const editable = playlists.filter((p) => p.source === 'local' || p.source === 'm3u');
-  const one = tracks.length === 1;
-  const add = (p: Playlist) =>
-    runAction(async () => {
-      const r = await addToPlaylist(
-        p.id,
-        tracks.map((t) => t.id),
-      );
-      dialogs.close();
-      toast({
-        title: r.added ? `Added to ${p.name}` : `Already in ${p.name}`,
-        description: r.added && r.skipped ? `${r.skipped} already there` : undefined,
-        action: { label: 'View', onClick: () => navigate(`/library/playlists/${p.id}`) },
-      });
-    });
-  return (
-    <Sheet
-      open={open}
-      onClose={dialogs.close}
-      size="sm"
-      title="Add to playlist"
-      description={one ? `${tracks[0]!.title} · ${tracks[0]!.artist}` : `${tracks.length} songs`}
-    >
-      <div className="aw-pick-list" role="list">
-        <button type="button" className="aw-pick" onClick={() => dialogs.newPlaylist(tracks)}>
-          <span className="aw-pick__new" aria-hidden>
-            <Plus />
-          </span>
-          <span className="aw-pick__text">
-            <span className="aw-pick__title">New playlist</span>
-          </span>
-        </button>
-        {editable.map((p) => {
-          const has = one && p.trackIds.includes(tracks[0]!.id);
-          return (
-            <button key={p.id} type="button" className="aw-pick" onClick={() => add(p)}>
-              <PlaylistCover playlist={p} size={44} />
-              <span className="aw-pick__text">
-                <span className="aw-pick__title aw-truncate">{p.name}</span>
-                <span className="aw-pick__meta">{p.trackIds.length} songs</span>
-              </span>
-              {has && <Check className="aw-pick__check" aria-label="Already added" />}
-            </button>
-          );
-        })}
-      </div>
-    </Sheet>
   );
 }
 

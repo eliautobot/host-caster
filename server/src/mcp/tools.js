@@ -115,10 +115,11 @@ export const TOOLS = [
   {
     name: 'request_song',
     title: 'Request a song',
-    description: 'Ask the station to play a song next (title and/or artist). The radio looks for it in the listener\'s music.',
+    description:
+      'Ask the station to play a song next (title and/or artist), or only an artist or album from now on ("only Fleetwood Mac", "the album Rumours"), or "everything" to play the whole station again. The radio looks for it in the listener\'s music.',
     inputSchema: {
       type: 'object',
-      properties: { query: { type: 'string', description: 'Song title and/or artist.', maxLength: 200 } },
+      properties: { query: { type: 'string', description: 'Song title and/or artist; "only <artist>", "the album <name>", or "everything".', maxLength: 200 } },
       required: ['query'],
       additionalProperties: false,
     },

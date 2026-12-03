@@ -10,6 +10,7 @@ import { remoteAvailable, remoteDeviceName } from '../devices/remoteInfo';
 import { collapseCopies, playableCopy } from '../library/copies';
 import { player } from '../player';
 import type { Track, TrackSummary } from '../types';
+import type { FocusTurn } from './focusLines';
 
 export interface SongRequest {
   /** what the listener asked for, cleaned up */
@@ -26,7 +27,7 @@ const INTENT = /\b(play|put on|spin|queue( up)?|request|hear|blast|throw on)\b/i
 const FILLER =
   /\b(can|could|would|will|you|please|pls|me|us|some|something|a little|little|bit|of|the song|song|track|tune|by the|next|now|for me|for us|right|after this|i want to|i'd like to|i would like to|love to|let's|lets|hear|play|put on|spin|queue up|queue|request|blast|throw on|again|one more time|maybe|just)\b/gi;
 
-const norm = (s: string) =>
+export const norm = (s: string) =>
   s
     .toLowerCase()
     .normalize('NFKD')
@@ -56,7 +57,7 @@ export function requestQuery(text: string): string {
   return norm(after.replace(FILLER, ' ').replace(/[?!.]+/g, ' ')).replace(/^(by|from)\s+/, '');
 }
 
-function words(s: string): string[] {
+export function words(s: string): string[] {
   return norm(s).split(' ').filter((w) => w.length > 1 || /\d/.test(w));
 }
 
@@ -82,7 +83,7 @@ export function matchRequest(query: string, tracks: Track[], avoidId?: string): 
 }
 
 /** How well a song matches a request (`q`: the normalized request with a space on each side): title, then artist. */
-function requestScore(q: string, qWords: ReadonlySet<string>, t: Pick<Track, 'title' | 'artist'>): number {
+export function requestScore(q: string, qWords: ReadonlySet<string>, t: Pick<Track, 'title' | 'artist'>): number {
   const title = norm(t.title);
   const artist = norm(t.artist);
   let score = 0;
@@ -162,11 +163,24 @@ export async function queueTrack(
 
 /** The oldest song request an AI app sent (request_song over MCP), queued next; marked used either way. */
 export async function nextInboxRequest(currentId?: string): Promise<SongRequest | undefined> {
+  return (await nextInboxAsk(currentId))?.request;
+}
+
+/** An AI app's request: one song (queued next), or what `focus` made of it (only an artist or album, focusTake.ts). */
+export interface InboxAsk {
+  request?: SongRequest;
+  focus?: FocusTurn;
+}
+
+/** The oldest request an AI app sent (request_song over MCP): `focus` takes it when it is not one song; marked used. */
+export async function nextInboxAsk(currentId?: string, focus?: (text: string) => Promise<FocusTurn | undefined>): Promise<InboxAsk | undefined> {
   const settings = await getSettings();
   const item = (await getInbox(settings.connections.aiApps?.enabled !== false)).find((i) => i.kind === 'song_request');
   if (!item) return undefined;
   await markInboxUsed([item.id]);
+  const f = focus ? await focus(item.text).catch(() => undefined) : undefined;
+  if (f) return { focus: f };
   const query = requestQuery(`play ${item.text}`) || norm(item.text);
   const r = await queueRequest(query, currentId);
-  return r.found ? r : r.offline ? { query: item.text, offline: r.offline } : { query: item.text };
+  return { request: r.found ? r : r.offline ? { query: item.text, offline: r.offline } : { query: item.text } };
 }

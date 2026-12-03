@@ -7,6 +7,7 @@ import type { NotionWrite } from './notionAsk';
 import type { MemoryChange } from '../memory/commands';
 import type { ActionTurn } from '../actions/callin';
 import type { SongRequest } from './requests';
+import type { FocusTurn } from './focusLines';
 import type { Break, ContextPacket, SegmentKey, Station } from '../types';
 import { FUN_FACTS } from './facts';
 
@@ -49,6 +50,8 @@ export interface BreakPlan {
   memory?: MemoryChange;
   /** Your list / an action the listener asked for (core/actions/callin.ts): its exact line closes the break */
   action?: ActionTurn;
+  /** only an artist or album, everything again, or the whole library offered (focusTake.ts): already done */
+  focus?: FocusTurn;
 }
 
 export const TALK_LENGTH_LINES = { short: [1, 2], normal: [3, 4], long: [5, 8] } as const;
@@ -274,6 +277,7 @@ export interface PlanOptions {
   followUp?: FollowUp;
   memory?: MemoryChange;
   action?: ActionTurn;
+  focus?: FocusTurn;
   hostCount?: number;
   now?: number;
   rand?: () => number;
@@ -355,6 +359,7 @@ export function planBreak(station: Station, packet: ContextPacket, recent: Break
     ...(opts.followUp ? { followUp: opts.followUp } : {}),
     ...(opts.memory ? { memory: opts.memory } : {}),
     ...(opts.action ? { action: opts.action } : {}),
+    ...(opts.focus ? { focus: opts.focus } : {}),
   };
 }
 

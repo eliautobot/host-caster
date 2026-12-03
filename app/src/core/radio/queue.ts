@@ -1,4 +1,5 @@
 // Station sources -> the player queue. Streams are the whole station (endless); 'anyapp' hands playback to another app.
+// A station's focus on this device (focus.ts: only an artist or album) narrows the songs and sets their order.
 import { api, serverLibrary } from '../api';
 import { getPlaylist, getTrack, listTracks } from '../db';
 import { remoteAvailable, remoteDeviceOf } from '../devices/remoteInfo';
@@ -6,6 +7,9 @@ import { isHereCopy } from '../library/copies';
 import { DuplicateIndex } from '../library/dedupe';
 import { unplayableIds } from '../player/unplayable';
 import type { ServerTrack, Station, Track } from '../types';
+import { canFocus, matchesFocus, type StationFocus } from './focus';
+import { focusOrder } from './focusOrder';
+import { getFocus } from './focusStore';
 
 export interface StationQueue {
   /** songs (shuffled when the station shuffles) */
@@ -19,6 +23,10 @@ export interface StationQueue {
    * builds the queue again when one of them is back)
    */
   leftOut?: string[];
+  /** the focus these songs are for (unordered then: playOrder puts them in the focus's order) */
+  focus?: StationFocus;
+  /** the station had a focus but none of its songs are left (removed, their device offline): it plays everything */
+  focusEnded?: StationFocus;
 }
 
 export function shuffled<T>(list: T[], rand: () => number = Math.random): T[] {
@@ -35,7 +43,11 @@ function fromServer(t: ServerTrack): Track {
   return { ...t, id: `server:${t.id}`, source: 'server', ref: t.id, playCount: 0, addedAt: now, createdAt: now, updatedAt: now };
 }
 
-export async function stationQueue(station: Station, rand: () => number = Math.random): Promise<StationQueue> {
+/**
+ * The station's songs. `focus`: the station's focus on this device (read from kv when not given; null = none). With a
+ * focus, only its songs (scope 'library': the whole library's); none of them left = everything, with `focusEnded`.
+ */
+export async function stationQueue(station: Station, rand: () => number = Math.random, focus?: StationFocus | null): Promise<StationQueue> {
   if (station.sources.some((s) => s.kind === 'anyapp')) return { tracks: [], live: false, anyApp: true };
   const all = await listTracks();
   const byId = new Map(all.map((t) => [t.id, t]));
@@ -84,7 +96,26 @@ export async function stationQueue(station: Station, rand: () => number = Math.r
   const blocked = await unplayableIds().catch(() => new Set<string>());
   const playable = unique.filter((t) => !blocked.has(t.id));
   const list = playable.length ? playable : unique;
+  const f = !canFocus(station) ? undefined : focus === undefined ? await getFocus(station.id) : (focus ?? undefined);
+  if (f) {
+    // the whole library's songs (the hosts offered it), with the same rules for other devices and songs that cannot play
+    const libAway = new Set<string>();
+    const base = f.scope === 'library' ? preferLocalCopies(all.filter((t) => t.source !== 'stream'), all, remoteAvailable, libAway).filter((t) => !blocked.has(t.id)) : list;
+    const only = base.filter((t) => matchesFocus(t, f));
+    if (only.length) return { tracks: only, live: false, anyApp: false, leftOut: [...(f.scope === 'library' ? libAway : away)], focus: f };
+    return { tracks: station.shuffle ? shuffled(list, rand) : list, live: false, anyApp: false, leftOut: [...away], focusEnded: f };
+  }
   return { tracks: station.shuffle ? shuffled(list, rand) : list, live: false, anyApp: false, leftOut: [...away] };
+}
+
+/**
+ * What the player gets: a stream as it is; a focus in its order (focusOrder.ts; `after` = the song on now, so an album
+ * goes on from there); else the station's songs repeated for hours (extendQueue).
+ */
+export function playOrder(q: StationQueue, shuffle: boolean, opts: { after?: string; rand?: () => number } = {}): Track[] {
+  if (q.live) return q.tracks;
+  if (q.focus) return focusOrder(q.tracks, q.focus, shuffle, { after: opts.after, rand: opts.rand });
+  return extendQueue(q.tracks, shuffle, 60, opts.rand);
 }
 
 /**

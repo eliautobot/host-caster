@@ -167,6 +167,13 @@ No AI brain (the scripted fallback): plain readers take plain commands only: `ac
 A note from an AI app that asks for Notion is proposed there (read back on air, the listener's yes), never written by
 itself, and not at all while "Add to Notion" is off; after a failed hosts' turn no plain reader steps in.
 
+Only an artist or album (with or without an AI brain): before the agent's turn, code reads music requests that are not
+one song (`radio/focusTake.ts`: "play the Rumours album", "play some Fleetwood Mac", "only ...", "play everything again",
+a yes to the hosts' offer of the whole library) and sets the station's focus itself (ARCHITECTURE.md, Station focus).
+The turn then gets what happened as a fact (WHAT JUST HAPPENED in a call or chat, a FACTS line in a call-in break) and
+`play_song` is off for that turn, so the model only confirms it; a call-in that code handled has no agent turn. One song
+stays the agent's `play_song` (or the plain reader's "play ...").
+
 ## 6. Server action types
 
 `server/src/actions/registry.js`: `calendar.add`, `calendar.update`, `calendar.delete`, `task.add`,

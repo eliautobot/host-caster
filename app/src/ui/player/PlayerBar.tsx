@@ -7,10 +7,12 @@ import { Artwork, IconButton, StationArt, cx } from '../components';
 import { LibraryDialogs } from '../library/dialogs';
 import { DropOverlay } from '../library/importUi';
 import { OnAirStrip } from '../radio/OnAirStrip';
+import { AddToPlaylistButton } from './AddToPlaylistButton';
 import { Scrubber, Transport, VolumeControl } from './controls';
 import { usePlayerErrors, usePlayerShortcuts } from './hooks';
 import { usePlayerView } from './usePlayerView';
 import { YouTubeHiddenChip } from './YouTubeHiddenChip';
+import { FocusChip } from '../radio/focus/FocusChips';
 import { OnDevice } from '../devices/OnDevice';
 import './player.css';
 
@@ -65,6 +67,7 @@ export function PlayerBar() {
             onClick={() => void runAction(() => toggleLike(t))}
           />
         )}
+        <AddToPlaylistButton track={t} className="aw-playerbar__addto" />
       </div>
 
       <div className="aw-playerbar__center">
@@ -75,6 +78,7 @@ export function PlayerBar() {
       <div className="aw-playerbar__side">
         <OnAirStrip variant="bar" className="aw-playerbar__onair" />
         <YouTubeHiddenChip variant="bar" />
+        <FocusChip station={v.r.onAir ? v.station : undefined} variant="bar" />
         <IconButton
           icon={ListMusic}
           label="Queue (Q)"

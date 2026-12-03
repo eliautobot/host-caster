@@ -22,6 +22,13 @@ export interface SheetProps {
 
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])';
 
+/**
+ * Open sheets, oldest first. Escape and the Tab trap belong to the top one, so a sheet over another (the playlist
+ * picker over Now Playing) closes alone; `handled` keeps one Escape from closing two.
+ */
+const openSheets: object[] = [];
+const handled = new WeakSet<Event>();
+
 /** Bottom sheet on phone, centered dialog on desktop. */
 export function Sheet({ open, onClose, title, description, children, footer, size = 'md', bare, className }: SheetProps) {
   const { mounted, visible } = usePresence(open);
@@ -35,12 +42,16 @@ export function Sheet({ open, onClose, title, description, children, footer, siz
   useEffect(() => {
     if (!open) return;
     const prev = document.activeElement as HTMLElement | null;
+    const me = {};
+    openSheets.push(me);
     const t = setTimeout(() => {
       const el = panel.current?.querySelector<HTMLElement>('[data-autofocus]') ?? panel.current;
       el?.focus();
     }, 30);
     const onKey = (e: KeyboardEvent) => {
+      if (openSheets[openSheets.length - 1] !== me || handled.has(e)) return;
       if (e.key === 'Escape') {
+        handled.add(e);
         e.stopPropagation();
         onCloseRef.current();
       } else if (e.key === 'Tab' && panel.current) {
@@ -60,6 +71,8 @@ export function Sheet({ open, onClose, title, description, children, footer, siz
     document.addEventListener('keydown', onKey);
     return () => {
       clearTimeout(t);
+      const i = openSheets.lastIndexOf(me);
+      if (i >= 0) openSheets.splice(i, 1);
       document.removeEventListener('keydown', onKey);
       prev?.focus?.();
     };
