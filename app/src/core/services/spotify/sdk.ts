@@ -136,7 +136,12 @@ export class SpotifySdkAdapter implements PlayerAdapter {
         player.addListener('initialization_error', ((p: { message: string }) =>
           fail('unsupported', `This browser cannot play Spotify (${p.message}).`)) as (x: never) => void);
         player.addListener('authentication_error', ((p: { message: string }) =>
-          fail('auth', `Spotify sign-in problem: ${p.message}`)) as (x: never) => void);
+          fail(
+            'auth',
+            /scope/i.test(p.message ?? '')
+              ? 'Spotify needs one more permission to play here: reconnect Spotify in Settings, Music services.'
+              : `Spotify sign-in problem: ${p.message}`,
+          )) as (x: never) => void);
         player.addListener('playback_error', ((p: { message: string }) =>
           this.em.emit('error', new SpotifySdkError(p.message || 'Spotify could not play this track.', 'playback'))) as (
           x: never,

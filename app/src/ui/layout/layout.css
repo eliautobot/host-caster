@@ -32,7 +32,10 @@
     'side main'
     'player player';
   column-gap: var(--panel-gap);
-  padding: var(--panel-gap) var(--panel-gap) 0;
+  /* a tablet (Android draws the app under its status bar and taskbar): the panels and the player bar stay clear of
+     them; a computer's browser and the desktop app have no insets, so nothing changes there */
+  padding: calc(var(--panel-gap) + var(--safe-top)) calc(var(--panel-gap) + var(--safe-right)) var(--safe-bottom)
+    calc(var(--panel-gap) + var(--safe-left));
 }
 
 .aw-app[data-layout='desktop'] .aw-main {

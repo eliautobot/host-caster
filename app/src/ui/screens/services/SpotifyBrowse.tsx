@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { AudioWaveform, CloudOff, Heart, ListMusic, Play, Plus, RadioTower, Search } from 'lucide-react';
 import { createStationFor, findStationWith } from '@/core/services/imports';
 import {
+  SPOTIFY_NOT_YOUR_PLAYLIST,
   importSpotifyLiked,
   importSpotifyPlaylist,
   importSpotifyTracks,
@@ -94,7 +95,11 @@ function PlaylistDetail({ id, lists }: { id: string; lists?: SpotifyPlaylistSumm
       {tracks.loading && !tracks.data ? (
         <RowSkeletons />
       ) : tracks.error ? (
-        <ProblemState icon={CloudOff} title="Could not open this playlist" description={errorText(tracks.error)} />
+        <ProblemState
+          icon={CloudOff}
+          title={errorText(tracks.error) === SPOTIFY_NOT_YOUR_PLAYLIST ? 'This playlist belongs to someone else' : 'Could not open this playlist'}
+          description={errorText(tracks.error)}
+        />
       ) : tracks.data?.length ? (
         <TrackRows tracks={tracks.data} label="Songs" />
       ) : (

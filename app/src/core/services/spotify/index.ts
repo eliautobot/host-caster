@@ -15,6 +15,7 @@ export {
   initSpotifyNative,
   isSpotifyConnected,
   loadSpotifyTokens,
+  missingSpotifyScopes,
   parseSpotifyDeepLink,
   refreshSpotifyTokens,
   setSpotifyClientId,
@@ -26,6 +27,7 @@ export {
 } from './auth';
 export { SpotifyApiError, spotifyApi } from './api';
 export {
+  SPOTIFY_NOT_YOUR_PLAYLIST,
   importSpotifyLiked,
   importSpotifyPlaylist,
   importSpotifyTracks,

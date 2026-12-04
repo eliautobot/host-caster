@@ -18,7 +18,8 @@ import {
 import { SpotifyAdapter, setSpotifyPrefs } from './adapter';
 import { SpotifyConnectAdapter, judgeState } from './connect';
 import * as fx from './fixtures';
-import { importSpotifyLiked, importSpotifyPlaylist, listSpotifyPlaylists, pickImage, playlistTrackCount, spotifyPlaylistTracks } from './library';
+import { SPOTIFY_NOT_YOUR_PLAYLIST, importSpotifyLiked, importSpotifyPlaylist, listSpotifyPlaylists, pickImage, playlistTrackCount, spotifyPlaylistTracks } from './library';
+import { missingSpotifyScopes } from './auth';
 import { base64Url, buildAuthorizeUrl, challengeFor, randomVerifier, redirectUriProblem } from './pkce';
 import { captureSpotifyRedirect } from './redirect';
 import { SpotifySdkAdapter, type SdkPlayer, type SdkPlayerCtor, type SdkState } from './sdk';
@@ -86,6 +87,14 @@ describe('PKCE', () => {
     });
     expect(u.searchParams.get('scope')).toContain('streaming');
     expect(u.searchParams.get('scope')).toContain('user-library-read');
+    // the Web Playback SDK needs all three (a user found "Invalid token scopes" without user-read-email)
+    for (const s of ['streaming', 'user-read-email', 'user-read-private']) expect(u.searchParams.get('scope')!.split(' ')).toContain(s);
+  });
+  it('names the permissions an older sign-in did not grant (then Settings asks to reconnect)', () => {
+    const old = 'user-read-private playlist-read-private playlist-read-collaborative user-library-read streaming user-read-playback-state user-modify-playback-state user-read-currently-playing';
+    expect(missingSpotifyScopes(old)).toEqual(['user-read-email']);
+    expect(missingSpotifyScopes(`${old} user-read-email`)).toEqual([]);
+    expect(missingSpotifyScopes(undefined)).toEqual([]);
   });
   it('knows the redirect URI rules', () => {
     expect(redirectUriProblem('https://radio.example.com/spotify/callback')).toBeUndefined();
@@ -260,6 +269,19 @@ describe('library', () => {
     const tracks = await spotifyPlaylistTracks('pl2');
     expect(tracks.map((t) => t.name)).toEqual(['Blinding Lights']);
     expect(calls.map((c) => c.url.pathname)).toEqual(['/v1/playlists/pl2/items', '/v1/playlists/pl2/tracks']);
+  });
+
+  it("explains someone else's playlist (Spotify answers 503 in Development Mode) and keeps real outages as they are", async () => {
+    fakeNet((url) => {
+      const p = url.pathname;
+      if (p === '/v1/me') return Response.json({ id: 'me', display_name: 'Me' });
+      if (p === '/v1/playlists/theirs/items' || p === '/v1/playlists/mine/items') return new Response('', { status: 503 });
+      if (p === '/v1/playlists/theirs') return Response.json({ owner: { id: 'kacper' }, collaborative: false });
+      if (p === '/v1/playlists/mine') return Response.json({ owner: { id: 'me' }, collaborative: false });
+      return Response.json({ error: { status: 404, message: 'no route ' + p } }, { status: 404 });
+    });
+    await expect(spotifyPlaylistTracks('theirs')).rejects.toMatchObject({ status: 403, message: SPOTIFY_NOT_YOUR_PLAYLIST });
+    await expect(spotifyPlaylistTracks('mine')).rejects.toMatchObject({ status: 503, message: 'Spotify answered 503' });
   });
 
   it('imports a playlist as spotify tracks + a Host-Caster playlist, idempotently', async () => {

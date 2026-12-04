@@ -115,6 +115,23 @@ export function listSpotifyPlaylists(): Promise<SpotifyPlaylistSummary[]> {
   return collect<SpotifyPlaylistSummary>('/me/playlists', { limit: 50 }, 500);
 }
 
+export const SPOTIFY_NOT_YOUR_PLAYLIST =
+  'Spotify only lets your Spotify app read playlists you made or collaborate on, so this one cannot open here. ' +
+  'To use it, open it in Spotify, choose Add to other playlist > New playlist, then open your copy here.';
+
+/** True when the playlist was made by someone else and you do not collaborate on it (unreadable in Development Mode). */
+async function isOthersPlaylist(path: string): Promise<boolean> {
+  try {
+    const [me, pl] = await Promise.all([
+      spotifyApi<SpotifyProfile>('/me'),
+      spotifyApi<{ owner?: { id?: string }; collaborative?: boolean }>(path, { query: { fields: 'owner(id),collaborative' } }),
+    ]);
+    return !pl?.collaborative && !!pl?.owner?.id && !!me?.id && pl.owner.id !== me.id;
+  } catch {
+    return false;
+  }
+}
+
 /** Items of a playlist you own or collaborate on (Development Mode apps cannot read other people's playlists). */
 export async function spotifyPlaylistTracks(id: string): Promise<SpotifyTrackObject[]> {
   const path = `/playlists/${encodeURIComponent(id)}`;
@@ -124,8 +141,9 @@ export async function spotifyPlaylistTracks(id: string): Promise<SpotifyTrackObj
   } catch (err) {
     // older/extended-quota API generations only have /tracks
     if (!(err instanceof SpotifyApiError) || (err.status !== 404 && err.status !== 400)) {
-      if (err instanceof SpotifyApiError && err.status === 403)
-        throw new SpotifyApiError(403, 'Spotify only lets this app read playlists you own or collaborate on.');
+      // Spotify answers 403, or (seen December 2026) 503, for someone else's playlist
+      if (err instanceof SpotifyApiError && (err.status === 403 || (err.status >= 500 && (await isOthersPlaylist(path)))))
+        throw new SpotifyApiError(403, SPOTIFY_NOT_YOUR_PLAYLIST);
       throw err;
     }
     rows = await collect<PlaylistItemRow>(`${path}/tracks`, { limit: 50 });

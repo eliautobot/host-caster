@@ -250,7 +250,7 @@ own computer (Speaches, LocalAI) keeps it all in your home.
 | News and calendar feeds | Feeds you add, and the public news feeds for your region (news is on by default; Settings, Connections, News switches it off or picks other feeds) | A normal request for the feed, nothing about you. In the web app, signed in, your server fetches it for you. |
 | [radio-browser.info](https://www.radio-browser.info) | You browse internet radio | Your searches. Streams are played from each station's own server. |
 | Subsonic or Navidrome | You connect it | Your username and a salted token, and which songs you play. |
-| Spotify | You connect it | Your Spotify account, what you import and play (directly from your device, with your own developer app). |
+| Spotify | You connect it | Your Spotify account, what you import and play (directly from your device, with your own developer app). The sign-in includes read access to your Spotify email address only because Spotify's in-browser player requires it; Host-Caster never reads or stores it. |
 | YouTube | You connect it | Your server reads your playlists with Google's permission; songs play in YouTube's own player, so YouTube sees what you play. |
 | Speech recognition | You call in by voice | Your words go to the browser's or phone's speech service (Chrome uses Google's servers; Android and iOS may work on the device). |
 | Web search | Hosts look things up and **Search the web** is on (section 10) | Only the search words. Which service depends on the server: its owner picks SearXNG, Brave Search or Tavily, or none. |

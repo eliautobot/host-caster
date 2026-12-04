@@ -4,6 +4,8 @@ import { api } from '@/core/api';
 import { isNative } from '@/core/native';
 import {
   beginSpotifyLogin,
+  loadSpotifyTokens,
+  missingSpotifyScopes,
   disconnectSpotify,
   getSpotifyPrefs,
   listSpotifyDevices,
@@ -117,6 +119,13 @@ export function SpotifyCard() {
     if (connected && !sp?.displayName) void spotifyProfile().catch(() => undefined);
   }, [connected, sp?.displayName]);
 
+  // connected before Host-Caster asked for a permission it needs now (user-read-email for the browser player)
+  const [missing, setMissing] = useState<string[]>([]);
+  useEffect(() => {
+    if (!connected) return setMissing([]);
+    void loadSpotifyTokens().then((t) => setMissing(missingSpotifyScopes(t?.scope)), () => setMissing([]));
+  }, [connected]);
+
   const saveId = async () => {
     setIdError(undefined);
     try {
@@ -148,6 +157,17 @@ export function SpotifyCard() {
 
       {connected ? (
         <>
+          {missing.length > 0 && (
+            <Note>
+              <b>Reconnect Spotify to play here.</b> Host-Caster now asks Spotify for one more permission that its player needs (your
+              email, which Spotify&apos;s player checks; Host-Caster never stores it). Your playlists stay.
+              <div className="aw-svc-actions">
+                <Button variant="primary" icon={LogIn} onClick={() => void runAction(() => beginSpotifyLogin({ showDialog: true }))}>
+                  Reconnect Spotify
+                </Button>
+              </div>
+            </Note>
+          )}
           <PlaybackPrefs />
           <div className="aw-svc-actions">
             <Button variant="primary" icon={Library} onClick={() => navigate('/services/spotify')}>

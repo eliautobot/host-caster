@@ -3,9 +3,14 @@
 export const SPOTIFY_AUTHORIZE_URL = 'https://accounts.spotify.com/authorize';
 export const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token';
 
-/** What Host-Caster asks for: read playlists + liked songs, play in the browser (SDK), control the user's devices. */
+/**
+ * What Host-Caster asks for: read playlists + liked songs, play in the browser (SDK), control the user's devices.
+ * The Web Playback SDK needs streaming, user-read-email and user-read-private: without user-read-email it says
+ * "Invalid token scopes" and plays nothing.
+ */
 export const SPOTIFY_SCOPES = [
   'user-read-private',
+  'user-read-email',
   'playlist-read-private',
   'playlist-read-collaborative',
   'user-library-read',

@@ -5,6 +5,7 @@ import { api } from '../../api';
 import { getSettings, kvDelete, kvGet, kvSet, saveSettings } from '../../db';
 import { isNative, onDeepLink, openAuthUrl } from '../../native';
 import {
+  SPOTIFY_SCOPES,
   SPOTIFY_TOKEN_URL,
   buildAuthorizeUrl,
   challengeFor,
@@ -253,6 +254,16 @@ export async function getSpotifyAccessToken(): Promise<string> {
   if (!t) throw new SpotifyAuthError('Connect Spotify first.');
   if (t.expiresAt - SKEW_MS > Date.now()) return t.accessToken;
   return (await refreshSpotifyTokens()).accessToken;
+}
+
+/**
+ * The scopes Host-Caster asks for that a sign-in did not grant (a connection made before one was added, such as
+ * user-read-email for the browser player). A sign-in again asks for them. Pure.
+ */
+export function missingSpotifyScopes(scope: string | undefined): string[] {
+  if (scope === undefined) return [];
+  const have = new Set(scope.split(/\s+/).filter(Boolean));
+  return SPOTIFY_SCOPES.filter((s) => !have.has(s));
 }
 
 export async function isSpotifyConnected(): Promise<boolean> {
