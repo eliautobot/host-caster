@@ -2,7 +2,9 @@
 # docs/SELF-HOSTING.md. The server serves the built web app, the API, sign-in and the AI apps connector on port 8660.
 
 # ---- 1. build the web app (Vite) --------------------------------------------------------------------------------
-FROM node:24-slim AS web
+# The web app is plain HTML/JS/CSS, the same for every platform, so it is built once on the machine running the build
+# ($BUILDPLATFORM) and copied into each image. Building it under emulation (arm64 on an amd64 runner) can hang Vite.
+FROM --platform=$BUILDPLATFORM node:24-slim AS web
 WORKDIR /src/app
 COPY app/package.json app/package-lock.json ./
 RUN npm ci --no-audit --no-fund --ignore-scripts
