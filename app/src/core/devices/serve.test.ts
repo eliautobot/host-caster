@@ -48,6 +48,8 @@ function setup(src: Partial<ServeSource> & { songs: Record<string, Track>; blobs
     deviceUrl: async (t) => `file://${t.ref}`,
     fetch: src.fetch ?? fileServer(Object.fromEntries(Object.entries(src.files ?? {}).map(([k, v]) => [`file://${k}`, v]))),
     thumbnail: src.thumbnail,
+    fileStartMs: src.fileStartMs,
+    fileReadMs: src.fileReadMs,
   });
   const [ta, tb] = memoryPair({ chunkSize: 16_384 });
   const player = new Link({ me: 'P', peer: 'S', role: 'player', transport: ta, serves: false });
@@ -163,6 +165,39 @@ describe('serving songs', () => {
     await wait(10);
     expect(server.active).toBe(0);
     expect(await get(player, { song: 's1', start: 0, end: 99 }).done).toEqual({ ok: true });
+  });
+
+  it("a device song's file that does not open in time: read_timeout, not a hang, and the slot frees", async () => {
+    // a music folder on a network drive that does not answer: the file's URL never answers until it is let go
+    const hung = ((_url: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('aborted'))))) as typeof fetch;
+    const { player, server } = setup({ ...base, fetch: hung, fileStartMs: 80 });
+    const t0 = Date.now();
+    const r = get(player, { song: 's2', start: 0 });
+    expect(await r.done).toMatchObject({ ok: false, code: 'read_timeout' });
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(75);
+    expect(r.head()).toBeUndefined();
+    await wait(10);
+    expect(server.active).toBe(0);
+  });
+
+  it('a file that stops answering mid-song: read_timeout after what came', async () => {
+    const stalls = (async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(device.slice(0, 50_000));
+          },
+        }),
+        { status: 206, headers: { 'content-type': 'audio/flac', 'content-range': `bytes 0-${device.length - 1}/${device.length}`, 'content-length': String(device.length) } },
+      )) as unknown as typeof fetch;
+    const { player, server } = setup({ ...base, fetch: stalls, fileReadMs: 80 });
+    const r = get(player, { song: 's2', start: 0 });
+    expect(await r.done).toMatchObject({ ok: false, code: 'read_timeout' });
+    expect(r.head()).toEqual({ total: 220_000, start: 0, end: 219_999, mime: 'audio/flac' });
+    expect(r.bytes().length).toBe(50_000);
+    await wait(10);
+    expect(server.active).toBe(0);
   });
 
   it('sends at most 6 songs at once: the 7th is busy, and a slot frees when one ends', async () => {

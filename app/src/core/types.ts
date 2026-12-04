@@ -62,6 +62,11 @@ export interface TrackFile {
   hash?: string;
   /** device songs: the file's date (epoch ms), to notice a changed file */
   modifiedAt?: number;
+  /**
+   * device songs: how the length was measured (LENGTH_VERSION, core/library/device/plan.ts). Songs measured before an
+   * MP3 without a length header was read right, whose length is impossible for their size, are read again.
+   */
+  lengthV?: number;
 }
 
 /** Small snapshot of a track, kept in logs and context packets so they survive track deletion. */

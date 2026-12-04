@@ -6,7 +6,7 @@
 import type { Track } from '../../types';
 import { DuplicateIndex, hereTracks, sameDuration, songKey } from '../dedupe';
 import { musicOnly } from './filters';
-import type { DeviceFolder, DevicePlatform, DeviceSong } from './types';
+import type { DeviceFolder, DevicePlatform, DeviceRoot, DeviceSong, RootReport, ScanGaps, UnsupportedFiles } from './types';
 
 export interface DevicePlan {
   /** new songs to add (in included folders, not already in the library) */
@@ -58,15 +58,89 @@ export interface SkippedFile {
   /** the file as it was (size + date): a changed file is looked at again */
   sig: string;
   why: 'short' | 'duplicate';
-  /** 2: measured with the decoder when the first bytes cannot tell (WAV, AIFF, Ogg); older 'short' ones are looked at again */
+  /**
+   * How the length was measured: 2 = the decoder when the first bytes cannot tell (WAV, AIFF, Ogg); 3 = an MP3 without
+   * a length header from its size and bitrate. Older 'short' ones of those kinds are looked at again.
+   */
   v?: number;
 }
 
-/** WAV, AIFF and Ogg files left out as too short before their length was measured right: looked at once more */
+/** the version new skip records get (SkippedFile.v) */
+export const SKIP_VERSION = 3;
+
+/** the picked folder a desktop/web ref is in ('desktop:<root>/Albums/x.mp3' -> '<root>') */
+const rootOf = (ref: string): string => {
+  const a = ref.indexOf(':') + 1;
+  const b = ref.indexOf('/', a);
+  return b > a ? ref.slice(a, b) : '';
+};
+
+/** Per picked folder: its songs in the library, what the last look found, what was left out and why. */
+export function rootReports(
+  roots: readonly DeviceRoot[],
+  o: { library: readonly Track[]; scanned: readonly DeviceSong[]; skipped: Record<string, SkippedFile>; gaps: ScanGaps; unsupported?: readonly UnsupportedFiles[]; platform: DevicePlatform },
+): Record<string, RootReport> {
+  const out: Record<string, RootReport> = {};
+  for (const r of roots) out[r.id] = { songs: 0, found: 0, short: 0, duplicates: 0, unreadable: 0, missing: o.gaps.missing.includes(r.label), unsupported: [] };
+  const at = (ref: string) => out[rootOf(ref)];
+  for (const t of o.library) if (t.source === 'device' && refPlatform(t.ref) === o.platform) (at(t.ref) ?? { songs: 0 }).songs++;
+  for (const s of o.scanned) {
+    const r = at(s.ref);
+    if (r) r.found++;
+  }
+  for (const [ref, s] of Object.entries(o.skipped)) {
+    const r = at(ref);
+    if (r && s.why === 'short') r.short++;
+    else if (r) r.duplicates++;
+  }
+  for (const p of o.gaps.unreachable) {
+    const r = at(p);
+    // the whole folder (its own prefix) counts as missing, not as a place in it
+    if (r && p !== `${refPlatform(p)}:${rootOf(p)}/`) r.unreadable++;
+  }
+  for (const u of o.unsupported ?? []) out[u.folder]?.unsupported.push({ ext: u.ext, count: u.count });
+  for (const r of Object.values(out)) r.unsupported.sort((a, b) => b.count - a.count);
+  return out;
+}
+
+/** One line per picked folder for the app's log (desktop.log). */
+export function rootReportLine(label: string, r: RootReport): string {
+  const n = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+  if (r.missing) return `music folder ${label}: not reachable (its ${n(r.songs, 'song')} ${r.songs === 1 ? 'stays' : 'stay'})`;
+  const parts = [`${n(r.songs, 'song')} in the library`, `${n(r.found, 'song file')} found`];
+  if (r.short) parts.push(`${r.short} shorter than 30 s`);
+  if (r.duplicates) parts.push(`${r.duplicates} already in the library`);
+  if (r.unreadable) parts.push(`${n(r.unreadable, 'place')} could not be read`);
+  for (const u of r.unsupported) parts.push(`${n(u.count, `${u.ext} file`)} (type not supported)`);
+  return `music folder ${label}: ${parts.join(', ')}`;
+}
+
+/** how device songs' lengths are measured now (TrackFile.lengthV): 2 = MP3s without a length header from their size */
+export const LENGTH_VERSION = 2;
+
+/** no MPEG audio is above 320 kbps (MPEG-1 Layer III); a little more for tags and cover art */
+const MPEG_MAX_BPS = 340_000;
+
+/**
+ * A device song measured before LENGTH_VERSION whose length is impossible for its file: an MP3 whose bytes over its
+ * length come to more than any MP3 bitrate (its length was counted from the first bytes only). Its tags are read again.
+ */
+export function lengthNeedsCheck(t: Pick<Track, 'durationMs' | 'file' | 'ref'>): boolean {
+  if ((t.file?.lengthV ?? 0) >= LENGTH_VERSION || !(t.durationMs > 0) || !(t.file && t.file.size > 0)) return false;
+  if (!/\.(mp3|mp2|mpga)$/i.test(t.file.name) && t.file.mime !== 'audio/mpeg') return false;
+  return (t.file.size * 8) / (t.durationMs / 1000) > MPEG_MAX_BPS;
+}
+
+/**
+ * Files left out as too short before their length was measured right are looked at once more: WAV, AIFF and Ogg
+ * before version 2, MP3 (and other MPEG audio) before version 3.
+ */
 export function dropStaleSkips(skipped: Record<string, SkippedFile>): Record<string, SkippedFile> {
   const out: Record<string, SkippedFile> = {};
   for (const [ref, s] of Object.entries(skipped)) {
-    if (s.why === 'short' && !s.v && /\.(wav|wave|aif|aiff|ogg|oga|opus)$/i.test(ref)) continue;
+    const v = s.v ?? 0;
+    if (s.why === 'short' && v < 2 && /\.(wav|wave|aif|aiff|ogg|oga|opus)$/i.test(ref)) continue;
+    if (s.why === 'short' && v < 3 && /\.(mp3|mp2|mpga|aac)$/i.test(ref)) continue;
     out[ref] = s;
   }
   return out;
@@ -121,7 +195,7 @@ export function planDeviceSync(library: Track[], scanned: DeviceSong[], opts: Pl
   for (const s of wanted) {
     const have = byRef.get(s.ref);
     if (have) {
-      if (have.file?.size !== s.size || (s.modifiedAt > 0 && have.file?.modifiedAt !== s.modifiedAt)) update.push({ track: have, song: s });
+      if (have.file?.size !== s.size || (s.modifiedAt > 0 && have.file?.modifiedAt !== s.modifiedAt) || lengthNeedsCheck(have)) update.push({ track: have, song: s });
       continue;
     }
     const was = take(byFile.get(fileKey(s.name, s.size))?.find((t) => !paired.has(t.id))) ?? (s.title ? take(movedFrom(leaving.filter((t) => !paired.has(t.id)), s)) : undefined);

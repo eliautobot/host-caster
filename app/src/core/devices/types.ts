@@ -226,6 +226,8 @@ export interface DeviceHub {
   signal(to: string, payload: SignalPayload): Promise<boolean>;
   /** a relay frame to `to` (the hub adds the 16-byte target id) */
   sendBinary(to: string, data: Uint8Array): boolean;
+  /** bytes the hub's socket still holds (relay senders count them as buffered) */
+  readonly bufferedAmount?: number;
   on<K extends keyof DeviceHubEvents>(event: K, cb: (e: DeviceHubEvents[K]) => void): () => void;
 }
 

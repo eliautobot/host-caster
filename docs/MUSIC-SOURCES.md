@@ -31,7 +31,11 @@ no copy and no extra storage.
   notes and files under 30 seconds are left out), shows what it found per folder with a switch for each, and adds the
   songs with their tags and covers. They play from where they are, with seeking. Memory cards count too.
 - **Desktop app:** Library, Add music, **Add a music folder**. The system Music folder is suggested; any other folder
-  works too, and you can add several.
+  works too (also a network folder), and you can add several. Each folder in the list says how many song files it has
+  and how many are in your library, what was left out and why (shorter than 30 seconds, a song you already have),
+  places in it that could not be read, and music files of a kind no browser plays (.wma, .ape and similar): a folder
+  that shows no songs says why. MP3, M4A/AAC, FLAC, Ogg/Opus, WAV, AIFF and WebM play. The same line per folder goes
+  to the app's log (desktop.log) after every look.
 - **Web:** the same, in Chrome and Edge on a computer only (they can keep access to a folder; the browser may ask again
   after a restart unless you choose "Allow on every visit"). Other browsers and phone browsers do not show the option.
 
@@ -56,6 +60,13 @@ device's copy plays. A song you like or play on another device's music keeps its
 that device stops sharing for a while; the like stays on the device where you gave it. Moving or renaming a file in a
 music folder keeps it the same song everywhere (likes, plays, playlists); turning device music off and on again can
 make it a new song on your other devices. Details: docs/SELF-HOSTING.md (Your devices) and docs/PRIVACY.md (2a).
+
+When the connection to the other device stops answering (a network change, a router dropping the path), the next song
+notices within about 8 seconds, a new connection opens and the song plays; the start of the next song is fetched while
+one plays, so songs follow each other without a wait. A song that still cannot play says why: the device is offline,
+it could not be reached, it is busy, the song is no longer there, or its music folder (a slow network drive) took too
+long; each one is also a line in the log (desktop.log on the desktop app). The sharing device's automatic look at its
+music folders waits while it is sending songs, so the next song does not wait behind it.
 
 ## Server library
 

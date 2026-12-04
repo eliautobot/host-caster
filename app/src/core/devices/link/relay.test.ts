@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { ephemeralPair, relaySessionKey } from '../crypto';
 import { RELAY_HEADER_BYTES, RelayTransport, newSid, relayTag, tagKey, type RelayHub } from './relay';
+import { BUFFER_HIGH, MAX_CHUNK } from './protocol';
 import { Link } from './session';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** two devices on a fake hub: binary frames are delivered to the other side's transport (async, in order) */
-async function relayPair(opts: { tamper?: (msg: Uint8Array, n: number) => Uint8Array | undefined } = {}) {
+/**
+ * two devices on a fake hub: binary frames are delivered to the other side's transport (async, in order). `socket`:
+ * the serving side's socket sends only `bytesPerTick` every `tickMs` and says what it still holds (bufferedAmount).
+ */
+async function relayPair(opts: { tamper?: (msg: Uint8Array, n: number) => Uint8Array | undefined; socket?: { bytesPerTick: number; tickMs: number; max: number } } = {}) {
   const sid = newSid();
   const a = await ephemeralPair();
   const b = await ephemeralPair();
@@ -15,12 +19,34 @@ async function relayPair(opts: { tamper?: (msg: Uint8Array, n: number) => Uint8A
   let n = 0;
   let ta!: RelayTransport;
   let tb!: RelayTransport;
+  const sock = opts.socket;
+  const held: { to: string; msg: Uint8Array }[] = [];
+  let heldBytes = 0;
+  const drain = () => {
+    let budget = sock!.bytesPerTick;
+    while (held.length && budget > 0) {
+      const { to, msg } = held.shift()!;
+      heldBytes -= msg.length;
+      budget -= msg.length;
+      (to === 'B' ? tb : ta).receive(msg);
+    }
+    if (held.length) setTimeout(drain, sock!.tickMs);
+  };
   const hub = (from: string): RelayHub => ({
     sendBinary(to, data) {
       wire.push({ from, msg: data.slice() });
       const msg = opts.tamper ? opts.tamper(data.slice(), n++) : data.slice();
-      if (msg) setTimeout(() => (to === 'B' ? tb : ta).receive(msg), 0);
+      if (!msg) return true;
+      if (sock && from === 'B') {
+        held.push({ to, msg });
+        heldBytes += msg.length;
+        sock.max = Math.max(sock.max, heldBytes);
+        if (held.length === 1) setTimeout(drain, sock.tickMs);
+      } else setTimeout(() => (to === 'B' ? tb : ta).receive(msg), 0);
       return true;
+    },
+    get bufferedAmount() {
+      return from === 'B' ? heldBytes : 0;
     },
   });
   // the player's key is still on its way when its transport is made (it waits for relay-ack)
@@ -163,6 +189,49 @@ describe('relay sessions', () => {
     expect(got.length).toBe(bytes.length);
     expect(Buffer.from(bytes).equals(got)).toBe(true);
     expect(player.stats().transport).toBe('relay');
+    player.close();
+    server.close();
+  });
+
+  it("a relay sender counts what the hub's socket still holds: a slow socket never piles up a song", async () => {
+    const socket = { bytesPerTick: 64 * 1024, tickMs: 5, max: 0 };
+    const { ta, tb } = await relayPair({ socket });
+    const bytes = new Uint8Array(3_000_000).map((_, i) => i % 249);
+    const player = new Link({ me: 'A', peer: 'B', role: 'player', transport: ta, serves: false });
+    const server = new Link({
+      me: 'B',
+      peer: 'A',
+      role: 'server',
+      transport: tb,
+      serves: true,
+      respond: (_r, out) => {
+        void (async () => {
+          out.head({ total: bytes.length, start: 0, end: bytes.length - 1, mime: 'audio/flac' });
+          await out.write(bytes);
+          out.end();
+        })();
+      },
+    });
+    await player.ready;
+    let got = 0;
+    const done = new Promise<string>((resolve) => {
+      const h = player.read(
+        { song: 's1', start: 0, window: 3_000_000 },
+        {
+          head: () => undefined,
+          data: (b) => {
+            got += b.length;
+            h.consumed(b.length);
+          },
+          end: () => resolve('end'),
+          error: (code) => resolve(code),
+        },
+      );
+    });
+    expect(await done).toBe('end');
+    expect(got).toBe(bytes.length);
+    // the whole song had credit, yet the socket never held more than the send buffer allows (plus a frame or so)
+    expect(socket.max).toBeLessThanOrEqual(BUFFER_HIGH + 2 * (MAX_CHUNK + 64));
     player.close();
     server.close();
   });

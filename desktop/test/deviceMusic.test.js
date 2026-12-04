@@ -40,6 +40,28 @@ describe('walk', () => {
     assert.equal((await walk(music, { maxFiles: 1 })).length, 1);
   });
 
+  it('counts music files of kinds that do not play here, per kind', async () => {
+    const wma = join(tmp, 'Windows Media');
+    mkdirSync(join(wma, 'Album'), { recursive: true });
+    for (const name of ['Album/01.wma', 'Album/02.WMA', 'Album/03.ape', 'Album/cover.jpg', 'Album/04.mp3']) writeFileSync(join(wma, name), 'x');
+    const unsupported = new Map();
+    const files = await walk(wma, { unsupported });
+    assert.deepEqual(files.map((f) => f.rel), ['Album/04.mp3']);
+    assert.deepEqual([...unsupported].sort(), [['.ape', 1], ['.wma', 2]]);
+    // and in the report, per picked folder
+    let pick = wma;
+    const dir = mkdtempSync(join(tmpdir(), 'hc-state-'));
+    const dm = createDeviceMusic(join(dir, 'music-folders.json'), { musicDir: () => null, pickFolder: async () => pick });
+    await dm.addFolder();
+    const r = await dm.scanReport();
+    assert.deepEqual(r.unsupported.sort((a, b) => a.ext.localeCompare(b.ext)), [
+      { folder: folderId(wma), ext: '.ape', count: 1 },
+      { folder: folderId(wma), ext: '.wma', count: 2 },
+    ]);
+    pick = null;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it('a folder it cannot read is reported, not taken as empty', async () => {
     const problems = [];
     assert.deepEqual(await walk(join(tmp, 'not-there'), { problems }), []);

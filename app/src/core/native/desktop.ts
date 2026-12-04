@@ -99,7 +99,12 @@ export interface DesktopMusicBridge {
   removeFolder(id: string): Promise<void>;
   scan(): Promise<DesktopMusicFile[]>;
   /** 0.1.18: scan() plus what could not be read right now ('' rel = the whole folder) */
-  scanReport?(): Promise<{ files: DesktopMusicFile[]; problems: { folder: string; rel: string; code: string; file?: boolean }[] }>;
+  scanReport?(): Promise<{
+    files: DesktopMusicFile[];
+    problems: { folder: string; rel: string; code: string; file?: boolean }[];
+    /** 0.1.23: music files of kinds that do not play here (.wma ...), per folder */
+    unsupported?: { folder: string; ext: string; count: number }[];
+  }>;
   /** 0.1.18: the folder moved; the picker chooses its new place (null = cancelled) */
   relocateFolder?(id: string): Promise<DesktopMusicFolder | null>;
 }

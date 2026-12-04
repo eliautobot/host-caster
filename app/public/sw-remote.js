@@ -15,6 +15,8 @@
   const PREFIX = '/_hc_remote/';
   /** bridge protocol version; the page checks it with {type: 'hc-remote-ping'} */
   const VERSION = 2; // sw.js imports sw-remote.js?v=<VERSION>: change both together
+  // the last word for a page that stopped answering: the page's own limits (8 s link check, 20 s file limit on the
+  // serving device, 25 s slow_read) and the player's (20 s for a song that shows nothing) come first
   const HEAD_TIMEOUT_MS = 30000;
   const RANGE = /^bytes\s*=\s*(\d+)\s*-\s*(\d*)$/i;
 
@@ -64,11 +66,16 @@
     return out;
   }
 
-  /** HTTP status for a {fail: {code}} that came before the head */
+  /**
+   * HTTP status for a {fail: {code}} that came before the head. The player says why from the page's own note of the
+   * code (core/devices/remoteInfo.ts); the status is for the network log.
+   */
   function statusForFail(code) {
     if (code === 'not_found') return 404;
     if (code === 'bad_range') return 416;
     if (code === 'busy' || code === 'offline' || code === 'unreachable' || code === 'not_sharing') return 503;
+    // the serving device's music folder, or the device itself, took too long to read the song
+    if (code === 'read_timeout' || code === 'slow_read') return 504;
     return 502;
   }
 

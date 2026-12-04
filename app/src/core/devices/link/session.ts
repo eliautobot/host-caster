@@ -1,10 +1,18 @@
 // Your devices: one link between a player device and a serving device, over a Transport (peer.ts or relay.ts).
 // Requests are multiplexed by id. Each READ/ART has its own credit: the sender never sends more than the request's
 // window plus what the receiver granted with CREDIT (it grants as its consumer reads), and it also waits while the
-// transport holds more than BUFFER_HIGH (until BUFFER_LOW).
+// transport holds more than BUFFER_HIGH (until BUFFER_LOW). A song request starts with a small window that grows as it
+// is read (READ_START_WINDOW up to READ_MAX_WINDOW), and the send buffer is kept small: on the one ordered channel a
+// new song's HEAD or a seek never waits behind much of a song nobody reads any more. A cancelled request's bytes not
+// handed to the transport yet are never sent.
 // FETCH (v2): the requester sends FETCH then its body as BODY frames (behind the transport's buffer, no credit: the
 // serving side takes at most MAX_FETCH_BODY and refuses more at once); the serving side collects the body and hands
 // the whole request to its fetch responder (gateway.ts), whose answer is RESP + DATA + END within credit like a song.
+// A song request whose HEAD is late makes the player check the link (READ_START_MS, then a ping): no answer and the
+// link closes ('no-answer', its requests fail with no_answer and are asked again on a new link); an answer means the
+// other device is there but slow to read the file, and the request waits longer (READ_HEAD_MS, then slow_read).
+// A song request given up (cancelled, timed out) leaves the link in doubt until the other side sends anything again:
+// LinkManager.ensure() checks such a link before the next song goes over it.
 import {
   BUFFER_HIGH,
   DEFAULT_WINDOW,
@@ -12,6 +20,8 @@ import {
   MAX_FETCH_BODY,
   PROTOCOL_VERSION,
   ProtocolError,
+  READ_MAX_WINDOW,
+  READ_START_WINDOW,
   clampWindow,
   decodeFrame,
   encodeData,
@@ -33,8 +43,13 @@ export interface ReadHandlers {
   head(head: HeadBody): void;
   data(bytes: Uint8Array): void;
   end(): void;
-  /** `code`: an ERROR code from the serving device, or 'link_lost' */
+  /**
+   * `code`: an ERROR code from the serving device, or this side's own: 'link_lost' (the link closed), 'no_answer' (the
+   * link was checked and the other device did not answer), 'slow_read' (it answers but did not send the song in time)
+   */
   error(code: string, message: string): void;
+  /** a song's HEAD is late, the link was checked and the other device answered: it is still reading the file */
+  slow?(): void;
 }
 
 /** A FETCH's answer as it arrives (requester side). */
@@ -105,6 +120,14 @@ export interface LinkOptions {
    * Default 3 min; 0 = never.
    */
   creditWaitMs?: number;
+  /** player side: a song request without its HEAD this long checks the link (default READ_START_MS; 0 = never) */
+  readStartMs?: number;
+  /** the check's ping must answer within this long, else the link closes (default READ_CHECK_MS) */
+  readCheckMs?: number;
+  /** a song request whose device answered the check fails with slow_read this long after it was asked (READ_HEAD_MS) */
+  readHeadMs?: number;
+  /** the sender waits while the transport holds more than this (default BUFFER_HIGH) */
+  bufferHigh?: number;
 }
 
 export interface LinkStats {
@@ -119,6 +142,8 @@ export interface LinkStats {
   requests: number;
   openedAt: number;
   lastUsedAt: number;
+  /** the last time anything came from the other device */
+  lastHeardAt: number;
 }
 
 /** The request stopped because it was cancelled or the link closed. */
@@ -128,15 +153,40 @@ export class LinkAbort extends Error {
 
 const PING_TIMEOUT_MS = 5000;
 export const CREDIT_WAIT_MS = 180_000;
+/**
+ * A song request's HEAD normally comes within a round trip plus the serving device opening the file. Not within this
+ * long: the link is checked (a link can die without closing: a data channel that stopped carrying anything).
+ */
+export const READ_START_MS = 8000;
+/** the check: a ping that must answer within this long */
+export const READ_CHECK_MS = 3000;
+/**
+ * The other device answered the check but has not sent the song: it is slow reading the file (a music folder on a
+ * network drive). The request fails with slow_read this long after it was asked. Below the bridges' 30 s head limit,
+ * and above the serving device's own file limit (serve.ts FILE_START_MS), which says read_timeout first.
+ */
+export const READ_HEAD_MS = 25_000;
+
+/** credit is granted in steps of a quarter of the window (at most 256 KB), not for every chunk read */
+const grantStep = (window: number) => Math.max(1, Math.min(256 * 1024, Math.floor(window / 4)));
 
 interface PendingRead {
-  handlers: Partial<Pick<ReadHandlers, 'head'>> & Partial<Pick<FetchHandlers, 'resp'>> & Pick<ReadHandlers, 'data' | 'end' | 'error'>;
+  handlers: Partial<Pick<ReadHandlers, 'head' | 'slow'>> & Partial<Pick<FetchHandlers, 'resp'>> & Pick<ReadHandlers, 'data' | 'end' | 'error'>;
   received: number;
   granted: number;
   ungranted: number;
   step: number;
+  /** bytes the sender may have on their way now; grows with each grant up to maxWindow */
+  window: number;
+  maxWindow: number;
   /** a READ (keeps the link longer, see songIdleMs) */
   song: boolean;
+  /** when it was asked */
+  askedAt: number;
+  /** its HEAD came */
+  headed: boolean;
+  /** the late-HEAD check (song requests on the player side) */
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 class Answer implements Outgoing {
@@ -278,6 +328,12 @@ export class Link {
   private requests = 0;
   private readonly openedAt = Date.now();
   private lastUsedAt = Date.now();
+  /** the last time a frame came from the other device */
+  private lastHeardAt = Date.now();
+  /** a song request was given up (cancelled, timed out) and nothing came from the other device since */
+  private doubt = false;
+  /** the check (ping) running now, shared by everyone who asks */
+  private checking?: Promise<boolean>;
   /** the last time a song request (READ) ended on this link (0 = never) */
   private lastSongAt = 0;
 
@@ -361,15 +417,45 @@ export class Link {
       requests: this.requests,
       openedAt: this.openedAt,
       lastUsedAt: this.lastUsedAt,
+      lastHeardAt: this.lastHeardAt,
     };
+  }
+
+  /**
+   * Nothing shows the link still works: a song request on it was given up (cancelled, timed out) and nothing came from
+   * the other device since, or nothing came for `quietMs` and no request is in flight. ensure() pings such a link
+   * before the next song goes over it.
+   */
+  needsCheck(quietMs: number): boolean {
+    if (this.closed) return false;
+    if (this.doubt) return true;
+    return !this.active && Date.now() - this.lastHeardAt > quietMs;
+  }
+
+  /** Pings the other device (one ping at a time, shared): true when it answered within `timeoutMs`. */
+  check(timeoutMs = READ_CHECK_MS): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
+    this.checking ??= this.ping(timeoutMs).then(
+      () => true,
+      () => false,
+    );
+    const p = this.checking;
+    void p.then(() => {
+      if (this.checking === p) this.checking = undefined;
+    });
+    return p;
   }
 
   // ---------------------------------------------------------------------------------------------- player side
 
-  /** Asks for bytes of a song. */
+  /**
+   * Asks for bytes of a song. Without a `window` the request starts at READ_START_WINDOW and grows as it is consumed
+   * (up to READ_MAX_WINDOW); with one, it keeps that window.
+   */
   read(body: Omit<ReadBody, 'window'> & { window?: number }, handlers: ReadHandlers): ReadHandle {
-    const window = clampWindow(body.window ?? DEFAULT_WINDOW);
-    return this.request(window, handlers, (req) => ({ type: 'read', req, body: { ...body, window } }), true);
+    const window = clampWindow(body.window ?? READ_START_WINDOW);
+    const max = body.window === undefined ? Math.max(window, READ_MAX_WINDOW) : window;
+    return this.request(window, handlers, (req) => ({ type: 'read', req, body: { ...body, window } }), true, max);
   }
 
   /** Asks for a cover thumbnail (HEAD, DATA, END). */
@@ -432,7 +518,7 @@ export class Link {
     });
   }
 
-  private request(window: number, handlers: PendingRead['handlers'], frame: (req: number) => Frame, song = false): ReadHandle {
+  private request(window: number, handlers: PendingRead['handlers'], frame: (req: number) => Frame, song = false, maxWindow = window): ReadHandle {
     const req = this.nextReq;
     this.nextReq = this.nextReq >= 0xffff_fff0 ? 1 : this.nextReq + 1;
     const link = this;
@@ -440,11 +526,24 @@ export class Link {
       queueMicrotask(() => handlers.error('link_lost', 'The connection closed'));
       return { req, consumed: () => undefined, cancel: () => undefined };
     }
-    const pending: PendingRead = { handlers, received: 0, granted: window, ungranted: 0, step: Math.max(1, Math.min(256 * 1024, Math.floor(window / 4))), song };
+    const pending: PendingRead = {
+      handlers,
+      received: 0,
+      granted: window,
+      ungranted: 0,
+      step: grantStep(window),
+      window,
+      maxWindow,
+      song,
+      askedAt: Date.now(),
+      headed: false,
+    };
     this.reads.set(req, pending);
     this.requests++;
     this.touch();
     this.sendFrame(frame(req));
+    const startMs = this.opts.readStartMs ?? READ_START_MS;
+    if (song && this.role === 'player' && startMs > 0) pending.timer = setTimeout(() => this.lateHead(req, pending), startMs);
     return {
       req,
       consumed(bytes: number) {
@@ -453,17 +552,57 @@ export class Link {
         if (pending.ungranted >= pending.step) {
           const n = pending.ungranted;
           pending.ungranted = 0;
-          pending.granted += n;
-          link.sendFrame({ type: 'credit', req, bytes: n });
+          // the consumer reads: the window doubles with each grant, up to its largest (a request let go before it was
+          // read much never had more than the small start window on its way)
+          const grow = Math.min(pending.window, pending.maxWindow - pending.window);
+          pending.window += grow;
+          pending.step = grantStep(pending.window);
+          pending.granted += n + grow;
+          link.sendFrame({ type: 'credit', req, bytes: n + grow });
         }
       },
       cancel() {
         if (link.reads.get(req) !== pending) return;
-        link.reads.delete(req);
+        link.drop(req, pending);
         if (!link.closed) link.sendFrame({ type: 'cancel', req });
+        // giving up says nothing about the link: until the other side sends something again, it is checked before reuse
+        if (pending.song) link.doubt = true;
         link.finished(pending.song);
       },
     };
+  }
+
+  /** the request leaves the table (and its late-HEAD check stops) */
+  private drop(req: number, p: PendingRead) {
+    this.reads.delete(req);
+    clearTimeout(p.timer);
+    p.timer = undefined;
+  }
+
+  /** a song's HEAD did not come in time: is the other device still there? */
+  private lateHead(req: number, p: PendingRead) {
+    p.timer = undefined;
+    if (this.reads.get(req) !== p || p.headed || this.closed) return;
+    void this.check(this.opts.readCheckMs ?? READ_CHECK_MS).then((alive) => {
+      if (this.closed) return;
+      // no answer: the link is dead without having closed; its requests fail with no_answer (asked again on a new link)
+      if (!alive) return this.close('no-answer');
+      if (this.reads.get(req) !== p || p.headed) return;
+      // it answers: it is still reading the file (a slow disk or network drive); wait longer, then say so
+      p.handlers.slow?.();
+      const left = (this.opts.readHeadMs ?? READ_HEAD_MS) - (Date.now() - p.askedAt);
+      p.timer = setTimeout(() => this.headTimeout(req, p), Math.max(0, left));
+    });
+  }
+
+  private headTimeout(req: number, p: PendingRead) {
+    p.timer = undefined;
+    if (this.reads.get(req) !== p || p.headed || this.closed) return;
+    this.drop(req, p);
+    this.sendFrame({ type: 'cancel', req });
+    this.doubt = true;
+    this.finished(p.song);
+    p.handlers.error('slow_read', 'The other device took too long to read the song');
   }
 
   // ---------------------------------------------------------------------------------------------- frames
@@ -495,7 +634,8 @@ export class Link {
 
   /** @internal resolves when the transport has room (below BUFFER_HIGH) */
   async room(): Promise<void> {
-    while (!this.closed && this.transport.bufferedAmount > BUFFER_HIGH) await this.transport.whenLow();
+    const high = this.opts.bufferHigh ?? BUFFER_HIGH;
+    while (!this.closed && this.transport.bufferedAmount > high) await this.transport.whenLow();
     if (this.closed) throw new LinkAbort('Link closed');
   }
 
@@ -510,6 +650,9 @@ export class Link {
   private receive(bytes: Uint8Array) {
     if (this.closed) return;
     this.bytesIn += bytes.length;
+    // anything from the other device shows the link works
+    this.lastHeardAt = Date.now();
+    this.doubt = false;
     let f: Frame;
     try {
       f = decodeFrame(bytes);
@@ -543,8 +686,14 @@ export class Link {
         a.abort();
         return this.finished(a.song);
       }
-      case 'head':
-        return this.reads.get(f.req)?.handlers.head?.(f.body);
+      case 'head': {
+        const p = this.reads.get(f.req);
+        if (!p) return;
+        p.headed = true;
+        clearTimeout(p.timer);
+        p.timer = undefined;
+        return p.handlers.head?.(f.body);
+      }
       case 'data': {
         const p = this.reads.get(f.req);
         if (!p) return; // cancelled: frames in flight
@@ -555,14 +704,14 @@ export class Link {
       case 'end': {
         const p = this.reads.get(f.req);
         if (!p) return;
-        this.reads.delete(f.req);
+        this.drop(f.req, p);
         this.finished(p.song);
         return p.handlers.end();
       }
       case 'error': {
         const p = this.reads.get(f.req);
         if (!p) return;
-        this.reads.delete(f.req);
+        this.drop(f.req, p);
         this.finished(p.song);
         return p.handlers.error(f.body.code, f.body.message);
       }
@@ -684,7 +833,10 @@ export class Link {
     for (const p of this.pings.values()) p();
     this.pings.clear();
     this.rejectReady(new Error(`Link closed (${reason})`));
-    for (const p of reads) p.handlers.error('link_lost', 'The connection was lost');
+    for (const p of reads) clearTimeout(p.timer);
+    // closed because the other device did not answer a check: its requests say so (and are asked again on a new link)
+    const [code, message] = reason === 'no-answer' ? ['no_answer', 'The other device did not answer'] : ['link_lost', 'The connection was lost'];
+    for (const p of reads) p.handlers.error(code, message);
     const cbs = this.closeCbs;
     this.closeCbs = [];
     for (const cb of cbs) cb(reason);

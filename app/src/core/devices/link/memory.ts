@@ -10,6 +10,11 @@ export interface MemoryTransportOptions {
   bandwidth?: number;
   /** ms per tick (default 0) */
   tickMs?: number;
+  /**
+   * Frames that left the send buffer arrive this much later (default 0: with the tick). Like a data channel, bytes on
+   * their way no longer count in bufferedAmount: a far link needs no bigger send buffer, only more credit.
+   */
+  latencyMs?: number;
 }
 
 export class MemoryTransport implements Transport {
@@ -96,13 +101,19 @@ export class MemoryTransport implements Transport {
   private pump() {
     this.timer = undefined;
     let budget = this.opts.bandwidth ?? Infinity;
+    const out: Uint8Array[] = [];
     while (this.queue.length && budget > 0 && !this.closed) {
       const frame = this.queue.shift()!;
       this.queued -= frame.length;
       budget -= frame.length;
-      const peer = this.peer;
-      if (peer && !peer.closed) peer.deliver(frame);
+      out.push(frame);
     }
+    const arrive = () => {
+      const peer = this.peer;
+      for (const frame of out) if (peer && !peer.closed && !this.closed) peer.deliver(frame);
+    };
+    if (this.opts.latencyMs && out.length) setTimeout(arrive, this.opts.latencyMs);
+    else arrive();
     if (this.queued <= BUFFER_LOW) this.low.wake();
     if (this.queue.length && !this.closed) this.schedule();
   }

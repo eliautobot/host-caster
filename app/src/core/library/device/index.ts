@@ -6,6 +6,7 @@ import { db, getBlob, kvGet, kvSet, putBlob, saveTracks } from '../../db';
 import { desktop } from '../../native/desktop';
 import { defaultSongId, freshSongId } from '../../devices/remoteTracks';
 import { onForeground } from '../../native/links';
+import { isServingSongs, servingQuietMs, whenNotServing } from '../../devices/serving';
 import type { Draft, Track } from '../../types';
 import { createEmitter } from '../../util/emitter';
 import { AddingTracker, type AddingActivity } from '../activity';
@@ -13,9 +14,35 @@ import { DuplicateIndex, hereTracks } from '../dedupe';
 import { hash53, titleFromFileName } from '../text';
 import { deleteTracks } from '../tracks';
 import { notMusic } from './filters';
-import { dropStaleSkips, fileSig, inGap, isDuplicateSong, movedFrom, planDeviceSync, refPlatform, rememberSong, type DevicePlan, type SkippedFile } from './plan';
+import {
+  dropStaleSkips,
+  fileSig,
+  inGap,
+  isDuplicateSong,
+  LENGTH_VERSION,
+  movedFrom,
+  planDeviceSync,
+  refPlatform,
+  rememberSong,
+  rootReportLine,
+  rootReports,
+  SKIP_VERSION,
+  type DevicePlan,
+  type SkippedFile,
+} from './plan';
 import { devicePlatform, scannerFor } from './scanners';
-import { DEFAULT_DEVICE_SETTINGS, type DeviceAccess, type DeviceMusicSettings, type DevicePlatform, type DeviceRoot, type DeviceScanner, type DeviceSong, type ScanGaps } from './types';
+import {
+  DEFAULT_DEVICE_SETTINGS,
+  type DeviceAccess,
+  type DeviceMusicSettings,
+  type DevicePlatform,
+  type DeviceRoot,
+  type DeviceScanner,
+  type DeviceSong,
+  type RootReport,
+  type ScanGaps,
+  type UnsupportedFiles,
+} from './types';
 
 export * from './types';
 export { devicePlatform, webFoldersSupported } from './scanners';
@@ -29,9 +56,19 @@ const SKIPPED_KEY = 'devicemusic:skipped';
  * thousands of songs that is minutes of work, so not on every return to the window)
  */
 const RESCAN_GAP_MS = 20 * 60_000;
+/**
+ * The automatic look waits while this device sends songs to another of the person's devices (Your devices) and this
+ * long after the last one: both read the same disk or network drive, and the other device's next song should not wait
+ * behind thousands of file checks. It waits at most SERVING_WAIT_MAX_MS.
+ */
+const SERVING_QUIET_MS = 30_000;
+const SERVING_WAIT_MAX_MS = 30 * 60_000;
 const BATCH = 50;
-/** files whose tags are read at the same time (each one waits on the disk or the network, not on this device) */
-const TAGS_AT_ONCE = 6;
+/**
+ * files whose tags are read at the same time (each one waits on the disk or the network, not on this device): on a
+ * network folder 16 at once added songs twice as fast as 6 (the desktop app reads files with as many workers)
+ */
+const TAGS_AT_ONCE = 16;
 /** the progress shown at most this often (a re-render per song slowed adding thousands) */
 const PROGRESS_EVERY_MS = 150;
 /** an automatic look never takes out more than this many songs (or this share of them) without asking */
@@ -59,6 +96,8 @@ export interface DeviceMusicState {
   suggested?: string;
   /** what the last look could not read right now (their songs stay) */
   gaps?: ScanGaps;
+  /** desktop: per picked folder (DeviceRoot.id), what it holds and what became of it */
+  rootReports?: Record<string, RootReport>;
   /** an automatic look found many songs gone and took none out: they go only when the person says so */
   held?: { count: number };
   /** the results shown are from the last look; a fresh one is running */
@@ -96,6 +135,7 @@ class DeviceMusic {
   private _state: DeviceMusicState = { settings: DEFAULT_DEVICE_SETTINGS, access: 'unsupported', phase: 'idle', roots: [] };
   private scanned: DeviceSong[] = [];
   private gaps: ScanGaps = { unreachable: [], missing: [] };
+  private unsupported: UnsupportedFiles[] = [];
   /** when `scanned` was listed (0 = not this session) */
   private scannedAt = 0;
   private busy?: Promise<unknown>;
@@ -193,11 +233,20 @@ class DeviceMusic {
       const r = await scanner.scanFull();
       this.scanned = r.songs;
       this.gaps = r.gaps;
+      this.unsupported = r.unsupported ?? [];
     } else {
       this.scanned = await scanner.scan();
       this.gaps = { unreachable: [], missing: [] };
+      this.unsupported = [];
     }
     this.scannedAt = Date.now();
+  }
+
+  /** what each picked folder holds and what became of it (the sheet, the log) */
+  private reports(library: readonly Track[], platform: DevicePlatform): Record<string, RootReport> | undefined {
+    const roots = this._state.roots;
+    if (!roots.length) return undefined;
+    return rootReports(roots, { library, scanned: this.scanned, skipped: this.skipped, gaps: this.gaps, unsupported: this.unsupported, platform });
   }
 
   private plan(library: Track[], platform: DevicePlatform): DevicePlan {
@@ -213,12 +262,15 @@ class DeviceMusic {
       const scanner = await scannerFor();
       if (!scanner) return undefined;
       const earlier = this.scannedAt > 0;
-      if (earlier) this.set({ phase: 'idle', plan: this.plan(await db.tracks.toArray(), scanner.platform), gaps: this.gaps, checking: true, error: undefined });
-      else this.set({ phase: 'scanning', error: undefined });
+      if (earlier) {
+        const library = await db.tracks.toArray();
+        this.set({ phase: 'idle', plan: this.plan(library, scanner.platform), gaps: this.gaps, rootReports: this.reports(library, scanner.platform), checking: true, error: undefined });
+      } else this.set({ phase: 'scanning', error: undefined });
       try {
         await this.scanNow(scanner);
-        const plan = this.plan(await db.tracks.toArray(), scanner.platform);
-        this.set({ phase: 'idle', plan, gaps: this.gaps, checking: false });
+        const library = await db.tracks.toArray();
+        const plan = this.plan(library, scanner.platform);
+        this.set({ phase: 'idle', plan, gaps: this.gaps, rootReports: this.reports(library, scanner.platform), checking: false });
         return plan;
       } catch (err) {
         this.set(earlier ? { checking: false } : { phase: 'error', error: message(err), checking: false });
@@ -315,7 +367,7 @@ class DeviceMusic {
           }
           const why = notMusic(song) ? 'short' : s.needsTags && isDuplicateSong(index, songMeta(song)) ? 'duplicate' : undefined;
           if (why) {
-            this.skipped[s.ref] = { sig: fileSig(s), why, v: 2 };
+            this.skipped[s.ref] = { sig: fileSig(s), why, v: SKIP_VERSION };
             result.skipped++;
             tracker.finish(s.ref, why, song);
             show();
@@ -374,13 +426,16 @@ class DeviceMusic {
         await kvSet(SKIPPED_KEY, this.skipped);
         // stopped by the person: not picked up again by itself (the sheet offers to continue)
         await this.saveSettings({ enabled: true, pending: false, lastScanAt: Date.now() });
-        const after = this.plan(await db.tracks.toArray(), scanner.platform);
+        const now = await db.tracks.toArray();
+        const after = this.plan(now, scanner.platform);
+        const reports = this.reports(now, scanner.platform);
         this.stopAsked = false;
-        this.set({ phase: 'idle', progress: undefined, result: finalResult, plan: after, activity: last, held: held ? { count: held } : undefined });
+        this.set({ phase: 'idle', progress: undefined, result: finalResult, plan: after, rootReports: reports, activity: last, held: held ? { count: held } : undefined });
         const kept = plan.unreachable ? `, ${plan.unreachable} kept (could not read ${this.gaps.missing.length ? this.gaps.missing.join(', ') : 'part of a folder'} right now)` : '';
         const stopNote = finalResult.stopped ? `, stopped by the person with ${left} left` : '';
         logLine('info', `music folders ${opts.quiet ? '(automatic)' : ''}: ${result.added} added, ${result.updated} updated, ${result.removed} removed, ${result.skipped} skipped${kept}${stopNote}`);
         if (held) logLine('warn', `music folders: ${held} songs were not found and were kept until the person confirms (an automatic look never removes that many)`);
+        for (const r of this._state.roots) if (reports?.[r.id]) logLine(reports[r.id]!.missing || !reports[r.id]!.found ? 'warn' : 'info', rootReportLine(r.label, reports[r.id]!));
         return finalResult;
       } catch (err) {
         logLine('warn', `music folders: stopped: ${message(err)}`);
@@ -437,9 +492,31 @@ class DeviceMusic {
     if (!settings.autoUpdate && !resume) return;
     if (!resume && Date.now() - this.lastAuto < RESCAN_GAP_MS) return;
     this.lastAuto = Date.now();
+    const waited = await this.quietFromServing();
+    if (waited >= 1000) logLine('info', `music folders: the automatic look waited ${Math.round(waited / 1000)} s while songs were sent to another device`);
     await this.refresh();
     if (this._state.access !== 'granted') return;
     await this.sync({ quiet: true, fresh: true });
+  }
+
+  /** the quiet time the automatic look waits for after songs were sent to another device (tests shorten it) */
+  servingQuietMs = SERVING_QUIET_MS;
+
+  /** Waits until no song is being sent to another device and none was for a little while; returns the ms it waited. */
+  private async quietFromServing(): Promise<number> {
+    const start = Date.now();
+    const until = start + SERVING_WAIT_MAX_MS;
+    for (;;) {
+      const now = Date.now();
+      const quiet = servingQuietMs(now);
+      if (quiet >= this.servingQuietMs || now >= until) return now - start;
+      if (isServingSongs()) {
+        const stop = new AbortController();
+        const timer = setTimeout(() => stop.abort(), until - now);
+        await whenNotServing(stop.signal);
+        clearTimeout(timer);
+      } else await new Promise((r) => setTimeout(r, Math.min(this.servingQuietMs - quiet, until - now)));
+    }
   }
 
   private async withTags(s: DeviceSong): Promise<DeviceSong & { picture?: { data: Uint8Array; mime: string } }> {
@@ -523,7 +600,7 @@ export function toDraft(s: DeviceSong, artworkId: string | undefined): Draft<Tra
     ref: s.ref,
     playCount: 0,
     addedAt: Date.now(),
-    file: { name: s.name, path: s.path, size: s.size, mime: s.mime, modifiedAt: s.modifiedAt },
+    file: { name: s.name, path: s.path, size: s.size, mime: s.mime, modifiedAt: s.modifiedAt, lengthV: LENGTH_VERSION },
   };
 }
 

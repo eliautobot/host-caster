@@ -50,12 +50,17 @@ export function artistIdOf(name: string): string {
   return `ar-${hash53(norm(name || UNKNOWN_ARTIST))}`;
 }
 
+// one collator each, made once: localeCompare with options builds a new one on every comparison, which is what made
+// sorting (and grouping) a big library slow
+const byBase = new Intl.Collator(undefined, { sensitivity: 'base' }).compare;
+const byBaseNumeric = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true }).compare;
+
 /** album order: disc, track number, then title */
 export function byAlbumOrder(a: Track, b: Track): number {
   return (
     (a.discNo ?? 1) - (b.discNo ?? 1) ||
     (a.trackNo ?? 9999) - (b.trackNo ?? 9999) ||
-    a.title.localeCompare(b.title, undefined, { sensitivity: 'base' })
+    byBase(a.title, b.title)
   );
 }
 
@@ -78,7 +83,7 @@ export function groupAlbums(tracks: readonly Track[]): Album[] {
   }
   const out = [...map.values()];
   for (const al of out) al.tracks.sort(byAlbumOrder);
-  return out.sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }));
+  return out.sort((a, b) => byBase(a.title, b.title));
 }
 
 export function groupArtists(tracks: readonly Track[]): Artist[] {
@@ -94,11 +99,11 @@ export function groupArtists(tracks: readonly Track[]): Artist[] {
   }
   const out = [...map.values()];
   for (const ar of out) ar.albums = groupAlbums(ar.tracks);
-  return out.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  return out.sort((a, b) => byBase(a.name, b.name));
 }
 
 export function sortTracks(tracks: readonly Track[], sort: TrackSort): Track[] {
-  const cmp = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true });
+  const cmp = byBaseNumeric;
   const list = tracks.slice();
   switch (sort) {
     case 'title':
@@ -116,18 +121,39 @@ export function sortTracks(tracks: readonly Track[], sort: TrackSort): Track[] {
   }
 }
 
+/** a song's searchable text, normalized once per song (and again only when its tags change) */
+const searchText = new WeakMap<Track, { raw: string; hay: string }>();
+function hayOf(t: Track): string {
+  const raw = `${t.title} ${t.artist} ${t.albumArtist ?? ''} ${t.album} ${t.genre ?? ''}`;
+  const hit = searchText.get(t);
+  if (hit?.raw === raw) return hit.hay;
+  const hay = norm(raw);
+  searchText.set(t, { raw, hay });
+  return hay;
+}
+
 /** Every word must appear in title, artist, album or genre. */
 export function searchTracks(tracks: readonly Track[], query: string): Track[] {
   const words = norm(query).split(' ').filter(Boolean);
   if (!words.length) return tracks.slice();
   return tracks.filter((t) => {
-    const hay = norm(`${t.title} ${t.artist} ${t.albumArtist ?? ''} ${t.album} ${t.genre ?? ''}`);
+    const hay = hayOf(t);
     return words.every((w) => hay.includes(w));
   });
 }
 
+// names (albums, artists, playlists) normalized once: a search checks the same ones on every key
+const normNames = new Map<string, string>();
+let lastQuery: { query: string; words: string[] } | undefined;
+
 export function matchesName(name: string, query: string): boolean {
-  const words = norm(query).split(' ').filter(Boolean);
-  const hay = norm(name);
-  return words.length > 0 && words.every((w) => hay.includes(w));
+  if (lastQuery?.query !== query) lastQuery = { query, words: norm(query).split(' ').filter(Boolean) };
+  const { words } = lastQuery;
+  if (!words.length) return false;
+  let hay = normNames.get(name);
+  if (hay === undefined) {
+    if (normNames.size >= 50_000) normNames.clear();
+    normNames.set(name, (hay = norm(name)));
+  }
+  return words.every((w) => hay.includes(w));
 }

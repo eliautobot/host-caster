@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useDeferredValue, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Disc3, Heart, ListMusic, ListPlus, Music2, Play, Search, Server, Shuffle, Upload, UserRound } from 'lucide-react';
 import {
   formatBytes,
@@ -87,13 +87,20 @@ export default function Library({ query }: ScreenProps) {
   // Your devices: a song here and on another device is one entry (this device's copy, "Also on <device>")
   const { tracks: once, alsoOn } = useCopies(tracks);
   const pool = useMemo(() => (source === 'all' ? once : once.filter((t) => t.source === source)), [once, source]);
-  const songs = useMemo(() => sortTracks(searchTracks(pool, q), sort), [pool, q, sort]);
+  // The search: the field shows each key at once; the lists follow (useDeferredValue) and only filter what is sorted
+  // and grouped once per library, so typing stays smooth with a big library
+  const found = useDeferredValue(q);
+  const sorted = useMemo(() => sortTracks(pool, sort), [pool, sort]);
+  const songs = useMemo(() => searchTracks(sorted, found), [sorted, found]);
   const likedAll = useMemo(() => tracks.filter((t) => t.liked), [tracks]);
   const { tracks: likedOnce, alsoOn: likedAlsoOn } = useCopies(likedAll);
-  const liked = useMemo(() => sortTracks(searchTracks(likedOnce, q), 'added'), [likedOnce, q]);
-  const albums = useMemo(() => groupAlbums(pool).filter((a) => !q || matchesName(`${a.title} ${a.artist}`, q)), [pool, q]);
-  const artists = useMemo(() => groupArtists(pool).filter((a) => !q || matchesName(a.name, q)), [pool, q]);
-  const lists = useMemo(() => playlists.filter((p) => !q || matchesName(p.name, q)), [playlists, q]);
+  const likedSorted = useMemo(() => sortTracks(likedOnce, 'added'), [likedOnce]);
+  const liked = useMemo(() => searchTracks(likedSorted, found), [likedSorted, found]);
+  const allAlbums = useMemo(() => groupAlbums(pool), [pool]);
+  const allArtists = useMemo(() => groupArtists(pool), [pool]);
+  const albums = useMemo(() => allAlbums.filter((a) => !found || matchesName(`${a.title} ${a.artist}`, found)), [allAlbums, found]);
+  const artists = useMemo(() => allArtists.filter((a) => !found || matchesName(a.name, found)), [allArtists, found]);
+  const lists = useMemo(() => playlists.filter((p) => !found || matchesName(p.name, found)), [playlists, found]);
   const byId = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
   const listTracks = (ids: string[]) => ids.map((id) => byId.get(id)).filter((t): t is Track => Boolean(t));
 
@@ -181,7 +188,7 @@ export default function Library({ query }: ScreenProps) {
                 ))}
               </div>
             ) : (
-              <EmptyState size="compact" icon={Disc3} title={q ? 'No albums match' : 'No albums yet'} />
+              <EmptyState size="compact" icon={Disc3} title={found ? 'No albums match' : 'No albums yet'} />
             ))}
 
           {tab === 'artists' &&
@@ -192,14 +199,14 @@ export default function Library({ query }: ScreenProps) {
                 ))}
               </div>
             ) : (
-              <EmptyState size="compact" icon={UserRound} title={q ? 'No artists match' : 'No artists yet'} />
+              <EmptyState size="compact" icon={UserRound} title={found ? 'No artists match' : 'No artists yet'} />
             ))}
 
           {tab === 'playlists' && (
             <div className="aw-tiles">
-              {!q && <NewTile icon={ListPlus} title="New playlist" desc="Start from scratch" onClick={() => dialogs.newPlaylist()} />}
-              {!q && <NewTile icon={Upload} title="Import playlist" desc="M3U, M3U8 or PLS file" onClick={pickers.pickPlaylist} />}
-              {!q && <LikedCard tracks={tracks.filter((t) => t.liked)} />}
+              {!found && <NewTile icon={ListPlus} title="New playlist" desc="Start from scratch" onClick={() => dialogs.newPlaylist()} />}
+              {!found && <NewTile icon={Upload} title="Import playlist" desc="M3U, M3U8 or PLS file" onClick={pickers.pickPlaylist} />}
+              {!found && <LikedCard tracks={tracks.filter((t) => t.liked)} />}
               {lists.map((p) => (
                 <PlaylistCard key={p.id} playlist={p} tracks={() => listTracks(p.trackIds)} />
               ))}
@@ -217,8 +224,8 @@ export default function Library({ query }: ScreenProps) {
                 empty={
                   <EmptyState
                     icon={Heart}
-                    title={q ? 'No liked songs match' : 'Songs you like show up here'}
-                    description={q ? undefined : 'Tap the heart on any song to save it here.'}
+                    title={found ? 'No liked songs match' : 'Songs you like show up here'}
+                    description={found ? undefined : 'Tap the heart on any song to save it here.'}
                   />
                 }
               />

@@ -3,12 +3,13 @@
 // gets a clear error early), then picks where the media element reads from: the desktop app's bridge
 // (app://host-caster/_remote/...), the Android app's bridge (/_hostcaster_remote_/<token>/...), the service worker
 // (/_hc_remote/... on the web), else a blob of the whole song downloaded first. From the first remote song on it
-// follows the player: when the next song of the queue is on another device, that device's link opens ahead.
+// follows the player: when the next song of the queue is on another device, that device's link opens ahead, and once
+// the current song plays, the next song's first 512 KB are fetched (receive.ts prefetchRemote): it starts at once.
 // startLinks(ctx) runs the links once this device has the account key (devices index), stopLinks() at sign-out.
 import { deviceFetch } from '../ai/http';
 import { setThisDevice } from '../ai/choices';
 import { setModelLinks } from '../ai/route';
-import { isDesktop } from '../native/desktop';
+import { desktop, isDesktop } from '../native/desktop';
 import { isNative } from '../native/platform';
 import { DeviceOfflineError, PlaybackError } from '../player/errors';
 import type { PlayerState, Track } from '../types';
@@ -19,13 +20,14 @@ import { startSwBridge, swBridgeReady, swRemoteUrl } from './bridges/sw';
 import { currentLinks, setLinks, type LinkContext } from './link/context';
 import { LinkError, LinkManager, type LinkInfo } from './link/links';
 import { webrtcConnector } from './link/peer';
-import { BLOB_MAX_BYTES, abortRemoteBlobs, dropRemoteBlobs, fetchArt, handleRangeRequest, remoteSongBlobUrl, setBlobPins } from './receive';
-import { offlineText, remoteDeviceName, setRemoteLookup, unreachableText } from './remoteInfo';
+import { BLOB_MAX_BYTES, abortRemoteBlobs, dropRemoteBlobs, fetchArt, handleRangeRequest, keepAhead, prefetchRemote, remoteSongBlobUrl, setBlobPins } from './receive';
+import { logRemote, offlineText, remoteDeviceName, remoteLogLabel, remoteProblemText, setRemoteLog, setRemoteLookup, unreachableText } from './remoteInfo';
 import { parseRemoteRef } from './remoteTracks';
 import { ModelGateway } from './gateway';
 import { fetchThroughDevice } from './modelFetch';
 import { localProvider, modelShare } from './modelShare';
 import { Server } from './serve';
+import { setServingSongs } from './serving';
 import type { DeviceHub, DevicesState } from './types';
 
 export type { LinkContext } from './link/context';
@@ -48,7 +50,11 @@ export function startLinks(ctx: LinkContext): LinkManager {
     approved,
   });
   links.start();
-  server.onActive((n) => ctx.onStreams?.(n));
+  server.onActive((n) => {
+    ctx.onStreams?.(n);
+    // the music folders' automatic look waits while songs are being sent (serving.ts)
+    setServingSongs(n);
+  });
   setLinks({ ctx, links });
   // models on another device of the account, through the links (core/ai/route.ts)
   setModelLinks({
@@ -58,6 +64,8 @@ export function startLinks(ctx: LinkContext): LinkManager {
     fetch: (deviceId, provider, req, signal) => fetchThroughDevice(links, deviceId, provider, req, signal),
   });
   setRemoteLookup({ name: (id) => ctx.deviceName(id), available: (id) => ctx.isOnline(id) || links.hasLink(id) });
+  // songs that did not play: a line in the desktop app's log file (the page log), else the console
+  setRemoteLog(desktop?.log ? (line) => desktop!.log!('warn', `devices: ${line}`) : undefined);
   const handle = (r: Parameters<typeof handleRangeRequest>[0], s: Parameters<typeof handleRangeRequest>[1], signal: AbortSignal) => handleRangeRequest(r, s, signal);
   bridgeStops = [startDesktopBridge(handle), startAndroidBridge(handle), startSwBridge(handle)].filter((s): s is () => void => Boolean(s));
   return links;
@@ -70,6 +78,8 @@ export function stopLinks(): void {
   currentLinks()?.links.stop();
   setLinks(undefined);
   setRemoteLookup(undefined);
+  setRemoteLog(undefined);
+  setServingSongs(0);
   dropRemoteBlobs();
   server = undefined;
 }
@@ -267,10 +277,12 @@ export async function remoteSongUrl(track: Track): Promise<string> {
   if (!cur) throw new PlaybackError(`Connect this device in Settings, Your devices, to play music from ${remoteDeviceName(track.ref)}`, 'failed');
   const { ctx, links } = cur;
   if (!ctx.isOnline(ref.deviceId) && !links.hasLink(ref.deviceId)) throw new DeviceOfflineError(offlineText(track.ref));
+  const opening = Date.now();
   try {
     await links.ensure(ref.deviceId);
   } catch (err) {
     const code = err instanceof LinkError ? err.code : 'unreachable';
+    logRemote(`remote song ${remoteLogLabel(track.ref)} failed: ${code} (no link after ${Date.now() - opening} ms)`);
     if (code === 'offline') throw new DeviceOfflineError(offlineText(track.ref));
     if (code === 'not_sharing') throw new PlaybackError(`${remoteDeviceName(track.ref)} is not sharing its music right now`, 'failed');
     throw new PlaybackError(unreachableText(track.ref), 'failed');
@@ -292,7 +304,10 @@ export async function remoteSongUrl(track: Track): Promise<string> {
         `"${track.title}" is too big to play in this browser (over ${Math.round(BLOB_MAX_BYTES / (1024 * 1024))} MB). The Host-Caster app plays it, or open Host-Caster at its https address.`,
         'failed',
       );
-    throw new PlaybackError(code === 'not_found' ? `"${track.title}" is not on ${remoteDeviceName(track.ref)} any more` : unreachableText(track.ref), 'failed');
+    throw new PlaybackError(
+      code === 'not_found' ? `"${track.title}" is not on ${remoteDeviceName(track.ref)} any more` : remoteProblemText(track.ref, typeof code === 'string' ? code : undefined),
+      'failed',
+    );
   }
 }
 
@@ -301,6 +316,8 @@ let deckRefs: (string | undefined)[] = [];
 let watching: Promise<void> | undefined;
 /** the song and next song whose link was opened ahead last (once per song change, not on every player state) */
 let warmedFor: string | undefined;
+/** ... and whose first bytes were fetched ahead last */
+let fetchedFor: string | undefined;
 
 /**
  * Follows the player: a whole-song download for a song the player moved away from stops (only the current song and
@@ -322,28 +339,39 @@ function watchPlayer(): Promise<void> {
 export const deckSongs = (): string[] => deckRefs.filter((r): r is string => Boolean(r));
 
 /** @internal exported for the tests */
-export function followPlayer(s: Pick<PlayerState, 'track' | 'queue' | 'index'>): void {
+export function followPlayer(s: Pick<PlayerState, 'track' | 'queue' | 'index'> & Partial<Pick<PlayerState, 'status'>>): void {
   const cur = s.track?.source === 'remote' ? s.track.ref : undefined;
   if (cur !== deckRefs[0]) deckRefs = [cur, deckRefs[0]];
   const next = s.queue[s.index + 1];
   const nextRef = next?.source === 'remote' ? next.ref : undefined;
   const wanted = new Set([cur, nextRef]);
   abortRemoteBlobs((ref) => wanted.has(ref));
-  warmNext(s.track?.id, nextRef);
+  // the first bytes fetched ahead: only the current and the next song's are kept (the queue changed: the rest go)
+  keepAhead(wanted);
+  warmNext(s.track?.id, nextRef, s.status === 'playing');
 }
 
 /**
  * The next song is on another device: its link opens (or an old one is checked) in the background, so it is ready
- * when that song starts. Only the link: no song is asked for. Failures do not matter here (the song says so itself).
+ * when that song starts; once the current song plays (its own start is not slowed down), the next song's first bytes
+ * are fetched too. Failures do not matter here (the song says so itself).
  */
-function warmNext(current: string | undefined, nextRef: string | undefined): void {
+function warmNext(current: string | undefined, nextRef: string | undefined, playing: boolean): void {
   const key = nextRef ? `${current ?? ''}|${nextRef}` : undefined;
-  if (key === warmedFor) return;
-  warmedFor = key;
   const deviceId = nextRef ? parseRemoteRef(nextRef)?.deviceId : undefined;
   const cur = currentLinks();
-  if (!deviceId || !cur || deviceId === cur.ctx.hub.me) return;
-  cur.links.ensure(deviceId).catch(() => undefined);
+  const other = Boolean(deviceId && cur && deviceId !== cur.ctx.hub.me);
+  if (key !== warmedFor) {
+    warmedFor = key;
+    if (other) cur!.links.ensure(deviceId!).catch(() => undefined);
+  }
+  if (!playing || !other || key === fetchedFor) return;
+  fetchedFor = key;
+  const links = cur!.links;
+  links.ensure(deviceId!).then(
+    () => prefetchRemote(nextRef!, () => links),
+    () => undefined,
+  );
 }
 
 /** Every link, for the debug hooks and the e2e (transport direct|relay, bytes, active requests). */

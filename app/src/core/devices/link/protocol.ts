@@ -34,10 +34,19 @@ export const HEADER_BYTES = 5;
 export const MAX_CHUNK = 64 * 1024;
 /** credit a request starts with (bytes the sender may send before the receiver grants more) */
 export const DEFAULT_WINDOW = 2 * 1024 * 1024;
-/** the sender waits while the transport holds more than this ... */
-export const BUFFER_HIGH = 1024 * 1024;
-/** ... until it is down to this */
-export const BUFFER_LOW = 256 * 1024;
+/**
+ * A song request (READ) without a window of its own starts with this much credit; as its consumer reads, the credit it
+ * grants grows the window, up to READ_MAX_WINDOW. A song that is let go soon (a seek, a skip) has little on its way.
+ */
+export const READ_START_WINDOW = 256 * 1024;
+export const READ_MAX_WINDOW = 2 * 1024 * 1024;
+/**
+ * The sender waits while the transport holds more than this, so a new song's HEAD or a seek waits behind at most this
+ * much (plus a chunk) of other bytes on the one ordered channel ...
+ */
+export const BUFFER_HIGH = 256 * 1024;
+/** ... until it is down to this (enough left to keep a fast connection busy while the sender adds more) */
+export const BUFFER_LOW = 128 * 1024;
 /** largest window a reader may ask for (keeps a peer from asking the sender to buffer without end) */
 export const MAX_WINDOW = 16 * 1024 * 1024;
 const MAX_REQ = 0xffff_ffff;
@@ -56,7 +65,10 @@ export type LinkErrorCode =
   | 'bad_request'
   | 'too_large'
   | 'upstream_failed'
-  | 'timeout';
+  | 'timeout'
+  // the serving device's file did not answer in time (a music folder on a slow or sleeping network drive); an older
+  // peer reads it as read_failed
+  | 'read_timeout';
 export const LINK_ERROR_CODES: readonly LinkErrorCode[] = [
   'not_found',
   'not_sharing',
@@ -69,6 +81,7 @@ export const LINK_ERROR_CODES: readonly LinkErrorCode[] = [
   'too_large',
   'upstream_failed',
   'timeout',
+  'read_timeout',
 ];
 
 export interface HelloBody {

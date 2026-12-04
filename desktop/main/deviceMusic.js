@@ -7,6 +7,7 @@ import { createReadStream } from 'node:fs';
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
+import { fileInfo } from './fileInfo.js';
 
 export const AUDIO_MIME = {
   '.mp3': 'audio/mpeg',
@@ -32,6 +33,11 @@ const MAX_DEPTH = 12;
 
 export const folderId = (path) => createHash('sha256').update(resolve(path)).digest('hex').slice(0, 12);
 const isAudio = (name) => Object.hasOwn(AUDIO_MIME, extname(name).toLowerCase());
+/**
+ * Music files of a kind no browser plays (Windows Media, Monkey's Audio, ...): not songs here, but counted, so the app
+ * can say why a folder full of them shows no songs.
+ */
+export const UNSUPPORTED_AUDIO = new Set(['.wma', '.ape', '.mpc', '.wv', '.tta', '.dsf', '.dff', '.ra', '.rm', '.ac3', '.dts', '.amr', '.mka', '.mid', '.midi', '.kar']);
 /** never the synchronous checks: on a network drive that is slow or gone they froze the whole app */
 const isDir = async (p) => Boolean((await stat(p).catch(() => undefined))?.isDirectory());
 /** file details read at once (a network drive answers each one slowly; the thread pool limits it further) */
@@ -55,7 +61,7 @@ async function mapLimit(items, limit, fn) {
  * A folder or file that cannot be read right now (no access, a network drive that does not answer) goes into
  * `problems` as { rel, code } ('' = the folder itself): what is under it is not known, which is not the same as gone.
  */
-export async function walk(root, { maxFiles = MAX_FILES, maxDepth = MAX_DEPTH, problems = [] } = {}) {
+export async function walk(root, { maxFiles = MAX_FILES, maxDepth = MAX_DEPTH, problems = [], unsupported } = {}) {
   const out = [];
   const visit = async (dir, rel, depth) => {
     let entries;
@@ -66,6 +72,12 @@ export async function walk(root, { maxFiles = MAX_FILES, maxDepth = MAX_DEPTH, p
       return;
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
+    if (unsupported) {
+      for (const e of entries) {
+        const ext = extname(e.name).toLowerCase();
+        if (e.isFile() && UNSUPPORTED_AUDIO.has(ext)) unsupported.set(ext, (unsupported.get(ext) ?? 0) + 1);
+      }
+    }
     const shown = entries.filter((e) => !e.name.startsWith('.') && (e.isDirectory() || (e.isFile() && isAudio(e.name))));
     // the files' details all at once (a few at a time), then everything in name order as before
     const files = shown.filter((e) => !e.isDirectory());
@@ -107,9 +119,9 @@ export function parseRange(header, size) {
   return { start, end };
 }
 
-/** A song file as an HTTP response, with byte ranges (seeking). */
+/** A song file as an HTTP response, with byte ranges (seeking). The file's details are kept while it is being sent. */
 export async function serveFile(request, file) {
-  const info = await stat(file).catch(() => undefined);
+  const info = await fileInfo.get(file);
   if (!info?.isFile()) return new Response('Not found', { status: 404 });
   const size = info.size;
   const range = parseRange(request.headers.get('range'), size);
@@ -125,7 +137,10 @@ export async function serveFile(request, file) {
   };
   if (range) headers['content-range'] = `bytes ${start}-${end}/${size}`;
   if (request.method === 'HEAD' || size === 0) return new Response(null, { status: range ? 206 : 200, headers });
-  const body = Readable.toWeb(createReadStream(file, { start, end }));
+  const stream = createReadStream(file, { start, end });
+  fileInfo.open(file);
+  stream.once('close', () => fileInfo.done(file));
+  const body = Readable.toWeb(stream);
   return new Response(body, { status: range ? 206 : 200, headers });
 }
 
@@ -159,6 +174,8 @@ export function createDeviceMusic(file, { pickFolder, musicDir }) {
   const report = async () => {
     const files = [];
     const problems = [];
+    // music files of kinds that do not play here, per folder ([{ folder, ext, count }])
+    const unsupported = [];
     for (const f of await load()) {
       // a folder that is not there right now (a network drive, an unplugged disk): its songs are unknown, not gone
       if (!(await isDir(f.path))) {
@@ -166,10 +183,12 @@ export function createDeviceMusic(file, { pickFolder, musicDir }) {
         continue;
       }
       const p = [];
-      for (const s of await walk(f.path, { problems: p })) files.push({ folder: f.id, ...s });
+      const other = new Map();
+      for (const s of await walk(f.path, { problems: p, unsupported: other })) files.push({ folder: f.id, ...s });
       for (const x of p) problems.push({ folder: f.id, ...x });
+      for (const [ext, count] of other) unsupported.push({ folder: f.id, ext, count });
     }
-    return { files, problems };
+    return { files, problems, unsupported };
   };
 
   return {

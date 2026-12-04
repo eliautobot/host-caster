@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createEmitter } from '../util/emitter';
 import { currentLinks, setLinks, type LinkContext } from './link/context';
 import type { LinkManager } from './link/links';
-import { remoteSongBlobUrl, type LinksSource } from './receive';
+import { aheadSongs, keepAhead, remoteSongBlobUrl, type LinksSource } from './receive';
 import { approvedIn, deckSongs, followPlayer, wireLinks, type LinkHost } from './stream';
 import type { Track } from '../types';
 import type { AccountDevice, DeviceHub, DeviceHubEvents, DevicesState } from './types';
@@ -155,5 +155,36 @@ describe('the link for the next song opens ahead', () => {
     followPlayer({ track: queue[0], queue, index: 0 });
     await new Promise((r) => setTimeout(r, 10));
     expect(f.ensured).toEqual(['tablet']);
+  });
+
+  it("once the current song plays, the next song's first bytes are fetched ahead; a changed queue drops them", async () => {
+    const f = fakeLinks();
+    const reads: { device: string; body: unknown }[] = [];
+    // the fake link answers a READ by taking it (nothing ever comes)
+    const links = currentLinks()!.links as unknown as { open: (d: string) => Promise<unknown> };
+    links.open = async (device: string) => {
+      f.opened.push(device);
+      return { read: (body: unknown) => (reads.push({ device, body }), { req: 1, consumed: () => undefined, cancel: () => undefined }) };
+    };
+    const queue = [song('p1', 'pc/a'), song('p2', 'tablet/b'), song('p3', 'pc/c')];
+    followPlayer({ track: queue[0], queue, index: 0, status: 'loading' });
+    await new Promise((r) => setTimeout(r, 5));
+    // the current song is starting: only the next link, no bytes yet
+    expect(reads).toEqual([]);
+    followPlayer({ track: queue[0], queue, index: 0, status: 'playing' });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(reads).toEqual([{ device: 'tablet', body: { song: 'b', start: 0, end: 512 * 1024 - 1, window: 512 * 1024 } }]);
+    expect(aheadSongs()).toEqual(['tablet/b']);
+    // again (position, volume): nothing new
+    followPlayer({ track: queue[0], queue, index: 0, status: 'playing' });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(reads).toHaveLength(1);
+    // the queue changed: another song is next, the first one's start goes
+    const other = [queue[0], queue[2]];
+    followPlayer({ track: other[0], queue: other, index: 0, status: 'playing' });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(aheadSongs()).toEqual(['pc/c']);
+    expect(reads.map((r) => r.device)).toEqual(['tablet', 'pc']);
+    keepAhead([]);
   });
 });

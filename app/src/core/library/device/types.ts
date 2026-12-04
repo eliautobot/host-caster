@@ -72,6 +72,31 @@ export interface ScanGaps {
   missing: string[];
 }
 
+/** music files of a kind that does not play here (.wma ...) in a picked folder (DeviceRoot.id) */
+export interface UnsupportedFiles {
+  folder: string;
+  /** '.wma' */
+  ext: string;
+  count: number;
+}
+
+/** What a picked folder (desktop) holds and what became of it: the answer to "why are my songs not there". */
+export interface RootReport {
+  /** its songs in the library */
+  songs: number;
+  /** song files the last look found in it */
+  found: number;
+  /** left out: shorter than 30 s, or a song the library already has */
+  short: number;
+  duplicates: number;
+  /** places in it (folders or files) that could not be read on the last look */
+  unreadable: number;
+  /** the folder itself was not there on the last look */
+  missing: boolean;
+  /** music files of kinds that do not play here */
+  unsupported: { ext: string; count: number }[];
+}
+
 export const DEFAULT_DEVICE_SETTINGS: DeviceMusicSettings = { enabled: false, autoUpdate: true, excluded: [] };
 
 export interface DeviceScanner {
@@ -82,7 +107,7 @@ export interface DeviceScanner {
   /** every audio file the system lists (filters run after) */
   scan(): Promise<DeviceSong[]>;
   /** scan() plus what could not be read right now: songs under those places are kept, never taken as deleted */
-  scanFull?(): Promise<{ songs: DeviceSong[]; gaps: ScanGaps }>;
+  scanFull?(): Promise<{ songs: DeviceSong[]; gaps: ScanGaps; unsupported?: UnsupportedFiles[] }>;
   /** fills in tags (desktop/web: read from the file) */
   readTags?(song: DeviceSong): Promise<DeviceSong & { picture?: { data: Uint8Array; mime: string } }>;
   /** cover art for a song (Android: one per album) */

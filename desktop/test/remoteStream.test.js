@@ -40,13 +40,13 @@ function setup({ headTimeoutMs } = {}) {
   return { wc, rs, warnings, setTarget: (w) => (current = w) };
 }
 
-const get = (path, headers = {}, method = 'GET') => new Request(`${ORIGIN}${path}`, { method, headers });
+const get = (path, headers = {}, method = 'GET', signal) => new Request(`${ORIGIN}${path}`, { method, headers, ...(signal ? { signal } : {}) });
 const song = (total) => Uint8Array.from({ length: total }, (_, i) => (i * 7 + 3) % 251);
 
 /** Asks for `path`, returns { req, response promise } once the page got the request. */
-async function ask(t, path, headers, method) {
+async function ask(t, path, headers, method, signal) {
   const before = t.wc.of(REMOTE_CHANNELS.request).length;
-  const response = t.rs.serve(get(path, headers, method), path);
+  const response = t.rs.serve(get(path, headers, method, signal), path);
   await tick();
   const reqs = t.wc.of(REMOTE_CHANNELS.request);
   assert.equal(reqs.length, before + 1, 'the page was asked');
@@ -181,12 +181,44 @@ describe('remote stream', () => {
       ['busy', 503],
       ['bad_range', 416],
       ['offline', 502],
+      ['no_answer', 502],
+      ['link_lost', 502],
+      ['read_timeout', 504],
+      ['slow_read', 504],
     ]) {
       const { r, response } = await ask(t, '/_remote/dev-1/s1', { range: 'bytes=0-' });
       t.rs.fail(t.wc, r.req, code, 'nope');
       assert.equal((await response).status, status, code);
     }
     assert.equal(t.rs.size, 0);
+  });
+
+  it('a request the media element abandons (request.signal) ends, before or after the head, and the page hears cancel', async () => {
+    const t = setup();
+    const early = new AbortController();
+    const a = await ask(t, '/_remote/dev-1/s1', { range: 'bytes=0-' }, 'GET', early.signal);
+    early.abort();
+    assert.equal((await a.response).status, 503);
+    assert.deepEqual(t.wc.of(REMOTE_CHANNELS.cancel), [{ req: a.r.req }]);
+    assert.equal(t.rs.size, 0);
+
+    const later = new AbortController();
+    const b = await ask(t, '/_remote/dev-1/s1', { range: 'bytes=0-' }, 'GET', later.signal);
+    t.rs.head(t.wc, b.r.req, { total: 100_000, start: 0, end: 99_999, mime: 'audio/mpeg' });
+    const res = await b.response;
+    assert.equal(res.status, 206);
+    t.rs.chunk(t.wc, b.r.req, new Uint8Array(1000));
+    later.abort();
+    assert.deepEqual(t.wc.of(REMOTE_CHANNELS.cancel).at(-1), { req: b.r.req });
+    assert.equal(t.rs.size, 0);
+    await assert.rejects(new Response(res.body).arrayBuffer());
+
+    // one already let go is not asked for at all
+    const gone = new AbortController();
+    gone.abort();
+    const before = t.wc.of(REMOTE_CHANNELS.request).length;
+    assert.equal((await t.rs.serve(get('/_remote/dev-1/s1', {}, 'GET', gone.signal), '/_remote/dev-1/s1')).status, 503);
+    assert.equal(t.wc.of(REMOTE_CHANNELS.request).length, before);
   });
 
   it('reports what the media element consumed (pull) and cancel when it lets go', async () => {

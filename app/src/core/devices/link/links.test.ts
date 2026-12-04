@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createEmitter } from '../../util/emitter';
 import type { DeviceHub, DeviceHubEvents, SignalPayload } from '../types';
 import { LinkError, LinkManager } from './links';
-import { memoryPair } from './memory';
+import { memoryPair, type MemoryTransport } from './memory';
 import type { DirectAttempt, DirectConnector, DirectOptions } from './peer';
 import type { Responder } from './session';
 import type { Transport } from './transport';
@@ -144,6 +144,8 @@ interface WorldOptions {
   models?: boolean;
   openTimeoutMs?: number;
   headStartMs?: number;
+  /** ensure()'s ping of a link in doubt */
+  checkMs?: number;
 }
 
 function world(opts: WorldOptions = {}) {
@@ -170,6 +172,7 @@ function world(opts: WorldOptions = {}) {
       respond,
       direct: serves && opts.servingDirect === false ? undefined : direct,
       openTimeoutMs: opts.openTimeoutMs ?? 60,
+      checkMs: opts.checkMs,
       relayTimeoutMs: 500,
       directHeadStartMs: opts.headStartMs,
       idleMs: opts.idleMs,
@@ -510,5 +513,23 @@ describe('LinkManager: links that carry songs stay open', () => {
     await wait(120);
     expect(link.closed).toBe(true);
     expect(link.closeReason).toBe('idle');
+  });
+
+  it('ensure() checks a link given up on (a cancelled song): a silent one is replaced by a new link, a live one kept', async () => {
+    const w = world({ checkMs: 60 });
+    expect(await readAll(w.player)).toEqual({ ok: true, bytes: song.length });
+    const first = await w.player.open('serving');
+    // a song given up on a live link: the check answers, the same link goes on
+    first.read({ song: 's1', start: 0 }, { head: () => undefined, data: () => undefined, end: () => undefined, error: () => undefined }).cancel();
+    expect(await w.player.ensure('serving')).toBe(first);
+    // the serving end goes silent (a data channel that stopped carrying anything), then a song is given up on it
+    (first.transport as MemoryTransport).peer!.onmessage = () => undefined;
+    first.read({ song: 's1', start: 0 }, { head: () => undefined, data: () => undefined, end: () => undefined, error: () => undefined }).cancel();
+    const t0 = Date.now();
+    const next = await w.player.ensure('serving');
+    expect(Date.now() - t0).toBeLessThan(500);
+    expect(next).not.toBe(first);
+    expect(first.closeReason).toBe('no-answer');
+    expect(await readAll(w.player)).toEqual({ ok: true, bytes: song.length });
   });
 });

@@ -18,7 +18,15 @@ export const RELAY_HEADER_BYTES = RELAY_TAG_BYTES + 8;
 /** What the relay needs from the hub. */
 export interface RelayHub {
   sendBinary(to: string, data: Uint8Array): boolean;
+  /**
+   * Bytes the hub's socket still holds (WebSocket.bufferedAmount): sent frames wait there, so they count as buffered
+   * too, or a fast sender would pile megabytes up in front of the next song's HEAD.
+   */
+  readonly bufferedAmount?: number;
 }
+
+/** the socket says nothing when its buffer drains: it is looked at this often while only it holds bytes */
+export const RELAY_DRAIN_POLL_MS = 20;
 
 /** A new link attempt id (sid). */
 export const newSid = (): string => b64u(randomBytes(12));
@@ -70,8 +78,9 @@ export class RelayTransport implements Transport {
     key.catch(() => this.close('relay-key'));
   }
 
+  /** frames not sealed and sent yet, plus what the hub's socket still holds (shared with the hub's other traffic) */
   get bufferedAmount(): number {
-    return this.pending;
+    return this.pending + (this.closed ? 0 : (this.hub.bufferedAmount ?? 0));
   }
 
   get onmessage(): ((frame: Uint8Array) => void) | undefined {
@@ -106,9 +115,12 @@ export class RelayTransport implements Transport {
     });
   }
 
-  whenLow(): Promise<void> {
-    if (this.closed || this.pending <= BUFFER_LOW) return Promise.resolve();
-    return this.low.wait();
+  async whenLow(): Promise<void> {
+    while (!this.closed && this.bufferedAmount > BUFFER_LOW) {
+      // frames still being sealed wake us when they are out; the socket's own buffer is looked at now and then
+      if (this.pending > BUFFER_LOW) await this.low.wait();
+      else await new Promise((r) => setTimeout(r, RELAY_DRAIN_POLL_MS));
+    }
   }
 
   /** A relay frame for this session (its tag matched). */

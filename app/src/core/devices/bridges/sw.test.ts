@@ -206,7 +206,8 @@ describe('sw-remote.js helpers', () => {
     expect(hc.statusForFail('not_found')).toBe(404);
     expect(hc.statusForFail('bad_range')).toBe(416);
     for (const code of ['busy', 'offline', 'unreachable', 'not_sharing']) expect(hc.statusForFail(code)).toBe(503);
-    for (const code of ['read_failed', 'timeout', '']) expect(hc.statusForFail(code)).toBe(502);
+    for (const code of ['read_failed', 'timeout', 'link_lost', 'no_answer', '']) expect(hc.statusForFail(code)).toBe(502);
+    for (const code of ['read_timeout', 'slow_read']) expect(hc.statusForFail(code)).toBe(504);
   });
 
   it('findClient: the asking client, else the focused window, else the first one', async () => {

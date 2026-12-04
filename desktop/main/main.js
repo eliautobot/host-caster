@@ -2,6 +2,8 @@
 // bundled inside (app://host-caster); the account, sync, plans and Host-Caster AI come from the online server like on
 // the phones; the local helper (helper/server.js, 127.0.0.1 only) adds what only a PC can do: "Use your ChatGPT plan"
 // with the tokens kept here, and brains and voices on this PC or the home network (Ollama, LM Studio, Kokoro).
+// First: the file thread pool's size, before anything starts the pool (threadpool.js).
+import './threadpool.js';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -567,7 +569,7 @@ app.whenReady().then(async () => {
     // back from sleep: a fresh check once the network is up again
     powerMonitor.on('resume', () => updates.start(30_000));
   }
-  log.info(`started ${app.getVersion()} server=${SERVER} tray=${trayUsable ? 'yes' : 'no'}${process.argv.includes(HIDDEN_ARG) ? ' hidden' : ''}`);
+  log.info(`started ${app.getVersion()} server=${SERVER} tray=${trayUsable ? 'yes' : 'no'} file-threads=${env.UV_THREADPOOL_SIZE}${process.argv.includes(HIDDEN_ARG) ? ' hidden' : ''}`);
 });
 
 app.on('activate', () => {

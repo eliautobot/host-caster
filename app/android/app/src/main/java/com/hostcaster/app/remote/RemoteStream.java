@@ -34,6 +34,8 @@ import java.util.regex.Pattern;
 public final class RemoteStream {
 
     public static final String PREFIX = "/_hostcaster_remote_/";
+    /** the last word for a page that stopped answering: the page's own limits (8 s link check, 20 s file limit on the
+     * serving device, 25 s slow_read) and the player's (20 s for a song that shows nothing) come first */
     public static final long HEAD_TIMEOUT_MS = 30_000;
     /** consumption is reported every this many bytes written (and when the page's chunks run out) */
     public static final long CONSUMED_STEP = 256 * 1024;
@@ -653,6 +655,9 @@ public final class RemoteStream {
             case "closed":
                 return 503;
             case "timeout":
+            // the serving device's music folder, or the device itself, took too long to read the song
+            case "read_timeout":
+            case "slow_read":
                 return 504;
             default:
                 return 502;

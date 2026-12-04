@@ -4,8 +4,9 @@
 // 30 s for the head (total, range, type), then answers 206 (200 without a Range) with a body the page feeds chunk by
 // chunk over IPC (Uint8Array, no base64). As the media element reads, the page hears how much it consumed (it grants
 // the serving device more credit); when the media element lets go (seek, next song) the page hears cancel. When the
-// window goes (closed, reloaded, crashed) every open request fails and ends. Messages from anything but the window a
-// request was sent to are ignored. The page side is app/src/core/devices/bridges/desktop.ts (preload:
+// window goes (closed, reloaded, crashed) every open request fails and ends; a request the media element abandons
+// (request.signal) ends too and the page hears cancel. Messages from anything but the window a request was sent to
+// are ignored. The page side is app/src/core/devices/bridges/desktop.ts (preload:
 // hostcasterDesktop.remote). No Electron imports (unit tested with node --test).
 
 export const REMOTE_PREFIX = '/_remote/';
@@ -21,6 +22,11 @@ export const REMOTE_CHANNELS = Object.freeze({
   fail: 'hc:remote:fail',
 });
 
+/**
+ * The page's own limits come first (a late HEAD checks the link at 8 s, the serving device's file limit says
+ * read_timeout at 20 s, the link's slow_read at 25 s) and the player gives up a song that shows nothing at 20 s: this
+ * is the last word, for a page that stopped answering.
+ */
 export const HEAD_TIMEOUT_MS = 30_000;
 /** consumption is reported in steps of at least this much, or when everything the page sent has been read */
 export const CONSUMED_STEP = 64 * 1024;
@@ -29,7 +35,11 @@ const QUEUE_HIGH = 32 * 1024 * 1024;
 const MAX_CHUNK = 16 * 1024 * 1024;
 const ID = /^[A-Za-z0-9._~-]{1,128}$/;
 
-/** What the page's fail codes (wire protocol ERROR codes, plus the bridge's own) become for the media element. */
+/**
+ * What the page's fail codes (wire protocol ERROR codes, plus the link's and the bridge's own) become for the media
+ * element. The player says why from the page's own note of the code (core/devices/remoteInfo.ts); the status is for
+ * the network log.
+ */
 const STATUS = {
   not_found: 404,
   not_sharing: 403,
@@ -37,8 +47,12 @@ const STATUS = {
   busy: 503,
   offline: 502,
   unreachable: 502,
+  link_lost: 502,
+  no_answer: 502,
   read_failed: 502,
   timeout: 504,
+  read_timeout: 504,
+  slow_read: 504,
 };
 const REASON = { 400: 'Bad Request', 403: 'Forbidden', 404: 'Not Found', 405: 'Method Not Allowed', 416: 'Range Not Satisfiable', 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout' };
 
@@ -146,6 +160,7 @@ export function createRemoteStream({ target, origin, headTimeoutMs = HEAD_TIMEOU
   /** A request leaves the table; before its head it is answered with `response`. */
   function settle(p, response) {
     clearTimeout(p.timer);
+    p.unwatch?.();
     open.delete(p.req);
     if (p.state === 'waiting' && response) p.resolve(response);
     p.state = 'done';
@@ -153,6 +168,7 @@ export function createRemoteStream({ target, origin, headTimeoutMs = HEAD_TIMEOU
 
   /** The body fails (the media element sees a network error and asks again from where it is). */
   function breakBody(p, why) {
+    p.unwatch?.();
     open.delete(p.req);
     p.state = 'done';
     try {
@@ -224,6 +240,7 @@ export function createRemoteStream({ target, origin, headTimeoutMs = HEAD_TIMEOU
         pull: (controller) => reportConsumed(p, controller),
         cancel: () => {
           if (open.get(p.req) !== p) return;
+          p.unwatch?.();
           open.delete(p.req);
           p.state = 'done';
           cancelPage(p);
@@ -247,6 +264,7 @@ export function createRemoteStream({ target, origin, headTimeoutMs = HEAD_TIMEOU
     p.controller.enqueue(bytes);
     if (p.delivered === p.expected) {
       // all there: the body ends as soon as it is read (a later end() for it is ignored)
+      p.unwatch?.();
       open.delete(p.req);
       p.state = 'done';
       p.controller.close();
@@ -299,6 +317,8 @@ export function createRemoteStream({ target, origin, headTimeoutMs = HEAD_TIMEOU
       const wc = target?.();
       if (!wc || wc.isDestroyed?.()) return Promise.resolve(text(503, 'Host-Caster is not ready'));
       const asked = parseRemoteRange(request.headers.get('range'));
+      const signal = request.signal;
+      if (signal?.aborted) return Promise.resolve(text(503, 'Stopped'));
       const req = `d${++seq}`;
       return new Promise((resolve) => {
         const p = { req, wc, song, asked, method: request.method, state: 'waiting', resolve };
@@ -308,6 +328,17 @@ export function createRemoteStream({ target, origin, headTimeoutMs = HEAD_TIMEOU
           cancelPage(p);
         }, headTimeoutMs);
         p.timer.unref?.();
+        // the media element let go (a seek, the next song) before the request was over: the page stops reading it
+        if (signal) {
+          const stop = () => {
+            if (open.get(p.req) !== p) return;
+            if (p.state === 'waiting') settle(p, text(503, 'Stopped'));
+            else breakBody(p, 'the media element let go');
+            cancelPage(p);
+          };
+          signal.addEventListener('abort', stop, { once: true });
+          p.unwatch = () => signal.removeEventListener('abort', stop);
+        }
         open.set(req, p);
         send(wc, REMOTE_CHANNELS.request, { req, song, start: asked?.start ?? 0, ...(asked?.end !== undefined ? { end: asked.end } : {}) });
       });

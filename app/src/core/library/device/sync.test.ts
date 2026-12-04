@@ -5,7 +5,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { db, kvSet } from '../../db';
 import type { DeviceScanner, DeviceSong, ScanGaps } from './types';
 
-const fake: { songs: DeviceSong[]; gaps: ScanGaps; failAt?: string; delay: number } = { songs: [], gaps: { unreachable: [], missing: [] }, delay: 1 };
+const fake: { songs: DeviceSong[]; gaps: ScanGaps; failAt?: string; delay: number; reads: string[]; lengths: Record<string, number> } = {
+  songs: [],
+  gaps: { unreachable: [], missing: [] },
+  delay: 1,
+  reads: [],
+  lengths: {},
+};
 
 const scanner: DeviceScanner = {
   platform: 'desktop',
@@ -16,7 +22,8 @@ const scanner: DeviceScanner = {
   readTags: async (s) => {
     if (fake.failAt && s.ref === fake.failAt) throw new Error('the app closed');
     await new Promise((r) => setTimeout(r, fake.delay));
-    return { ...s, title: `Song ${s.name}`, artist: 'Band', album: `Album ${s.name}`, durationMs: 200_000, needsTags: false };
+    fake.reads.push(s.ref);
+    return { ...s, title: `Song ${s.name}`, artist: 'Band', album: `Album ${s.name}`, durationMs: fake.lengths[s.ref] ?? 200_000, needsTags: false };
   },
   url: async (ref) => ref,
   roots: async () => [],
@@ -51,6 +58,8 @@ beforeEach(async () => {
   fake.gaps = { unreachable: [], missing: [] };
   fake.failAt = undefined;
   fake.delay = 1;
+  fake.reads = [];
+  fake.lengths = {};
   fake.songs = [...Array.from({ length: 40 }, (_, i) => file('f1', i)), ...Array.from({ length: 40 }, (_, i) => file('f2', i))];
   await deviceMusic.load();
   await deviceMusic.turnOff();
@@ -153,4 +162,54 @@ describe('device music sync', () => {
     off();
     expect(updates).toBeLessThan(40);
   });
+
+  it('songs left out as too short or added with a length impossible for their size are read again once', async () => {
+    const { LENGTH_VERSION } = await import('./plan');
+    // a song added before the fix: its MP3 length was counted from the first bytes (40 s for 3 MB)
+    const wrong = (await db.tracks.toArray()).find((t) => t.ref === file('f1', 1).ref);
+    await db.tracks.update(wrong!.id, { durationMs: 40_000, file: { ...wrong!.file!, lengthV: undefined } });
+    // one measured the new way that is still odd for its size (a big cover in a short file) is left alone
+    const odd = (await db.tracks.toArray()).find((t) => t.ref === file('f1', 2).ref);
+    await db.tracks.update(odd!.id, { durationMs: 40_000 });
+    expect(odd!.file?.lengthV).toBe(LENGTH_VERSION);
+    // a file left out as too short by an older version
+    const extra = file('f3', 0);
+    fake.songs = [...fake.songs, extra];
+    await kvSet('devicemusic:skipped', { [extra.ref]: { sig: `${extra.size}:${extra.modifiedAt}`, why: 'short', v: 2 } });
+    await deviceMusic.load();
+    fake.reads = [];
+    const r = await deviceMusic.sync({ fresh: true });
+    expect(fake.reads.sort()).toEqual([extra.ref, file('f1', 1).ref].sort());
+    expect(r?.added).toBe(1);
+    expect(r?.updated).toBe(1);
+    const fixed = await db.tracks.get(wrong!.id);
+    expect(fixed).toMatchObject({ durationMs: 200_000, file: { lengthV: LENGTH_VERSION } });
+    // and not again
+    fake.reads = [];
+    await deviceMusic.sync({ fresh: true });
+    expect(fake.reads).toEqual([]);
+  });
+
+  it('the automatic look waits while songs are being sent to another device, then runs', async () => {
+    const { setServingSongs } = await import('../../devices/serving');
+    deviceMusic.servingQuietMs = 80;
+    // an automatic look is due (keep up to date on, the last one long ago)
+    await deviceMusic.saveSettings({ autoUpdate: true });
+    (deviceMusic as unknown as { lastAuto: number }).lastAuto = 0;
+    fake.songs = [...fake.songs, file('f4', 0)];
+    setServingSongs(1);
+    let done = false;
+    const run = deviceMusic.autoSync().then(() => (done = true));
+    await new Promise((r) => setTimeout(r, 150));
+    expect(done).toBe(false);
+    expect(await deviceCount()).toBe(80);
+    setServingSongs(0);
+    // not at once: a little quiet first (a station asks for the next song soon)
+    await new Promise((r) => setTimeout(r, 20));
+    expect(done).toBe(false);
+    await run;
+    expect(await deviceCount()).toBe(81);
+    deviceMusic.servingQuietMs = 30_000;
+  });
 });
+

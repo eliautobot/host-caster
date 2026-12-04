@@ -1,6 +1,6 @@
 // Library > Your devices > a device (#/library/devices/:id): that device's songs (remote tracks), with Play all,
 // Shuffle, search and albums/artists like Library. Offline: the songs stay listed, dimmed, and do not start.
-import { useMemo, useState } from 'react';
+import { useDeferredValue, useMemo, useState } from 'react';
 import { CloudOff, Disc3, MonitorSmartphone, Music2, Play, Search, Shuffle, UserRound } from 'lucide-react';
 import { groupAlbums, groupArtists, matchesName, searchTracks, sortTracks, type TrackSort } from '@/core/library';
 import { useLibrary } from '@/state/library';
@@ -50,9 +50,14 @@ export default function LibraryDevice({ params, query }: ScreenProps) {
   const device = state.devices.find((d) => d.id === id);
   const name = device?.name ?? api.deviceName(id) ?? 'This device';
   const mine = useMemo(() => tracks.filter((t) => isRemoteTrack(t) && remoteDeviceId(t.ref) === id), [tracks, id]);
-  const songs = useMemo(() => sortTracks(searchTracks(mine, q), sort), [mine, q, sort]);
-  const albums = useMemo(() => groupAlbums(mine).filter((a) => !q || matchesName(`${a.title} ${a.artist}`, q)), [mine, q]);
-  const artists = useMemo(() => groupArtists(mine).filter((a) => !q || matchesName(a.name, q)), [mine, q]);
+  // the field shows each key at once; the lists follow and only filter what is sorted and grouped once (Library.tsx)
+  const found = useDeferredValue(q);
+  const sorted = useMemo(() => sortTracks(mine, sort), [mine, sort]);
+  const songs = useMemo(() => searchTracks(sorted, found), [sorted, found]);
+  const allAlbums = useMemo(() => groupAlbums(mine), [mine]);
+  const allArtists = useMemo(() => groupArtists(mine), [mine]);
+  const albums = useMemo(() => allAlbums.filter((a) => !found || matchesName(`${a.title} ${a.artist}`, found)), [allAlbums, found]);
+  const artists = useMemo(() => allArtists.filter((a) => !found || matchesName(a.name, found)), [allArtists, found]);
   const offline = device ? !device.online : !api.isOnline(id);
   const playsOnly = device ? !platformServes(device.platform) : false;
   const loading = state.phase === 'loading' || !ready;
@@ -177,7 +182,7 @@ export default function LibraryDevice({ params, query }: ScreenProps) {
                 ))}
               </div>
             ) : (
-              <EmptyState size="compact" icon={Disc3} title={q ? 'No albums match' : 'No albums'} />
+              <EmptyState size="compact" icon={Disc3} title={found ? 'No albums match' : 'No albums'} />
             ))}
 
           {tab === 'artists' &&
@@ -188,7 +193,7 @@ export default function LibraryDevice({ params, query }: ScreenProps) {
                 ))}
               </div>
             ) : (
-              <EmptyState size="compact" icon={UserRound} title={q ? 'No artists match' : 'No artists'} />
+              <EmptyState size="compact" icon={UserRound} title={found ? 'No artists match' : 'No artists'} />
             ))}
         </>
       )}

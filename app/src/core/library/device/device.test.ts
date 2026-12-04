@@ -304,3 +304,34 @@ describe('platform songs', () => {
     expect(fromDesktop({ folder: 'f1', rel: 'x.mp3', size: 1, modifiedAt: 1 }, folders).folder).toBe('Music');
   });
 });
+
+describe('per picked folder: what it holds and what became of it', () => {
+  it('counts songs, files found, left out and why, places not read and unsupported kinds', async () => {
+    const { rootReports, rootReportLine } = await import('./plan');
+    const roots = [
+      { id: 'aaa', label: '\\\\pc\\D\\music' },
+      { id: 'zzz', label: '\\\\pc\\Z\\Music' },
+      { id: 'gone', label: 'E:\\Music' },
+    ];
+    const track = (ref: string) => ({ id: ref, ref, source: 'device', title: 't', artist: 'a', album: 'b', durationMs: 1, playCount: 0, addedAt: 0, createdAt: 0, updatedAt: 0 }) as Track;
+    const song = (ref: string) => ({ ref }) as DeviceSong;
+    const r = rootReports(roots, {
+      platform: 'desktop',
+      library: [track('desktop:aaa/x/1.mp3'), track('desktop:aaa/x/2.mp3'), track('android:9'), track('desktop:gone/a.mp3')],
+      scanned: [song('desktop:aaa/x/1.mp3'), song('desktop:aaa/x/2.mp3'), song('desktop:aaa/x/3.mp3'), song('desktop:aaa/x/4.mp3')],
+      skipped: { 'desktop:aaa/x/3.mp3': { sig: '1:1', why: 'short' }, 'desktop:aaa/x/4.mp3': { sig: '1:1', why: 'duplicate' } },
+      gaps: { unreachable: ['desktop:zzz/Locked/', 'desktop:zzz/Old/', 'desktop:gone/'], missing: ['E:\\Music'] },
+      unsupported: [{ folder: 'zzz', ext: '.wma', count: 1200 }, { folder: 'zzz', ext: '.ape', count: 3 }],
+    });
+    expect(r.aaa).toEqual({ songs: 2, found: 4, short: 1, duplicates: 1, unreadable: 0, missing: false, unsupported: [] });
+    expect(r.zzz).toEqual({ songs: 0, found: 0, short: 0, duplicates: 0, unreadable: 2, missing: false, unsupported: [{ ext: '.wma', count: 1200 }, { ext: '.ape', count: 3 }] });
+    expect(r.gone).toMatchObject({ songs: 1, missing: true, unreadable: 0 });
+    expect(rootReportLine('\\\\pc\\Z\\Music', r.zzz!)).toBe('music folder \\\\pc\\Z\\Music: 0 songs in the library, 0 song files found, 2 places could not be read, 1200 .wma files (type not supported), 3 .ape files (type not supported)');
+    expect(rootReportLine('E:\\Music', r.gone!)).toBe('music folder E:\\Music: not reachable (its 1 song stays)');
+
+    const { rootReportText } = await import('@/ui/library/DeviceMusicSheet');
+    expect(rootReportText(r.zzz!).warnings[0]).toBe('No songs Host-Caster can play here: it has 1,200 .wma files and 3 .ape files, a kind of music file it cannot play.');
+    expect(rootReportText(r.aaa!)).toEqual({ line: '4 song files found · 2 in your library · 1 file left out as shorter than 30 seconds · 1 song you already have', warnings: [] });
+    expect(rootReportText({ ...r.zzz!, unsupported: [] }).warnings).toEqual(['No songs found: 2 folders in it could not be opened (no permission, or the network did not answer).']);
+  });
+});

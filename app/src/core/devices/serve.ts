@@ -1,7 +1,9 @@
 // Your devices: answers the other devices' requests on THIS device (the serving side of a link). Only while this
 // device shares, only songs in its published catalog, at most 6 songs at once (ERROR busy). Device songs are read
 // from the platform's own URL with a Range header (desktop app://.../_device/, Android /_hostcaster_device_/), local
-// songs with blob.slice. A cover goes as a thumbnail of at most 320 px (WebP, else JPEG), made here.
+// songs with blob.slice. A device song's file that does not answer in time (a music folder on a sleeping or busy
+// network drive) ends with ERROR read_timeout instead of keeping the player waiting. A cover goes as a thumbnail of
+// at most 320 px (WebP, else JPEG), made here.
 import { getBlob } from '../db';
 import { deviceSongUrl } from '../library/device/url';
 import type { Track } from '../types';
@@ -9,6 +11,13 @@ import type { LinkErrorCode } from './link/protocol';
 import { LinkAbort, type Outgoing, type Responder } from './link/session';
 
 export const MAX_STREAMS = 6;
+/**
+ * A device song's file must start answering within this long, and each next piece of it come within FILE_READ_MS,
+ * else ERROR read_timeout. Below the player's own limit for a song whose device answers (session.ts READ_HEAD_MS 25 s),
+ * so the player hears why.
+ */
+export const FILE_START_MS = 20_000;
+export const FILE_READ_MS = 20_000;
 const REFUSE_CLOSE_MS = 200;
 export const THUMB_PX = 320;
 const ART_AT_ONCE = 3;
@@ -33,6 +42,9 @@ export interface ServeSource {
   fetch?: typeof fetch;
   /** default: thumbnail() */
   thumbnail?(blob: Blob): Promise<Blob>;
+  /** a device song's file limits (default FILE_START_MS, FILE_READ_MS; 0 = none) */
+  fileStartMs?: number;
+  fileReadMs?: number;
 }
 
 /** A failure with an ERROR code for the other device. */
@@ -142,13 +154,25 @@ export class Server {
     const stop = () => ctrl.abort();
     signal.addEventListener('abort', stop);
     const f = this.src.fetch ?? fetch;
+    const startMs = this.src.fileStartMs ?? FILE_START_MS;
+    let late = false;
+    const lateTimer =
+      startMs > 0
+        ? setTimeout(() => {
+            late = true;
+            ctrl.abort();
+          }, startMs)
+        : undefined;
     let res: Response;
     try {
       res = await f(url, { headers: { Range: `bytes=${start}-${end ?? ''}` }, signal: ctrl.signal });
     } catch (err) {
       signal.removeEventListener('abort', stop);
       if (signal.aborted) throw new LinkAbort('Cancelled');
+      if (late) throw new ServeError('read_timeout', `The music folder took more than ${Math.round(startMs / 1000)} s to open the file`);
       throw new ServeError('read_failed', `The file could not be opened (${err instanceof Error ? err.message : String(err)})`);
+    } finally {
+      clearTimeout(lateTimer);
     }
     const close = () => {
       signal.removeEventListener('abort', stop);
@@ -187,6 +211,16 @@ export class Server {
       throw err;
     }
     const reader = res.body.getReader();
+    const readMs = this.src.fileReadMs ?? FILE_READ_MS;
+    // the next piece of the file, within readMs (a drive that stops answering mid-song says so)
+    const next = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+      if (!(readMs > 0)) return reader.read();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const slow = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ServeError('read_timeout', `The music folder took more than ${Math.round(readMs / 1000)} s to read the file`)), readMs);
+      });
+      return Promise.race([reader.read(), slow]).finally(() => clearTimeout(timer));
+    };
     return {
       total,
       ...range,
@@ -194,7 +228,7 @@ export class Server {
       async pump(out) {
         let left = range.end - range.start + 1;
         while (left > 0) {
-          const { value, done } = await reader.read();
+          const { value, done } = await next();
           if (done) throw new ServeError('read_failed', 'The file ended early');
           let bytes = value;
           if (skip) {

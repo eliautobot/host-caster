@@ -167,6 +167,11 @@
   min-width: 0;
 }
 
+.aw-devmusic__root-stats {
+  color: var(--text-3);
+  font-size: var(--text-xs);
+}
+
 .aw-devmusic__root-gone {
   color: var(--warning, #e0a030);
   font-size: var(--text-xs);

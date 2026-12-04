@@ -301,8 +301,11 @@ try {
       const s = window.__hostcaster.player.state;
       return s.track?.id === id && s.status === 'playing' && s.positionMs > 1500;
     }, 30000, order[2].id)) === true, JSON.stringify(await pstate(B.page)));
+    const sid2 = s2[0].sid;
     s2 = await stats(B.page);
-    check('B: relay link reused for the seek and the next song', s2.length === 1 && s2[0].transport === 'relay' && s2[0].requests >= req2 + 2, JSON.stringify(s2));
+    // the seek asks for a new range over the same relayed link; the next song's start may already be here (its first
+    // 512 KB are fetched ahead while the song before plays, receive.ts prefetchRemote), so it needs no request of its own
+    check('B: relay link reused for the seek and the next song', s2.length === 1 && s2[0].transport === 'relay' && s2[0].sid === sid2 && s2[0].requests >= req2 + 1, JSON.stringify(s2));
     await shot(B.page, 'b-playing-relay');
     const playerErrors = await B.page.evaluate(() => window.__playerErrors);
     check('B: no player errors while playing', playerErrors.length === 0, playerErrors.join(' | '));

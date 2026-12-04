@@ -1,6 +1,6 @@
 // "Play only an artist or album": a search over the station's own songs with suggestions grouped Artists / Albums
 // (song counts and covers). Picking one adds a chip (core/radio/focusStore.ts); the station's Up next follows.
-import { useId, useMemo, useState, type KeyboardEvent } from 'react';
+import { useDeferredValue, useId, useMemo, useState, type KeyboardEvent } from 'react';
 import { Disc3, MicVocal, Search } from 'lucide-react';
 import { focusSuggestions, samePick, type FocusSuggestion } from '@/core/radio/focus';
 import { addPick } from '@/core/radio/focusStore';
@@ -41,12 +41,14 @@ export function FocusSearch({ station, className }: { station: Station; classNam
   const songs = useStationSongs(station, open);
   const focus = useStationFocus(station.id);
   const listId = useId();
+  // the field shows each key at once; the suggestions follow (focusSuggestions indexes the songs once, then filters)
+  const found = useDeferredValue(q);
   const groups = useMemo(() => {
     if (!songs) return undefined;
-    const s = focusSuggestions(songs, q);
+    const s = focusSuggestions(songs, found);
     const fresh = (list: FocusSuggestion[]) => list.filter((o) => !focus?.picks.some((p) => samePick(p, o.pick)));
     return { artists: fresh(s.artists), albums: fresh(s.albums) };
-  }, [songs, q, focus]);
+  }, [songs, found, focus]);
   const options = groups ? [...groups.artists, ...groups.albums] : [];
   const at = Math.min(active, Math.max(0, options.length - 1));
   const optId = (i: number) => `${listId}-o${i}`;
@@ -114,7 +116,7 @@ export function FocusSearch({ station, className }: { station: Station; classNam
         {!groups ? (
           <p className="aw-focus-search__note">Looking through this station's songs...</p>
         ) : options.length === 0 ? (
-          <p className="aw-focus-search__note">{q.trim() ? `Nothing on this station matches "${q.trim()}".` : 'Every artist and album here is picked.'}</p>
+          <p className="aw-focus-search__note">{found.trim() ? `Nothing on this station matches "${found.trim()}".` : 'Every artist and album here is picked.'}</p>
         ) : (
           <>
             {group('Artists', groups.artists, 0)}

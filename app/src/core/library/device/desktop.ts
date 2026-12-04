@@ -136,7 +136,7 @@ export const desktopScanner: DeviceScanner = {
     // an older desktop app (before 0.1.18) has no report: nothing known about gaps
     if (!m.scanReport) return { songs: (await m.scan()).map((f) => fromDesktop(f, folders)), gaps: { unreachable: [], missing: [] } };
     const r = await m.scanReport();
-    return { songs: r.files.map((f) => fromDesktop(f, folders)), gaps: gapsOf(r.problems, folders) };
+    return { songs: r.files.map((f) => fromDesktop(f, folders)), gaps: gapsOf(r.problems, folders), unsupported: r.unsupported ?? [] };
   },
   readTags: async (song) => {
     const url = urlOf(song.ref);

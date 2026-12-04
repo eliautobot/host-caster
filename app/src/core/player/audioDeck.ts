@@ -1,7 +1,7 @@
 // The HTML audio adapter: local files, music on the device, the server library, internet streams and Subsonic URLs.
 // Each deck owns two elements: one routed through the Web Audio graph (same-origin/blob URLs) and one plain element
 // for cross-origin URLs (radio streams send no CORS headers; routing them would play silence).
-import { offlineText, remoteAvailable, remoteFailText } from '../devices/remoteInfo';
+import { clearRemoteSongNote, isProgress, logRemote, offlineText, onRemoteSongNote, remoteAvailable, remoteFailText, remoteLogLabel, remoteSongNote } from '../devices/remoteInfo';
 import { resolveTrackUrl } from '../services/resolve';
 import type { AdapterEvents, PlayerAdapter, Track } from '../types';
 import { createEmitter } from '../util/emitter';
@@ -9,7 +9,14 @@ import { DeviceOfflineError } from './errors';
 import { isRoutableUrl, rampParam, type AudioGraph } from './graph';
 
 const PLAYABLE = new Set<Track['source']>(['local', 'server', 'stream', 'subsonic', 'device', 'remote']);
-const LOAD_TIMEOUT_MS = 20_000;
+export const LOAD_TIMEOUT_MS = 20_000;
+/**
+ * A song on another device that shows progress (its device answered the link's check while it reads a slow drive, its
+ * bytes are coming) gets LOAD_TIMEOUT_MS again from that progress, up to this long in all. A device that shows nothing
+ * is given up after LOAD_TIMEOUT_MS as before. The serving device's own file limit (20 s) and the link's (25 s) say why
+ * before this; the bridges' head limit (30 s) is the last word.
+ */
+export const REMOTE_LOAD_MAX_MS = 45_000;
 
 function makeElement(): HTMLAudioElement {
   const el = new Audio();
@@ -47,6 +54,8 @@ export class AudioDeck implements PlayerAdapter {
   }
 
   async load(track: Track): Promise<void> {
+    // a new try at a song on another device: what happened to the last one does not count
+    if (track.source === 'remote') clearRemoteSongNote(track.ref);
     const url = await resolveTrackUrl(track);
     const routable = Boolean(this.graph?.supported) && track.source !== 'stream' && isRoutableUrl(url);
     const el = routable ? this.routedElement() : this.directElement();
@@ -163,18 +172,38 @@ function clamp(x: number) {
 
 function waitForMetadata(el: HTMLAudioElement, live: boolean, track?: Track): Promise<void> {
   if (el.readyState >= 1) return Promise.resolve();
+  const remote = track?.source === 'remote' ? track.ref : undefined;
   return new Promise((resolve, reject) => {
+    const started = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let offNote: (() => void) | undefined;
     const done = (fn: () => void) => {
       clearTimeout(timer);
+      offNote?.();
       el.removeEventListener('loadedmetadata', ok);
       el.removeEventListener('error', bad);
       fn();
     };
     const ok = () => done(resolve);
-    const bad = () => done(() => reject(new Error(mediaErrorText(el.error, track?.source === 'remote' ? track : undefined))));
+    const bad = () => done(() => reject(new Error(mediaErrorText(el.error, remote ? track : undefined))));
     // live streams can take a while to send the first bytes; let play() keep waiting
-    const slow = () => new Error(track?.source === 'remote' ? remoteFailText(track.ref) : 'The song took too long to load');
-    const timer = setTimeout(() => done(live ? resolve : () => reject(slow())), LOAD_TIMEOUT_MS);
+    const slow = () => {
+      if (!remote) return new Error('The song took too long to load');
+      const note = remoteSongNote(remote);
+      logRemote(`remote song ${remoteLogLabel(remote)} gave up at the player after ${Date.now() - started} ms (${note ? `${note.state}${note.code ? ` ${note.code}` : ''}` : 'no answer yet'})`);
+      return new Error(remoteFailText(remote));
+    };
+    const arm = (ms: number) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => done(live ? resolve : () => reject(slow())), ms);
+    };
+    arm(LOAD_TIMEOUT_MS);
+    // a song on another device that shows progress gets the time again from there, within REMOTE_LOAD_MAX_MS in all
+    if (remote)
+      offNote = onRemoteSongNote((ref, note) => {
+        if (ref !== remote || !isProgress(note)) return;
+        arm(Math.max(0, Math.min(LOAD_TIMEOUT_MS, started + REMOTE_LOAD_MAX_MS - Date.now())));
+      });
     el.addEventListener('loadedmetadata', ok);
     el.addEventListener('error', bad);
   });

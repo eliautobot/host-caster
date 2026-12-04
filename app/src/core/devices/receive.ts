@@ -1,17 +1,38 @@
 // Your devices: the receiving side. Every bridge (desktop, Android, service worker) turns the media element's range
 // requests into handleRangeRequest(), which asks the serving device over the link and writes into the bridge's sink,
-// granting credit as the bridge's consumer reads. Also: the blob fallback (a whole song downloaded first, the last 3
+// granting credit as the bridge's consumer reads. The next song's first 512 KB are fetched ahead (prefetchRemote):
+// its first request is answered from them at once, in every bridge and the blob fallback. Also: the blob fallback (a whole song downloaded first, the last 3
 // kept in memory, never the one a deck has loaded; one download at a time, cancellable, at most 200 MB) and fetchArt
 // (a cover thumbnail stored as blob rart-<art>).
 import { putBlob } from '../db';
 import { currentLinks } from './link/context';
 import { LinkError, type LinkManager } from './link/links';
 import type { ReadHandle, ReadHandlers } from './link/session';
+import { logRemote, noteRemoteSong, remoteLogLabel } from './remoteInfo';
 import { parseRemoteRef, remoteArtId } from './remoteTracks';
 import type { RangeHead, RangeRequest, RangeSink } from './types';
 
-/** Codes handed to RangeSink.fail (link ERROR codes plus the link's own). */
-export type RangeFailure = 'offline' | 'unreachable' | 'not_found' | 'not_sharing' | 'busy' | 'read_failed' | 'bad_range' | 'link_lost' | 'no_hub';
+/**
+ * Codes handed to RangeSink.fail (link ERROR codes plus the link's own): read_timeout = the serving device's file did
+ * not answer in time; slow_read = the device answers but did not send the song in time; no_answer = the link was
+ * checked and the device did not answer (also after one more try on a new link); link_lost = the link closed.
+ */
+export type RangeFailure =
+  | 'offline'
+  | 'unreachable'
+  | 'not_found'
+  | 'not_sharing'
+  | 'busy'
+  | 'read_failed'
+  | 'read_timeout'
+  | 'slow_read'
+  | 'bad_range'
+  | 'link_lost'
+  | 'no_answer'
+  | 'no_hub';
+
+/** a streaming song is noted at most this often (the player's deck counts it as progress) */
+const PROGRESS_NOTE_MS = 1000;
 
 const ART_TIMEOUT_MS = 20_000;
 const BLOB_KEEP = 3;
@@ -31,9 +52,35 @@ function failureOf(err: unknown): { code: RangeFailure; message: string } {
   return { code: 'unreachable', message: err instanceof Error ? err.message : String(err) };
 }
 
+/** How one range request went, for the log line of a song that did not play (codes and timings, no titles). */
+interface Steps {
+  t0: number;
+  /** time spent getting a link (all tries) */
+  linkMs: number;
+  /** the HEAD came this long after the request started */
+  headMs?: number;
+  transport?: string;
+  tries: number;
+  lastNote: number;
+}
+
+function logFailure(req: RangeRequest, code: string, steps: Steps): void {
+  const where = remoteLogLabel(req.song);
+  const total = Date.now() - steps.t0;
+  const head = steps.headMs === undefined ? 'no head' : `head after ${steps.headMs} ms`;
+  logRemote(
+    `remote song ${where} failed: ${code} (link ${steps.linkMs} ms${steps.transport ? ` ${steps.transport}` : ''}, ${head}, ${total} ms in all, ${steps.tries} ${steps.tries === 1 ? 'try' : 'tries'}, from byte ${req.start})`,
+  );
+}
+
+const retryText = (code: string) => (code === 'no_answer' ? 'The device did not answer' : 'The connection to the device was lost');
+
 /**
  * Streams `req` (a byte range of a remote song) into `sink`. Resolves when the request is over: ended, failed (sink
- * told why) or aborted through `signal` (a seek or a closed player: nothing more is written to the sink).
+ * told why, the song noted and logged) or aborted through `signal` (a seek or a closed player: nothing more is written
+ * to the sink). A link that closes, or does not answer its check, before the HEAD: once more on a new link. When the
+ * song's first bytes came ahead (prefetchRemote) and the range starts in them, the HEAD and those bytes are answered at
+ * once and only the rest is asked for over the link.
  */
 export async function handleRangeRequest(req: RangeRequest, sink: RangeSink, signal?: AbortSignal, links: LinksSource = defaultLinks): Promise<void> {
   const ref = parseRemoteRef(req.song);
@@ -42,35 +89,124 @@ export async function handleRangeRequest(req: RangeRequest, sink: RangeSink, sig
   if (!mgr) return sink.fail('no_hub', 'Your devices is not connected on this device');
   if (signal?.aborted) return;
 
-  let tries = 0;
+  const steps: Steps = { t0: Date.now(), linkMs: 0, tries: 0, lastNote: 0 };
+  const fail = (code: string, message: string) => {
+    noteRemoteSong(req.song, 'failed', code);
+    logFailure(req, code, steps);
+    sink.fail(code, message);
+  };
+  // the bridge's consumption is credit for the READ running now; bytes answered from what came ahead are not
+  const credit: Credit = { local: 0 };
+  sink.onConsumed?.((n) => {
+    const own = Math.min(credit.local, n);
+    credit.local -= own;
+    if (n > own) credit.handle?.consumed(n - own);
+  });
+  noteRemoteSong(req.song, 'waiting');
+
+  let from = req.start;
+  let known: { total: number } | undefined;
+  const early = await aheadFor(req.song, req.start, signal);
+  if (signal?.aborted) return;
+  if (early) {
+    const end = Math.min(req.end ?? early.total - 1, early.total - 1);
+    const upto = Math.min(early.bytes.length - 1, end);
+    steps.headMs = Date.now() - steps.t0;
+    noteRemoteSong(req.song, 'streaming');
+    const piece = early.bytes.slice(req.start, upto + 1);
+    credit.local = piece.length;
+    try {
+      sink.head({ total: early.total, start: req.start, end, mime: early.mime });
+      await sink.chunk(piece);
+    } catch {
+      return; // the sink let go
+    }
+    if (signal?.aborted) return;
+    if (upto >= end) return sink.end();
+    from = upto + 1;
+    known = { total: early.total };
+  }
+
   for (;;) {
     let link;
+    const opening = Date.now();
+    steps.tries++;
     try {
       link = await mgr.open(ref.deviceId);
     } catch (err) {
       if (signal?.aborted) return;
+      steps.linkMs += Date.now() - opening;
       const f = failureOf(err);
-      return sink.fail(f.code, f.message);
+      return fail(f.code, f.message);
     }
+    steps.linkMs += Date.now() - opening;
+    steps.transport = (link as { kind?: string }).kind;
     if (signal?.aborted) return;
-    const outcome = await stream(link.read.bind(link), { song: ref.songId, start: req.start, end: req.end }, sink, signal);
-    // the link closed before the first byte (it was closing as we asked): once more on a new one
-    if (outcome === 'retry' && tries++ === 0 && !signal?.aborted) continue;
-    if (outcome === 'retry') sink.fail('link_lost', 'The connection to the device was lost');
+    const outcome = await stream(link.read.bind(link), { song: ref.songId, start: from, end: req.end }, sink, signal, credit, known, {
+      head: () => {
+        steps.headMs ??= Date.now() - steps.t0;
+        steps.lastNote = Date.now();
+        noteRemoteSong(req.song, 'streaming');
+      },
+      data: () => {
+        if (Date.now() - steps.lastNote < PROGRESS_NOTE_MS) return;
+        steps.lastNote = Date.now();
+        noteRemoteSong(req.song, 'streaming');
+      },
+      slow: () => noteRemoteSong(req.song, 'slow'),
+      changed: () => dropAhead(req.song),
+      fail,
+    });
+    // the link closed or did not answer before the first byte (it was closing as we asked, or it died without
+    // closing): once more on a new one
+    if (outcome.retry && steps.tries === 1 && !signal?.aborted) {
+      noteRemoteSong(req.song, 'retrying', outcome.retry);
+      continue;
+    }
+    if (outcome.retry && !signal?.aborted) fail(outcome.retry, retryText(outcome.retry));
     return;
   }
 }
 
 type ReadFn = (body: { song: string; start: number; end?: number }, handlers: ReadHandlers) => ReadHandle;
 
-/** One READ into the sink, in order. 'retry': the link was lost before anything reached the sink. */
-function stream(read: ReadFn, body: { song: string; start: number; end?: number }, sink: RangeSink, signal?: AbortSignal): Promise<'done' | 'retry'> {
+/** what stream() tells its caller as the READ goes */
+interface StreamReport {
+  head(): void;
+  data(): void;
+  slow(): void;
+  /** the file is not the one whose first bytes came ahead any more (another size) */
+  changed(): void;
+  fail(code: string, message: string): void;
+}
+
+/** where the bridge's consumption goes: first `local` bytes answered here, then the READ running now */
+interface Credit {
+  local: number;
+  handle?: ReadHandle;
+}
+
+type Outcome = { retry?: 'link_lost' | 'no_answer' };
+
+/**
+ * One READ into the sink, in order. retry: the link was lost (or did not answer) before anything reached the sink.
+ * `known`: the HEAD already went to the sink (the song's start came ahead); this READ's HEAD must match it.
+ */
+function stream(
+  read: ReadFn,
+  body: { song: string; start: number; end?: number },
+  sink: RangeSink,
+  signal: AbortSignal | undefined,
+  credit: Credit,
+  known: { total: number } | undefined,
+  report: StreamReport,
+): Promise<Outcome> {
   return new Promise((resolve) => {
     let tail: Promise<void> = Promise.resolve();
     let over = false;
     let headed = false;
     const viaSink = Boolean(sink.onConsumed);
-    const finish = (v: 'done' | 'retry') => {
+    const finish = (v: Outcome) => {
       if (over) return;
       over = true;
       signal?.removeEventListener('abort', abort);
@@ -84,16 +220,26 @@ function stream(read: ReadFn, body: { song: string; start: number; end?: number 
           await fn();
         } catch {
           handle.cancel();
-          finish('done');
+          finish({});
         }
       });
     };
     const handle = read(body, {
       head: (h: RangeHead) => {
         headed = true;
-        then(() => sink.head(h));
+        report.head();
+        if (!known) return then(() => sink.head(h));
+        // the start went from what came ahead: the rest must be of the same file
+        if (h.total === known.total && h.start === body.start) return;
+        handle.cancel();
+        report.changed();
+        then(() => {
+          report.fail('read_failed', 'The song changed on the other device');
+          finish({});
+        });
       },
       data: (bytes) => {
+        report.data();
         // a sink may take the buffer (the service worker bridge transfers it): count it first
         const copy = bytes.slice();
         const n = copy.length;
@@ -105,26 +251,164 @@ function stream(read: ReadFn, body: { song: string; start: number; end?: number 
       end: () => {
         then(() => {
           sink.end();
-          finish('done');
+          finish({});
         });
       },
       error: (code, message) => {
-        if (code === 'link_lost' && !headed) return finish('retry');
+        if ((code === 'link_lost' || code === 'no_answer') && !headed) return finish({ retry: code });
         then(() => {
-          sink.fail(code, code === 'link_lost' ? 'The connection to the device was lost' : message);
-          finish('done');
+          report.fail(code, code === 'link_lost' || code === 'no_answer' ? retryText(code) : message);
+          finish({});
         });
       },
+      slow: () => report.slow(),
     });
-    if (viaSink) sink.onConsumed!((n) => handle.consumed(n));
+    credit.handle = handle;
     const abort = () => {
       handle.cancel();
-      finish('done');
+      finish({});
     };
     if (signal?.aborted) abort();
     else signal?.addEventListener('abort', abort, { once: true });
   });
 }
+
+// ------------------------------------------------------------------------------------------------ the next song's start
+
+/**
+ * The next song's first bytes are fetched ahead (stream.ts follows the player): the media element's first request for
+ * it is answered from them at once, without waiting for the link, while the rest is asked for. Only the current and
+ * the next song are kept (keepAhead), PREFETCH_BYTES each.
+ */
+export const PREFETCH_BYTES = 512 * 1024;
+
+interface AheadBytes {
+  total: number;
+  mime: string;
+  bytes: Uint8Array;
+}
+
+interface Ahead {
+  ctrl: AbortController;
+  /** the bytes, or undefined when they could not be fetched */
+  ready: Promise<AheadBytes | undefined>;
+  /** the serving device answered (its HEAD came): the bytes are on their way */
+  coming: boolean;
+  /** the fetch is over (ready has its answer) */
+  over: boolean;
+}
+
+const ahead = new Map<string, Ahead>();
+
+/** Fetches the first `size` bytes of `ref` in the background (once per song while it is kept). */
+export function prefetchRemote(ref: string, links: LinksSource = defaultLinks, size = PREFETCH_BYTES): void {
+  if (ahead.has(ref)) return;
+  const remote = parseRemoteRef(ref);
+  const mgr = links();
+  if (!remote || !mgr) return;
+  const ctrl = new AbortController();
+  const entry: Ahead = { ctrl, ready: Promise.resolve(undefined), coming: false, over: false };
+  entry.ready = fetchStart(mgr, remote.deviceId, remote.songId, size, ctrl.signal, () => (entry.coming = true));
+  ahead.set(ref, entry);
+  void entry.ready.then((got) => {
+    entry.over = true;
+    // nothing came: a later try may fetch it again (the song itself says why it does not play, if it does not)
+    if (!got && ahead.get(ref) === entry) ahead.delete(ref);
+  });
+}
+
+async function fetchStart(
+  mgr: Pick<LinkManager, 'open'>,
+  deviceId: string,
+  songId: string,
+  size: number,
+  signal: AbortSignal,
+  coming: () => void,
+): Promise<AheadBytes | undefined> {
+  const link = await mgr.open(deviceId).catch(() => undefined);
+  if (!link || signal.aborted) return undefined;
+  return new Promise((resolve) => {
+    const parts: Uint8Array[] = [];
+    let got = 0;
+    let head: RangeHead | undefined;
+    let over = false;
+    let handle: ReadHandle | undefined;
+    const done = (v: AheadBytes | undefined) => {
+      if (over) return;
+      over = true;
+      signal.removeEventListener('abort', stop);
+      resolve(v);
+    };
+    const stop = () => {
+      handle?.cancel();
+      done(undefined);
+    };
+    try {
+      handle = link.read(
+        { song: songId, start: 0, end: size - 1, window: size },
+        {
+          head: (h) => {
+            head = h;
+            coming();
+          },
+          data: (b) => {
+            parts.push(b.slice());
+            got += b.length;
+          },
+          end: () => {
+            if (!head || got !== head.end - head.start + 1) return done(undefined);
+            const bytes = new Uint8Array(got);
+            let at = 0;
+            for (const p of parts) {
+              bytes.set(p, at);
+              at += p.length;
+            }
+            done({ total: head.total, mime: head.mime, bytes });
+          },
+          error: () => done(undefined),
+        },
+      );
+    } catch {
+      return done(undefined);
+    }
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+  });
+}
+
+/**
+ * The first bytes of `ref` when the range from `start` begins in them. A fetch whose bytes are on their way is waited
+ * for; one the serving device has not answered yet is not (the request goes the usual way, with its own checks).
+ */
+async function aheadFor(ref: string, start: number, signal?: AbortSignal): Promise<AheadBytes | undefined> {
+  const entry = ahead.get(ref);
+  if (!entry) return undefined;
+  if (!entry.over && !entry.coming) return undefined;
+  const stopped = new Promise<undefined>((resolve) => {
+    if (signal?.aborted) resolve(undefined);
+    signal?.addEventListener('abort', () => resolve(undefined), { once: true });
+  });
+  const got = await Promise.race([entry.ready, stopped]);
+  return got && start < got.bytes.length && start < got.total ? got : undefined;
+}
+
+function dropAhead(ref: string): void {
+  const entry = ahead.get(ref);
+  if (!entry) return;
+  ahead.delete(ref);
+  entry.ctrl.abort();
+}
+
+/** Only these songs' first bytes are kept (the current and the next song); the others go, their fetches stop. */
+export function keepAhead(refs: Iterable<string | undefined>): void {
+  const keep = new Set(refs);
+  for (const ref of [...ahead.keys()]) if (!keep.has(ref)) dropAhead(ref);
+}
+
+/** @internal the songs whose first bytes are kept or coming (tests) */
+export const aheadSongs = (): string[] => [...ahead.keys()];
+/** @internal true once the first bytes of `ref` are here (tests) */
+export const aheadDone = (ref: string): Promise<boolean> => ahead.get(ref)?.ready.then(Boolean) ?? Promise.resolve(false);
 
 // ------------------------------------------------------------------------------------------------ whole songs
 
@@ -249,9 +533,10 @@ function evict(): void {
   }
 }
 
-/** forget the downloaded songs and stop the downloads (sign-out) */
+/** forget the downloaded songs and the first bytes fetched ahead, and stop the downloads (sign-out) */
 export function dropRemoteBlobs(): void {
   abortRemoteBlobs();
+  keepAhead([]);
   for (const v of kept.values()) URL.revokeObjectURL(v.url);
   kept.clear();
 }

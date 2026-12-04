@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useDeferredValue, useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import { groupAlbums, groupArtists, matchesName, searchTracks } from '@/core/library';
 import { useLibrary } from '@/state/library';
@@ -17,15 +17,19 @@ export default function LibrarySearch({ query }: ScreenProps) {
   const { tracks, playlists } = useLibrary();
   // Your devices: a song here and on another device is one result (this device's copy, "Also on <device>")
   const { tracks: once, alsoOn } = useCopies(tracks);
+  // the field shows each key at once; the results follow, from albums and artists grouped once per library
+  const found = useDeferredValue(q);
+  const allAlbums = useMemo(() => groupAlbums(once), [once]);
+  const allArtists = useMemo(() => groupArtists(once), [once]);
   const r = useMemo(() => {
-    if (!q.trim()) return undefined;
+    if (!found.trim()) return undefined;
     return {
-      songs: searchTracks(once, q).slice(0, 50),
-      albums: groupAlbums(once).filter((a) => matchesName(`${a.title} ${a.artist}`, q)).slice(0, 12),
-      artists: groupArtists(once).filter((a) => matchesName(a.name, q)).slice(0, 12),
-      playlists: playlists.filter((p) => matchesName(p.name, q)).slice(0, 12),
+      songs: searchTracks(once, found).slice(0, 50),
+      albums: allAlbums.filter((a) => matchesName(`${a.title} ${a.artist}`, found)).slice(0, 12),
+      artists: allArtists.filter((a) => matchesName(a.name, found)).slice(0, 12),
+      playlists: playlists.filter((p) => matchesName(p.name, found)).slice(0, 12),
     };
-  }, [q, once, playlists]);
+  }, [found, once, allAlbums, allArtists, playlists]);
   const byId = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
   const nothing = r && !r.songs.length && !r.albums.length && !r.artists.length && !r.playlists.length;
 
@@ -50,7 +54,7 @@ export default function LibrarySearch({ query }: ScreenProps) {
         />
       </form>
       {!r && <EmptyState size="compact" icon={Search} title="Search your library" description="Find songs, albums, artists and playlists." />}
-      {nothing && <EmptyState size="compact" icon={Search} title={`Nothing for "${q}"`} description="Check the spelling or try fewer words." />}
+      {nothing && <EmptyState size="compact" icon={Search} title={`Nothing for "${found}"`} description="Check the spelling or try fewer words." />}
       {r && r.artists.length > 0 && (
         <section className="aw-search__section">
           <SectionHeader title="Artists" />
@@ -64,7 +68,7 @@ export default function LibrarySearch({ query }: ScreenProps) {
       {r && r.songs.length > 0 && (
         <section className="aw-search__section">
           <SectionHeader title="Songs" />
-          <TrackList tracks={r.songs} alsoOn={alsoOn} from={`Search · ${q}`} />
+          <TrackList tracks={r.songs} alsoOn={alsoOn} from={`Search · ${found}`} />
         </section>
       )}
       {r && r.albums.length > 0 && (

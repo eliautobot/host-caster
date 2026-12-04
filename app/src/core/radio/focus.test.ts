@@ -81,6 +81,25 @@ describe('the search suggestions', () => {
     expect(r.artists).toEqual([]);
   });
 
+  it('a big station stays quick: its songs are indexed once, then each key only filters', () => {
+    const big: Track[] = [];
+    for (let i = 0; i < 20_000; i++) big.push(song(`Song ${i}`, `Artist ${i % 2500}${i % 7 === 0 ? ` feat. Artist ${(i * 3) % 2500}` : ''}`, `Album ${i % 4000}`));
+    const t0 = performance.now();
+    for (const q of ['', 'a', 'ar', 'art', 'artist 1', 'album 12']) focusSuggestions(big, q);
+    // was about a minute (every artist recounted over every song, on each key)
+    expect(performance.now() - t0).toBeLessThan(5000);
+    const s = focusSuggestions(big, 'artist 12');
+    expect(s.artists[0]!.pick.name).toBe('Artist 12');
+    // its 8 songs plus the songs that feature it
+    expect(s.artists[0]!.count).toBe(big.filter((t) => matchesPick(t, { kind: 'artist', name: 'Artist 12' })).length);
+  });
+
+  it('an album found by its artist lists only that artist\'s songs of a compilation', () => {
+    const comp = [song('A', 'One', 'Summer Mix', { id: 'c1', file: { name: '01.mp3', path: 'Summer Mix/01.mp3', size: 1, mime: 'audio/mpeg' } }), song('B', 'Two', 'Summer Mix', { id: 'c2', file: { name: '02.mp3', path: 'Summer Mix/02.mp3', size: 1, mime: 'audio/mpeg' } })];
+    expect(focusSuggestions(comp, '').albums.map((a) => [a.pick, a.count])).toEqual([[{ kind: 'album', name: 'Summer Mix', artist: 'Various artists' }, 2]]);
+    expect(focusSuggestions(comp, 'two').albums.map((a) => [a.pick, a.count])).toEqual([[{ kind: 'album', name: 'Summer Mix', artist: 'Two' }, 1]]);
+  });
+
   it('lists featured artists on their own; no query = the biggest first', () => {
     const s = focusSuggestions(all, '');
     expect(s.artists.map((a) => a.pick.name)).toEqual([FM, 'Dua Lipa', 'DaBaby', 'Rosa Vale', 'Stevie Nicks']);

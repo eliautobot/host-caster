@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Track } from '../types';
-import { VARIOUS_ARTISTS, albumIdOf, groupAlbums } from './group';
+import { VARIOUS_ARTISTS, albumIdOf, groupAlbums, matchesName, searchTracks, sortTracks } from './group';
 
 let n = 0;
 const t = (title: string, artist: string, album: string, extra: Partial<Track> = {}): Track => ({
@@ -43,5 +43,29 @@ describe('album grouping', () => {
     const al = groupAlbums([t('A', 'One', 'Live', file('One/Live/01.mp3')), t('B', 'Two', 'Live', file('Two/Live/01.mp3'))]);
     expect(al).toHaveLength(2);
     expect(al.map((a) => a.artist).sort()).toEqual(['One', 'Two']);
+  });
+});
+
+describe('search and sort', () => {
+  it('a song is found by its tags as they are now (its search text is kept until they change)', () => {
+    const song = t('Harbor Lights', 'Lumen Drive', 'Night Roads');
+    expect(searchTracks([song], 'harbor lumen')).toEqual([song]);
+    song.title = 'Tides';
+    expect(searchTracks([song], 'harbor')).toEqual([]);
+    expect(searchTracks([song], 'tides')).toEqual([song]);
+  });
+
+  it('names match every word, accents and case aside; an empty query matches nothing', () => {
+    expect(matchesName('Beyoncé Live', 'beyonce')).toBe(true);
+    expect(matchesName('Beyoncé Live', 'live BEYONCE')).toBe(true);
+    expect(matchesName('Beyoncé Live', 'beyonce studio')).toBe(false);
+    expect(matchesName('Beyoncé Live', ' ')).toBe(false);
+  });
+
+  it('searching a sorted list keeps its order (the screens sort once, then filter on each key)', () => {
+    const songs = [t('Track 10', 'B', 'X'), t('track 2', 'a', 'X'), t('Track 1', 'Á', 'Y'), t('Other', 'C', 'Z')];
+    const sorted = sortTracks(songs, 'title');
+    expect(sorted.map((s) => s.title)).toEqual(['Other', 'Track 1', 'track 2', 'Track 10']);
+    expect(searchTracks(sorted, 'track').map((s) => s.title)).toEqual(sortTracks(searchTracks(songs, 'track'), 'title').map((s) => s.title));
   });
 });

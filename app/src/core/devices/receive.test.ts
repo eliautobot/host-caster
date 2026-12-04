@@ -3,9 +3,11 @@ import { getBlob } from '../db';
 import type { Track } from '../types';
 import { LinkError } from './link/links';
 import { memoryPair, type MemoryTransport, type MemoryTransportOptions } from './link/memory';
-import { Link } from './link/session';
+import { FRAME } from './link/protocol';
+import { Link, type LinkOptions } from './link/session';
 import { abortRemoteBlobs, dropRemoteBlobs, fetchArt, handleRangeRequest, remoteSongBlobUrl, setBlobPins, type LinksSource } from './receive';
-import { Server } from './serve';
+import { onRemoteSongNote, remoteFailText, remoteSongNote, setRemoteLog, setRemoteLookup, slowReadText, unreachableText } from './remoteInfo';
+import { Server, type ServeSource } from './serve';
 import type { RangeHead, RangeSink } from './types';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -21,34 +23,39 @@ interface Pair {
 }
 
 const made: Link[] = [];
-function pair(net: MemoryTransportOptions = {}): Pair {
+function pair(net: MemoryTransportOptions = {}, linkOpts: Partial<LinkOptions> = {}, source: Partial<ServeSource> = {}): Pair {
   const server = new Server({
     sharing: () => true,
     song: async (id) => (/^s\d$/.test(id) ? track : undefined),
     art: async (a) => (a === 'cover-1' ? new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'image/jpeg' }) : undefined),
     blob: async () => new Blob([song], { type: 'audio/mpeg' }),
     thumbnail: async (b) => b,
+    ...source,
   });
   const [ta, tb] = memoryPair({ chunkSize: 16_384, ...net });
-  const player = new Link({ me: 'me', peer: DEV, role: 'player', transport: ta, serves: false });
-  const serving = new Link({ me: DEV, peer: 'me', role: 'server', transport: tb, serves: true, respond: server.respond });
+  const player = new Link({ me: 'me', peer: DEV, role: 'player', transport: ta, serves: false, ...linkOpts });
+  const serving = new Link({ me: DEV, peer: 'me', role: 'server', transport: tb, serves: true, respond: server.respond, ...linkOpts });
   made.push(player, serving);
   return { player, serving, ta, server };
 }
 
-/** a LinkManager stand-in: hands out the pair's player link, a new pair once the old one closed */
-function manager(first = pair()) {
+/** a LinkManager stand-in: hands out the pair's player link, a new pair (`next()`) once the old one closed */
+function manager(first = pair(), next: () => Pair = () => pair()) {
   let cur = first;
   let opens = 0;
+  let pairs = 1;
   const src: LinksSource = () => ({
     open: async (device: string) => {
       if (device !== DEV) throw new LinkError('offline', 'The device is offline');
       opens++;
-      if (cur.player.closed) cur = pair();
+      if (cur.player.closed) {
+        cur = next();
+        pairs++;
+      }
       return cur.player;
     },
   });
-  return { src, current: () => cur, opens: () => opens };
+  return { src, current: () => cur, opens: () => opens, pairs: () => pairs };
 }
 
 afterEach(() => {
@@ -198,6 +205,153 @@ describe('handleRangeRequest', () => {
     expect(rec?.size).toBe(4);
     expect(await fetchArt(DEV, 'cover-404', m.src)).toBeUndefined();
     expect(await fetchArt('gone', 'cover-1', m.src)).toBeUndefined();
+  });
+});
+
+describe('handleRangeRequest: links that die, devices slow to read', () => {
+  const ref = `${DEV}/s1`;
+  let lines: string[] = [];
+  beforeEach(() => {
+    lines = [];
+    setRemoteLog((l) => lines.push(l));
+    setRemoteLookup({ name: () => "Sam's PC", available: () => true });
+  });
+  afterEach(() => {
+    setRemoteLog(undefined);
+    setRemoteLookup(undefined);
+    vi.useRealTimers();
+  });
+
+  /** a pair whose serving end hears nothing (a data channel that stopped carrying anything); its HELLO went out */
+  function silent(opts: Partial<LinkOptions>): Pair {
+    const p = pair({}, opts);
+    p.ta.peer!.onmessage = () => undefined;
+    return p;
+  }
+
+  it('a silent dead link (no pong): the song comes over a new link within the start limit plus the ping; the next songs play', async () => {
+    const fast = { readStartMs: 150, readCheckMs: 80 };
+    const first = silent(fast);
+    const m = manager(first, () => pair({}, fast));
+    const states: string[] = [];
+    const off = onRemoteSongNote((r, n) => r === ref && states.push(n.state));
+    const k = sink();
+    const t0 = Date.now();
+    await handleRangeRequest({ req: 'r1', song: ref, start: 0, end: 99_999 }, k.s, undefined, m.src);
+    const took = Date.now() - t0;
+    off();
+    expect(k.failed()).toBeUndefined();
+    expect(Buffer.from(song.subarray(0, 100_000)).equals(k.bytes())).toBe(true);
+    // start limit + ping timeout, then a new link and the song
+    expect(took).toBeGreaterThanOrEqual(225);
+    expect(took).toBeLessThan(150 + 80 + 300);
+    expect(first.player.closeReason).toBe('no-answer');
+    expect(m.pairs()).toBe(2);
+    expect(states.slice(0, 3)).toEqual(['waiting', 'retrying', 'streaming']);
+    // the following songs play over the new link at once
+    for (const id of ['s2', 's3']) {
+      const n = sink();
+      const t = Date.now();
+      await handleRangeRequest({ req: id, song: `${DEV}/${id}`, start: 0, end: 49_999 }, n.s, undefined, m.src);
+      expect(n.failed()).toBeUndefined();
+      expect(n.bytes().length).toBe(50_000);
+      expect(Date.now() - t).toBeLessThan(100);
+    }
+    expect(m.pairs()).toBe(2);
+    expect(lines).toEqual([]);
+  });
+
+  it('no answer on the new link either: the song fails with no_answer ("Couldn\'t reach"), logged with its timings', async () => {
+    const fast = { readStartMs: 60, readCheckMs: 40 };
+    const m = manager(silent(fast), () => silent(fast));
+    const k = sink();
+    await handleRangeRequest({ req: 'r1', song: ref, start: 0 }, k.s, undefined, m.src);
+    expect(k.failed()?.code).toBe('no_answer');
+    expect(remoteFailText(ref)).toBe(unreachableText(ref));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^remote song dev1\/s1 failed: no_answer \(link \d+ ms direct, no head, \d+ ms in all, 2 tries, from byte 0\)$/);
+  });
+
+  /** runs fake time until `p` settles */
+  async function settle(p: Promise<unknown>, stepMs = 5): Promise<void> {
+    let done = false;
+    void p.finally(() => (done = true));
+    while (!done) await vi.advanceTimersByTimeAsync(stepMs);
+  }
+
+  /** a device song whose file answers after `ms` (a music folder on a slow network drive); never when ms is Infinity */
+  function slowFile(bytes: Uint8Array, ms: number): Partial<ServeSource> {
+    const deviceTrack: Track = { ...track, source: 'device', ref: 'file-1', file: { name: 'a.mp3', size: bytes.length, mime: 'audio/mpeg' } };
+    return {
+      song: async () => deviceTrack,
+      deviceUrl: async () => 'app://host-caster/_device/f/a.mp3',
+      fetch: ((_url: string, init?: RequestInit) =>
+        new Promise<Response>((resolve, reject) => {
+          const timer = Number.isFinite(ms)
+            ? setTimeout(() => resolve(new Response(bytes.slice(), { status: 200, headers: { 'content-type': 'audio/mpeg', 'content-length': String(bytes.length) } })), ms)
+            : undefined;
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new Error('aborted'));
+          });
+        })) as typeof fetch,
+    };
+  }
+
+  it('a serving device that takes 12 s to open the file: the song is slow (not "Couldn\'t reach"), then plays; the link stays', async () => {
+    vi.useFakeTimers();
+    const bytes = song.subarray(0, 300_000);
+    const p = pair({}, {}, slowFile(bytes, 12_000));
+    const m = manager(p);
+    const k = sink();
+    const run = handleRangeRequest({ req: 'r', song: ref, start: 0 }, k.s, undefined, m.src);
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(remoteSongNote(ref)?.state).toBe('waiting');
+    // 8 s: the link is checked; the device answers, it is reading its drive
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(remoteSongNote(ref)?.state).toBe('slow');
+    expect(remoteFailText(ref)).toBe(slowReadText(ref));
+    expect(remoteFailText(ref)).not.toBe(unreachableText(ref));
+    await settle(run);
+    expect(k.failed()).toBeUndefined();
+    expect(Buffer.from(bytes).equals(k.bytes())).toBe(true);
+    expect(p.player.closed).toBe(false);
+    expect(lines).toEqual([]);
+  });
+
+  it("a serving device whose file never answers: its own limit says read_timeout (20 s), with the slow words", async () => {
+    vi.useFakeTimers();
+    const p = pair({}, {}, slowFile(song.subarray(0, 1000), Infinity));
+    const m = manager(p);
+    const k = sink();
+    const run = handleRangeRequest({ req: 'r', song: ref, start: 0 }, k.s, undefined, m.src);
+    await vi.advanceTimersByTimeAsync(19_000);
+    expect(remoteSongNote(ref)?.state).toBe('slow');
+    await settle(run, 100);
+    expect(k.failed()?.code).toBe('read_timeout');
+    expect(remoteFailText(ref)).toBe(slowReadText(ref));
+    expect(p.player.closed).toBe(false);
+    expect(lines[0]).toMatch(/failed: read_timeout \(link \d+ ms direct, no head, 20\d{3} ms in all, 1 try, from byte 0\)$/);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(p.server.active).toBe(0);
+  });
+
+  it('a device that answers the check but never sends the song: slow_read at the link limit, with the slow words', async () => {
+    vi.useFakeTimers();
+    const p = pair();
+    // a serving side that never gets to the request (stuck before its file opened) but answers pings
+    p.ta.peer!.onmessage = ((orig) => (frame: Uint8Array) => (frame[0] === FRAME.READ ? undefined : orig?.(frame)))(p.ta.peer!.onmessage);
+    const m = manager(p);
+    const k = sink();
+    const run = handleRangeRequest({ req: 'r', song: ref, start: 0 }, k.s, undefined, m.src);
+    await vi.advanceTimersByTimeAsync(24_000);
+    expect(k.failed()).toBeUndefined();
+    expect(remoteSongNote(ref)?.state).toBe('slow');
+    await settle(run, 100);
+    expect(k.failed()?.code).toBe('slow_read');
+    expect(remoteFailText(ref)).toBe(slowReadText(ref));
+    expect(p.player.closed).toBe(false);
+    expect(lines[0]).toMatch(/failed: slow_read \(link \d+ ms direct, no head, 25\d{3} ms in all, 1 try, from byte 0\)$/);
   });
 });
 

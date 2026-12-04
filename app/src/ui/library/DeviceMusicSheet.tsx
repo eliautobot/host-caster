@@ -3,7 +3,7 @@
 // core/library/device.
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { CircleStop, Folder, FolderPlus, FolderSync, Music2, RefreshCw, Settings2, Smartphone, TriangleAlert, X } from 'lucide-react';
-import { deviceMusic, type DeviceMusicState } from '@/core/library/device';
+import { deviceMusic, type DeviceMusicState, type RootReport } from '@/core/library/device';
 import { onForeground } from '@/core/native/links';
 import { Button, IconButton, Sheet, Toggle, toast } from '../components';
 import { useDevices } from '@/state/devices';
@@ -177,7 +177,7 @@ export function DeviceMusicSheet({ open }: { open: boolean }) {
       <div className="aw-devmusic__intro">
         <p>Your browser asks again for access to your music folder after it restarts.</p>
         <p className="aw-devmusic__muted">Choose “Allow on every visit” and it will not ask again.</p>
-        <Roots roots={s.roots} />
+        <Roots roots={s.roots} reports={s.rootReports} />
       </div>
     );
     footer = (
@@ -194,7 +194,7 @@ export function DeviceMusicSheet({ open }: { open: boolean }) {
             Stopped. {stoppedWords(s.result)} {s.result.left ? 'Add the rest whenever you like: they are below.' : ''}
           </p>
         )}
-        {folders && <Roots roots={s.roots} onAdd={() => void addFolder()} missing={s.gaps?.missing} canMove={s.platform === 'desktop'} />}
+        {folders && <Roots roots={s.roots} reports={s.rootReports} onAdd={() => void addFolder()} missing={s.gaps?.missing} canMove={s.platform === 'desktop'} />}
         {s.checking && (
           <p className="aw-devmusic__checking" role="status">
             <RefreshCw className="aw-devmusic__spin" aria-hidden /> Checking your folders for changes…
@@ -311,7 +311,34 @@ function HeldNote({ count }: { count: number }) {
   );
 }
 
-function Roots({ roots, onAdd, missing, canMove }: { roots: DeviceMusicState['roots']; onAdd?: () => void; missing?: string[]; canMove?: boolean }) {
+/**
+ * What a picked folder holds and what became of it: its songs in the library, what was left out and why, and why a
+ * folder shows no songs (places that could not be opened, music files of a kind that does not play here).
+ */
+export function rootReportText(r: RootReport): { line: string; warnings: string[] } {
+  const bits = [`${plural(r.found, 'song file')} found`, `${r.songs.toLocaleString()} in your library`];
+  if (r.short) bits.push(`${plural(r.short, 'file')} left out as shorter than 30 seconds`);
+  if (r.duplicates) bits.push(`${plural(r.duplicates, 'song')} you already have`);
+  const warnings: string[] = [];
+  const kinds = r.unsupported.map((u) => `${plural(u.count, `${u.ext} file`)}`);
+  const kindsText = kinds.length > 1 ? `${kinds.slice(0, -1).join(', ')} and ${kinds.at(-1)}` : (kinds[0] ?? '');
+  if (!r.found && !r.missing) {
+    warnings.push(
+      kinds.length
+        ? `No songs Host-Caster can play here: it has ${kindsText}, a kind of music file it cannot play.`
+        : r.unreadable
+          ? `No songs found: ${plural(r.unreadable, 'folder')} in it could not be opened (no permission, or the network did not answer).`
+          : 'No songs found in this folder or the folders in it.',
+    );
+    if (kinds.length && r.unreadable) warnings.push(`${plural(r.unreadable, 'folder')} in it could not be opened.`);
+  } else {
+    if (kinds.length) warnings.push(`${kindsText} here cannot play (not a supported kind of music file).`);
+    if (r.unreadable) warnings.push(`${plural(r.unreadable, 'place')} in it could not be read right now. Its songs stay.`);
+  }
+  return { line: bits.join(' · '), warnings };
+}
+
+function Roots({ roots, reports, onAdd, missing, canMove }: { roots: DeviceMusicState['roots']; reports?: DeviceMusicState['rootReports']; onAdd?: () => void; missing?: string[]; canMove?: boolean }) {
   const gone = new Set(missing ?? []);
   return (
     <div className="aw-devmusic__roots">
@@ -323,6 +350,7 @@ function Roots({ roots, onAdd, missing, canMove }: { roots: DeviceMusicState['ro
               {r.label}
             </span>
             {gone.has(r.label) && <span className="aw-devmusic__root-gone">Not reachable right now. Its songs stay in your library.</span>}
+            {!gone.has(r.label) && reports?.[r.id] && <RootLines report={reports[r.id]!} />}
           </span>
           {onAdd && canMove && <IconButton icon={FolderSync} size="sm" label={`${r.label} moved: choose where it is now`} onClick={() => void deviceMusic.relocateRoot(r.id)} />}
           {onAdd && <IconButton icon={X} size="sm" label={`Stop using ${r.label}`} onClick={() => void deviceMusic.removeRoot(r.id)} />}
@@ -334,6 +362,20 @@ function Roots({ roots, onAdd, missing, canMove }: { roots: DeviceMusicState['ro
         </Button>
       )}
     </div>
+  );
+}
+
+function RootLines({ report }: { report: RootReport }) {
+  const { line, warnings } = rootReportText(report);
+  return (
+    <>
+      <span className="aw-devmusic__root-stats">{line}</span>
+      {warnings.map((w) => (
+        <span key={w} className="aw-devmusic__root-gone" role="note">
+          {w}
+        </span>
+      ))}
+    </>
   );
 }
 

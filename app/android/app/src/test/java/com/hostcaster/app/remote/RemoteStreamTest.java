@@ -139,6 +139,9 @@ public class RemoteStreamTest {
         assertEquals(404, RemoteStream.failStatus("not_found"));
         assertEquals(416, RemoteStream.failStatus("bad_range"));
         assertEquals(503, RemoteStream.failStatus("busy"));
+        assertEquals(504, RemoteStream.failStatus("read_timeout"));
+        assertEquals(504, RemoteStream.failStatus("slow_read"));
+        assertEquals(502, RemoteStream.failStatus("no_answer"));
         assertEquals(502, RemoteStream.failStatus("anything"));
         assertTrue(RemoteStream.validId("9b2c-1f"));
         assertFalse(RemoteStream.validId(".."));

@@ -56,6 +56,12 @@ export interface LinkManagerOptions {
   songIdleMs?: number;
   /** a serving answer that waits this long for credit gives up (session.ts, default 3 min) */
   creditWaitMs?: number;
+  /** a song request's late-HEAD check (session.ts READ_START_MS, READ_CHECK_MS, READ_HEAD_MS) */
+  readStartMs?: number;
+  readCheckMs?: number;
+  readHeadMs?: number;
+  /** ensure(): the ping of a link in doubt must answer within this long (default 4 s) */
+  checkMs?: number;
 }
 
 export interface LinkInfo extends LinkStats {
@@ -72,8 +78,10 @@ const IDLE_MS = 120_000;
 const SONG_IDLE_MS = 600_000;
 /** a serving link waits a little longer than the player's idle times (the player closes first) */
 const SERVER_IDLE_EXTRA_MS = 30_000;
-/** an existing link unused this long is pinged before a new song goes over it */
+/** an existing link the other device sent nothing on for this long is pinged before a new song goes over it */
 const CHECK_AFTER_MS = 20_000;
+/** that ping's answer must come within this long, else the link closes and a new one opens */
+const ENSURE_PING_MS = 4000;
 
 interface Attempt {
   peer: string;
@@ -175,16 +183,13 @@ export class LinkManager {
     return fit(await p, purpose);
   }
 
-  /** Like open(), but a link unused for a while must answer a ping first (else a new one opens). */
+  /**
+   * Like open(), but a link that nothing shows alive must answer a ping first (else a new one opens): quiet for a while,
+   * or a song request on it was given up (cancelled, timed out) and nothing came since (Link.needsCheck).
+   */
   async ensure(device: string, purpose: LinkPurpose = 'music'): Promise<Link> {
     const cur = this.players.get(device);
-    if (cur && !cur.closed && Date.now() - cur.stats().lastUsedAt > CHECK_AFTER_MS && !cur.active) {
-      const alive = await cur.ping(4000).then(
-        () => true,
-        () => false,
-      );
-      if (!alive) cur.close('no-answer');
-    }
+    if (cur && cur.needsCheck(CHECK_AFTER_MS) && !(await cur.check(this.opts.checkMs ?? ENSURE_PING_MS)) && !cur.closed) cur.close('no-answer');
     return this.open(device, purpose);
   }
 
@@ -500,6 +505,9 @@ export class LinkManager {
       songIdleMs: role === 'player' ? songIdle : songIdle + SERVER_IDLE_EXTRA_MS,
       helloTimeoutMs: (this.opts.openTimeoutMs ?? OPEN_TIMEOUT_MS) + 5000,
       creditWaitMs: this.opts.creditWaitMs,
+      readStartMs: this.opts.readStartMs,
+      readCheckMs: this.opts.readCheckMs,
+      readHeadMs: this.opts.readHeadMs,
     });
     this.entries.set(link, { link, sid, relay });
     link.onClose((reason) => {
