@@ -59,16 +59,20 @@ export default function NowPlaying({ query }: ScreenProps) {
 
       <div className="aw-np__body">
         <section className="aw-np__player" aria-label="Now playing">
-          <div className={cx('aw-np__art', youtube && 'aw-np__art--video')} key={youtube ? 'video' : (t?.id ?? 'station')}>
-            {youtube ? (
-              <ServiceVideoSlot track={t} />
-            ) : t ? (
-              <Artwork artworkId={t.artworkId} fluid radius={20} icon={t.source === 'stream' ? Radio : Music2} alt={`${t.album} cover`} />
-            ) : v.other ? (
-              <Artwork artworkId={v.other.artworkUrl} fluid radius={20} icon={Music2} alt={`${v.other.title} cover`} />
-            ) : (
-              <StationArt color={v.station?.color ?? '#ff5a36'} frequency={v.station?.frequency ?? '88.1'} fluid radius={20} />
-            )}
+          {/* the stage takes the height the rest leaves (the cover is the largest square that fits in it), so the
+              player always fits the screen: when answer cards come up, the cover shrinks as they open */}
+          <div className={cx('aw-np__stage', youtube && 'aw-np__stage--video')}>
+            <div className={cx('aw-np__art', youtube && 'aw-np__art--video')} key={youtube ? 'video' : (t?.id ?? 'station')}>
+              {youtube ? (
+                <ServiceVideoSlot track={t} />
+              ) : t ? (
+                <Artwork artworkId={t.artworkId} fluid radius={20} icon={t.source === 'stream' ? Radio : Music2} alt={`${t.album} cover`} />
+              ) : v.other ? (
+                <Artwork artworkId={v.other.artworkUrl} fluid radius={20} icon={Music2} alt={`${v.other.title} cover`} />
+              ) : (
+                <StationArt color={v.station?.color ?? '#ff5a36'} frequency={v.station?.frequency ?? '88.1'} fluid radius={20} />
+              )}
+            </div>
           </div>
 
           <div className="aw-np__info">
@@ -109,8 +113,9 @@ export default function NowPlaying({ query }: ScreenProps) {
 
           <Scrubber variant="sheet" />
           <Transport size="lg" />
-          <OnAirStrip variant="sheet" />
+          {/* answer cards above the hosts' card: the cover and the controls move up to make room */}
           <QuickAnswers variant="sheet" />
+          <OnAirStrip variant="sheet" />
           <YouTubeHiddenChip variant="sheet" />
           <FocusChip station={v.r.onAir ? v.station : undefined} variant="sheet" />
           {desktop && (

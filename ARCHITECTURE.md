@@ -473,8 +473,14 @@ confirms, the APP acts (below).
   (`ANSWERED_MS`), then leaves; the last answer has an Undo for `UNDO_MS` 6 s (`undoQuick`: `restoreItem` puts the
   item back exactly, with a newer `updatedAt` so it syncs; the question and the card come back). `answerFacts` /
   `answersTold`: the answers for the next break (3 h at most, 4 at a time). The UI: `ui/radio/quick/` (`QuickAnswers`
-  under the on-air line on Now Playing and Home, 3 cards on a phone and 4 on a desktop with "+N more"; `QuickChip` on
-  the player bar and mini player elsewhere, which also holds the one polite live region).
+  above the hosts' card on Now Playing, where the cover's stage gives up the room as each card's slot opens, and under
+  the on-air line on Home; 3 cards on a phone and 4 on a desktop with "+N more"; `QuickChip` on the player bar and
+  mini player elsewhere, which also holds the one polite live region).
+- Now Playing fits the screen (`ui/screens/NowPlaying.css`): every row keeps its height and the stage takes what is
+  left; the cover is the largest square in it (container units), never under `--np-art-min` (200 px for a video, the
+  YouTube minimum). Landscape tablets and short windows put the cover beside the title and the controls. Only a
+  screen too short for the smallest cover scrolls. `e2e/np-layout.e2e.mjs` checks phones, tablets (with Android's
+  bars) and computers, idle and with 1, 3 and 7 cards, and the player bar's right side (nothing overlaps).
 
 `core/actions/` the fixed things the hosts can do in other accounts (`types.ts`), proposed by the agent's tools
 (`agent/kit`): level 2 (ask first, their own accounts, server executed): `calendar.add`, `calendar.update`,

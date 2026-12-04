@@ -1,7 +1,7 @@
 // Quick answers under the on-air line (Now Playing, Home) and in the player's chip: a card for each Your list item
 // the hosts bring up, with one-tap answers, shown while the host says it (core/tracker/quick.ts). Several cards stack;
 // the oldest fold into "+N more". An answer shows a check (or what happened), the card leaves, and a short Undo shows.
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   CalendarCheck,
   CalendarClock,
@@ -146,6 +146,7 @@ export function QuickAnswers({ variant, className }: QuickAnswersProps) {
   // Now Playing on a phone: the cards sit below the player and can be off the screen; a pill points to them
   const ref = useRef<HTMLElement>(null);
   const below = useBelowScreen(ref, variant === 'sheet' && shown.length > 0);
+  useFirstCardHeight(ref, variant === 'sheet', `${folded}|${more}|${shown.map((p) => `${p.key}:${p.leaving ? 1 : 0}`).join()}`);
   // the host brings it up and nobody is touching the screen: a gentle scroll shows the card (the pill only when the
   // listener is busy scrolling or tapping, so the view never jumps under their finger)
   useEffect(() => {
@@ -198,6 +199,37 @@ export function QuickAnswers({ variant, className }: QuickAnswersProps) {
       ))}
     </section>
   );
+}
+
+/**
+ * Now Playing: --qa-first on the section = what it takes to show the first open card whole (the "+N more" button
+ * above it, the card and its spacing), so the stack can scroll its own space without ever getting shorter than that
+ * (NowPlaying.css). Measured from the card, whose height does not change while its slot opens; kept current while
+ * the card's size changes (rotation, wrapping).
+ */
+function useFirstCardHeight(ref: React.RefObject<HTMLElement | null>, on: boolean, key: string) {
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!on || !el) return;
+    const card = el.querySelector<HTMLElement>('.aw-qa__list > .aw-qa__slot:not(.is-leaving) .aw-qa__card');
+    const set = () => {
+      if (!card) {
+        el.style.removeProperty('--qa-first');
+        return;
+      }
+      // the spacing above it: its slot's padding, or its own margin (Now Playing)
+      const slotIn = card.parentElement;
+      const pad = (slotIn ? parseFloat(getComputedStyle(slotIn).paddingTop) || 0 : 0) + (parseFloat(getComputedStyle(card).marginTop) || 0);
+      const list = el.querySelector('.aw-qa__list');
+      const above = list ? Math.max(0, list.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop) : 0;
+      el.style.setProperty('--qa-first', `${Math.ceil(above + card.offsetHeight + pad)}px`);
+    };
+    set();
+    if (!card || typeof ResizeObserver !== 'function') return;
+    const ro = new ResizeObserver(set);
+    ro.observe(card);
+    return () => ro.disconnect();
+  }, [ref, on, key]);
 }
 
 /** when the listener last touched, scrolled or typed (the cards never scroll the view right after that) */

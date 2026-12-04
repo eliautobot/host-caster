@@ -86,7 +86,17 @@ export function QuickChip({ variant }: { variant: 'bar' | 'mini' }) {
           >
             <span className="aw-qa-chip__dot" aria-hidden />
             <MessageSquareReply aria-hidden />
-            <span className="aw-qa-chip__label">{waiting > 0 ? `${waiting} to answer` : 'Answered'}</span>
+            {/* a narrow player bar shows the number only (player.css) */}
+            <span className="aw-qa-chip__label">
+              {waiting > 0 ? (
+                <>
+                  <span className="aw-qa-chip__n">{waiting}</span>
+                  <span className="aw-qa-chip__words"> to answer</span>
+                </>
+              ) : (
+                <span className="aw-qa-chip__words">Answered</span>
+              )}
+            </span>
           </button>
         </div>
       )}

@@ -72,16 +72,36 @@
   justify-content: flex-end;
   gap: var(--space-2);
   min-width: 0;
+  /* the side folds by its own width (below), whatever the window */
+  container: pb-side / inline-size;
 }
 
+/* the hosts' strip gives up its words first; its faces and Call / Message never shrink, so they can never slide over
+   the queue button and the volume (they did on a 1200 px tablet) */
 .aw-playerbar__onair {
   flex: 0 1 300px;
   min-width: 0;
   margin-right: var(--space-2);
 }
 
+.aw-playerbar__onair .aw-onair__who,
+.aw-playerbar__onair .aw-callbtns {
+  flex: none;
+}
+
 .aw-playerbar.is-onair .aw-volume {
   width: 112px;
+}
+
+/* on air the right side holds the hosts too: it gets more of the width, the transport a little less */
+.aw-playerbar.is-onair {
+  grid-template-columns: minmax(180px, 1fr) minmax(300px, 600px) minmax(260px, 1.35fr);
+}
+
+@media (max-width: 1280px) {
+  .aw-playerbar.is-onair {
+    grid-template-columns: minmax(170px, 1fr) minmax(280px, 480px) minmax(260px, 1.35fr);
+  }
 }
 
 @media (max-width: 1180px) {
@@ -90,8 +110,85 @@
     gap: var(--space-4);
   }
 
+  .aw-playerbar.is-onair {
+    grid-template-columns: minmax(150px, 1fr) minmax(240px, 420px) minmax(250px, 1.35fr);
+  }
+
   .aw-volume {
     width: 100px;
+  }
+}
+
+@media (max-width: 1000px) {
+  .aw-playerbar.is-onair {
+    grid-template-columns: minmax(140px, 1fr) minmax(220px, 380px) minmax(240px, 1.35fr);
+  }
+}
+
+/* a narrow side: the strip keeps the faces and the two buttons (its words are in the Now Playing card) */
+@container pb-side (max-width: 380px) {
+  .aw-playerbar__onair {
+    flex: none;
+    margin-right: 0;
+  }
+
+  .aw-playerbar__onair .aw-onair__text {
+    display: none;
+  }
+}
+
+/* the answer chip shows its number only */
+@container pb-side (max-width: 430px) {
+  .aw-qa-chip--bar .aw-qa-chip__n + .aw-qa-chip__words {
+    display: none;
+  }
+}
+
+/* with the answer chip beside it the strip's words would be squeezed to an ellipsis: it keeps the faces and buttons,
+   the chip keeps its words */
+@container pb-side (max-width: 560px) {
+  .aw-playerbar__side:has(.aw-qa-chip) .aw-playerbar__onair {
+    flex: none;
+    margin-right: 0;
+  }
+
+  .aw-playerbar__side:has(.aw-qa-chip) .aw-playerbar__onair .aw-onair__text {
+    display: none;
+  }
+}
+
+/* the answer chip and the slider do not both fit: the volume is its mute button (the slider is in Now Playing) */
+@container pb-side (max-width: 360px) {
+  .aw-playerbar .aw-playerbar__side:has(.aw-qa-chip) .aw-volume {
+    width: auto;
+  }
+
+  .aw-playerbar .aw-playerbar__side:has(.aw-qa-chip) .aw-volume .aw-slider {
+    display: none;
+  }
+}
+
+@container pb-side (max-width: 340px) {
+  .aw-playerbar .aw-playerbar__side .aw-volume {
+    width: 84px;
+  }
+}
+
+/* narrower still: the volume is its mute button */
+@container pb-side (max-width: 290px) {
+  .aw-playerbar .aw-playerbar__side .aw-volume {
+    width: auto;
+  }
+
+  .aw-playerbar .aw-playerbar__side .aw-volume .aw-slider {
+    display: none;
+  }
+}
+
+/* the narrowest: the hosts' faces go, Call and Message stay */
+@container pb-side (max-width: 270px) {
+  .aw-playerbar__onair .aw-onair__who {
+    display: none;
   }
 }
 
