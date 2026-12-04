@@ -2,7 +2,7 @@
 // what was found per folder with switches, add the songs where they are, keep them up to date. Opt-in; the core is
 // core/library/device.
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { Folder, FolderPlus, Music2, RefreshCw, Settings2, Smartphone, X } from 'lucide-react';
+import { Folder, FolderPlus, FolderSync, Music2, RefreshCw, Settings2, Smartphone, TriangleAlert, X } from 'lucide-react';
 import { deviceMusic, type DeviceMusicState } from '@/core/library/device';
 import { onForeground } from '@/core/native/links';
 import { Button, IconButton, Sheet, Toggle, toast } from '../components';
@@ -173,7 +173,13 @@ export function DeviceMusicSheet({ open }: { open: boolean }) {
   } else {
     body = (
       <>
-        {folders && <Roots roots={s.roots} onAdd={() => void addFolder()} />}
+        {s.held && <HeldNote count={s.held.count} />}
+        {folders && <Roots roots={s.roots} onAdd={() => void addFolder()} missing={s.gaps?.missing} canMove={s.platform === 'desktop'} />}
+        {s.checking && (
+          <p className="aw-devmusic__checking" role="status">
+            <RefreshCw className="aw-devmusic__spin" aria-hidden /> Checking your folders for changes…
+          </p>
+        )}
         {showResults && <Results s={s} />}
         {s.phase === 'error' && <p className="aw-devmusic__error">{s.error}</p>}
       </>
@@ -254,15 +260,43 @@ function FolderIntro({ suggested, web }: { suggested?: string; web: boolean }) {
   );
 }
 
-function Roots({ roots, onAdd }: { roots: DeviceMusicState['roots']; onAdd?: () => void }) {
+/** An automatic look found many songs gone and took none out: the person decides. */
+function HeldNote({ count }: { count: number }) {
+  return (
+    <div className="aw-devmusic__held" role="alert">
+      <TriangleAlert aria-hidden />
+      <div className="aw-devmusic__held-text">
+        <p>
+          <strong>{plural(count, 'song')} were not found in your music folders.</strong>
+        </p>
+        <p className="aw-devmusic__muted">They are still in your library. If a drive or a network folder was not connected, connect it and nothing is lost. If you deleted them, remove them here.</p>
+        <div className="aw-devmusic__held-actions">
+          <Button size="sm" variant="ghost" onClick={() => void deviceMusic.settleHeld(false)}>
+            Keep them
+          </Button>
+          <Button size="sm" variant="danger" onClick={() => void deviceMusic.settleHeld(true)}>
+            Remove {plural(count, 'song')}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Roots({ roots, onAdd, missing, canMove }: { roots: DeviceMusicState['roots']; onAdd?: () => void; missing?: string[]; canMove?: boolean }) {
+  const gone = new Set(missing ?? []);
   return (
     <div className="aw-devmusic__roots">
       {roots.map((r) => (
         <div key={r.id} className="aw-devmusic__root">
           <Folder aria-hidden />
-          <span className="aw-devmusic__root-path aw-truncate" title={r.label}>
-            {r.label}
+          <span className="aw-devmusic__root-text">
+            <span className="aw-devmusic__root-path aw-truncate" title={r.label}>
+              {r.label}
+            </span>
+            {gone.has(r.label) && <span className="aw-devmusic__root-gone">Not reachable right now. Its songs stay in your library.</span>}
           </span>
+          {onAdd && canMove && <IconButton icon={FolderSync} size="sm" label={`${r.label} moved: choose where it is now`} onClick={() => void deviceMusic.relocateRoot(r.id)} />}
           {onAdd && <IconButton icon={X} size="sm" label={`Stop using ${r.label}`} onClick={() => void deviceMusic.removeRoot(r.id)} />}
         </div>
       ))}
@@ -293,6 +327,11 @@ function Results({ s }: { s: DeviceMusicState }) {
         Found {plural(songs, 'song')} in {plural(plan.folders.length, 'folder')}
         {plan.duplicates > 0 && <span className="aw-devmusic__muted"> · {plural(plan.duplicates, 'song')} already in your library</span>}
       </p>
+      {plan.unreachable > 0 && (
+        <p className="aw-devmusic__note">
+          {plural(plan.unreachable, 'song')} in a folder Host-Caster could not read right now stay in your library. They play again once it is reachable.
+        </p>
+      )}
       <div className="aw-devmusic__folders" role="list">
         {plan.folders.map((f) => (
           <div key={f.key} className="aw-devmusic__folder" role="listitem">
@@ -310,7 +349,7 @@ function Results({ s }: { s: DeviceMusicState }) {
           checked={s.settings.autoUpdate}
           onChange={(on) => void deviceMusic.saveSettings({ autoUpdate: on })}
           label="Keep my music up to date"
-          description="When you open Host-Caster, new songs are added and deleted ones are removed."
+          description="When you open Host-Caster (and every 20 minutes or so), new songs are added and deleted ones are removed. Songs in a folder that is not reachable stay."
         />
       </div>
       <SharingNote />

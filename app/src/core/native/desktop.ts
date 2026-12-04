@@ -89,6 +89,10 @@ export interface DesktopMusicBridge {
   addFolder(path?: string): Promise<DesktopMusicFolder | null>;
   removeFolder(id: string): Promise<void>;
   scan(): Promise<DesktopMusicFile[]>;
+  /** 0.1.18: scan() plus what could not be read right now ('' rel = the whole folder) */
+  scanReport?(): Promise<{ files: DesktopMusicFile[]; problems: { folder: string; rel: string; code: string; file?: boolean }[] }>;
+  /** 0.1.18: the folder moved; the picker chooses its new place (null = cancelled) */
+  relocateFolder?(id: string): Promise<DesktopMusicFolder | null>;
 }
 
 /**
@@ -143,6 +147,8 @@ export interface DesktopBridge {
   takeUpdated?(): Promise<{ version: string; from?: string } | null>;
   /** desktop 0.1.5+ */
   music?: DesktopMusicBridge;
+  /** 0.1.18: a line in the app's log file (logs/desktop.log) */
+  log?(level: 'info' | 'warn' | 'error', message: string): void;
   /**
    * Your devices (desktop 0.2+): the media element's range requests for app://host-caster/_remote/<deviceId>/<songId>
    * come in as onRequest ({req, song, start, end?}); the page answers head (within 30 s, else the media element gets

@@ -23,6 +23,11 @@ export interface DevicePlan {
   move: { track: Track; song: DeviceSong }[];
   /** found songs already in the library another way */
   duplicates: number;
+  /**
+   * device songs kept although the scan did not see them: their folder could not be read right now (a network drive
+   * that did not answer, a disk that is not plugged in). Unknown is not deleted.
+   */
+  unreachable: number;
   /** music found, per folder, with the switch state */
   folders: DeviceFolder[];
   /** music found in included folders (what the library will hold) */
@@ -40,6 +45,13 @@ export interface PlanOptions {
   keepOnEmpty?: boolean;
   /** files left out after their tags were read (desktop/web): too short, or a song the library has another way */
   skipped?: Record<string, SkippedFile>;
+  /** what the scan could not read right now (ScanGaps.unreachable): songs under these refs stay */
+  unreachable?: readonly string[];
+}
+
+/** the song's file is under a place the scan could not read (a 'x/' prefix, or the exact ref) */
+export function inGap(ref: string, unreachable: readonly string[]): boolean {
+  return unreachable.some((p) => (p.endsWith('/') ? ref.startsWith(p) : ref === p));
 }
 
 export interface SkippedFile {
@@ -94,6 +106,10 @@ export function planDeviceSync(library: Track[], scanned: DeviceSong[], opts: Pl
   }
   const paired = new Set<string>();
   const take = (t: Track | undefined) => (t && !paired.has(t.id) ? (paired.add(t.id), t) : undefined);
+  // songs whose folder could not be read: they stay, unless their folder was switched off (and they may still be
+  // found moved: the same files under a new path take their rows, likes and plays)
+  const gaps = opts.unreachable ?? [];
+  const held = (t: Track) => gaps.length > 0 && inGap(t.ref, gaps) && !excluded.has(folderOf(t));
 
   // duplicates: everything else here (not songs on another device), plus the device songs that stay and the ones added
   const index = new DuplicateIndex(hereTracks(library).filter((t) => t.source !== 'device' || wantedRefs.has(t.ref)));
@@ -123,9 +139,17 @@ export function planDeviceSync(library: Track[], scanned: DeviceSong[], opts: Pl
     if (s.title) rememberSong(index, s);
     add.push(s);
   }
-  const remove = leaving.filter((t) => !paired.has(t.id));
-  return { add, remove, update, move, duplicates, folders, total: wanted.length - duplicates };
+  const unpaired = leaving.filter((t) => !paired.has(t.id));
+  const remove = unpaired.filter((t) => !held(t));
+  return { add, remove, update, move, duplicates, unreachable: unpaired.length - remove.length, folders, total: wanted.length - duplicates };
 }
+
+/** a device song's folder key (DeviceSong.folder) from its path ('Music/Albums/Blue/01 Song.mp3' -> 'Music/Albums/Blue') */
+const folderOf = (t: Track): string => {
+  const path = t.file?.path ?? '';
+  const i = path.lastIndexOf('/');
+  return i < 0 ? '' : path.slice(0, i);
+};
 
 const fileKey = (name: string, size: number) => `${name.toLowerCase()}\u0000${size}`;
 

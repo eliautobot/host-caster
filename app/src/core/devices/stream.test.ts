@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createEmitter } from '../util/emitter';
-import { currentLinks } from './link/context';
+import { currentLinks, setLinks, type LinkContext } from './link/context';
+import type { LinkManager } from './link/links';
 import { remoteSongBlobUrl, type LinksSource } from './receive';
 import { approvedIn, deckSongs, followPlayer, wireLinks, type LinkHost } from './stream';
 import type { Track } from '../types';
@@ -100,5 +101,59 @@ describe('the whole-song fallback follows the player', () => {
     expect(deckSongs()).toEqual(['dev1/a']);
     followPlayer({ track: song('d'), queue: [song('d')], index: 0 });
     expect(deckSongs()).toEqual(['dev1/d']);
+  });
+});
+
+describe('the link for the next song opens ahead', () => {
+  const song = (id: string, ref?: string) => ({ id, source: ref ? 'remote' : 'local', ref: ref ?? id }) as Track;
+
+  function fakeLinks(fail = false) {
+    const ensured: string[] = [];
+    const opened: string[] = [];
+    const links = {
+      ensure: async (device: string) => {
+        ensured.push(device);
+        if (fail) throw new Error('unreachable');
+        return {};
+      },
+      open: async (device: string) => {
+        opened.push(device);
+        return {};
+      },
+    };
+    setLinks({ ctx: { hub: { me: 'me' } } as unknown as LinkContext, links: links as unknown as LinkManager });
+    offs.push(() => setLinks(undefined));
+    return { ensured, opened };
+  }
+
+  it('opens the link of the device the next song is on, once per song, without asking for any song', async () => {
+    const f = fakeLinks();
+    const queue = [song('w1', 'pc/a'), song('w2', 'tablet/b'), song('w3'), song('w4', 'pc/c')];
+    followPlayer({ track: queue[0], queue, index: 0 });
+    expect(f.ensured).toEqual(['tablet']);
+    // the same song again (position, volume): nothing new
+    followPlayer({ track: queue[0], queue, index: 0 });
+    followPlayer({ track: queue[0], queue, index: 0 });
+    expect(f.ensured).toEqual(['tablet']);
+    // the next song is on this device: nothing to open
+    followPlayer({ track: queue[1], queue, index: 1 });
+    expect(f.ensured).toEqual(['tablet']);
+    followPlayer({ track: queue[2], queue, index: 2 });
+    expect(f.ensured).toEqual(['tablet', 'pc']);
+    // the last song: no next one
+    followPlayer({ track: queue[3], queue, index: 3 });
+    expect(f.ensured).toEqual(['tablet', 'pc']);
+    // a song of this device itself is never linked to
+    followPlayer({ track: song('w5'), queue: [song('w5'), song('w6', 'me/x')], index: 0 });
+    expect(f.ensured).toEqual(['tablet', 'pc']);
+    expect(f.opened).toEqual([]);
+  });
+
+  it('a link that does not open is left to the song itself (no error here)', async () => {
+    const f = fakeLinks(true);
+    const queue = [song('f1', 'pc/a'), song('f2', 'tablet/b')];
+    followPlayer({ track: queue[0], queue, index: 0 });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(f.ensured).toEqual(['tablet']);
   });
 });

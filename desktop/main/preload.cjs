@@ -51,7 +51,12 @@ if (boot) {
         addFolder: (path) => ipcRenderer.invoke('desktop:music-add', path == null ? undefined : String(path)),
         removeFolder: (id) => ipcRenderer.invoke('desktop:music-remove', String(id)),
         scan: () => ipcRenderer.invoke('desktop:music-scan'),
+        // 0.1.18: the scan with what could not be read right now; a folder that moved
+        scanReport: () => ipcRenderer.invoke('desktop:music-scan-report'),
+        relocateFolder: (id) => ipcRenderer.invoke('desktop:music-relocate', String(id)),
       },
+      // 0.1.18: a line in the app's log (logs/desktop.log), e.g. what a music folder look changed in the library
+      log: (level, message) => ipcRenderer.send('desktop:log', String(level), String(message)),
       onUpdate: listen('desktop:update'),
       // songs from the person's other devices: the media element's range requests for app://host-caster/_remote/...
       // come in as onRequest; the page answers with head, chunks (Uint8Array, no base64) and end or fail

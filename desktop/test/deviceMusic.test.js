@@ -39,6 +39,14 @@ describe('walk', () => {
   it('stops at the file limit', async () => {
     assert.equal((await walk(music, { maxFiles: 1 })).length, 1);
   });
+
+  it('a folder it cannot read is reported, not taken as empty', async () => {
+    const problems = [];
+    assert.deepEqual(await walk(join(tmp, 'not-there'), { problems }), []);
+    assert.equal(problems.length, 1);
+    assert.equal(problems[0].rel, '');
+    assert.ok(problems[0].code);
+  });
 });
 
 describe('ranges', () => {
@@ -100,6 +108,37 @@ describe('music folders', () => {
     for (const bad of [`/_device/${id}/../Other/private.mp3`, `/_device/${id}/notes.txt`, `/_device/${id}/.hidden/secret.mp3`, `/_device/nope/loose.m4a`, `/_device/${id}/Albums/Blue/cover.jpg`]) {
       assert.equal((await dm.serve(new Request('app://host-caster/x'), bad)).status, 404, bad);
     }
+  });
+
+  it('a folder that is not there right now is reported (its songs are unknown, not gone)', async () => {
+    const gone = join(tmp, 'Unplugged');
+    mkdirSync(gone);
+    writeFileSync(join(gone, 'a.mp3'), 'mp3');
+    picked = gone;
+    await dm.addFolder();
+    rmSync(gone, { recursive: true, force: true });
+    const r = await dm.scanReport();
+    assert.ok(r.problems.some((p) => p.folder === folderId(gone) && p.rel === '' && p.code === 'missing'));
+    assert.ok(r.files.every((f) => f.folder !== folderId(gone)));
+    await dm.removeFolder(folderId(gone));
+  });
+
+  it('a folder that moved takes the old one\'s place', async () => {
+    picked = other;
+    await dm.addFolder();
+    const before = await dm.folders();
+    const moved = join(tmp, 'Moved');
+    mkdirSync(moved);
+    picked = moved;
+    const f = await dm.relocateFolder(folderId(other));
+    assert.equal(f.id, folderId(moved));
+    const after = await dm.folders();
+    assert.equal(after.length, before.length);
+    assert.equal(after.findIndex((x) => x.id === folderId(moved)), before.findIndex((x) => x.id === folderId(other)));
+    picked = null;
+    assert.equal(await dm.relocateFolder(folderId(moved)), null);
+    assert.equal(await dm.relocateFolder('nope'), null);
+    await dm.removeFolder(folderId(moved));
   });
 
   it('removing a folder stops scanning and serving it', async () => {

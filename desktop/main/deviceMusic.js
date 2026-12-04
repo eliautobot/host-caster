@@ -3,7 +3,7 @@
 // they are at app://host-caster/_device/<folder id>/<path>, with byte ranges for seeking. Only files with a song
 // extension inside a picked folder are ever served. No Electron imports (unit tested with node --test).
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createReadStream } from 'node:fs';
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
@@ -32,35 +32,58 @@ const MAX_DEPTH = 12;
 
 export const folderId = (path) => createHash('sha256').update(resolve(path)).digest('hex').slice(0, 12);
 const isAudio = (name) => Object.hasOwn(AUDIO_MIME, extname(name).toLowerCase());
-const isDir = (p) => {
-  try {
-    return statSync(p).isDirectory();
-  } catch {
-    return false;
-  }
-};
+/** never the synchronous checks: on a network drive that is slow or gone they froze the whole app */
+const isDir = async (p) => Boolean((await stat(p).catch(() => undefined))?.isDirectory());
+/** file details read at once (a network drive answers each one slowly; the thread pool limits it further) */
+const STATS_AT_ONCE = 16;
 
-/** Song files under `root` (no hidden folders, no links followed): [{ rel ('/' separated), size, modifiedAt }]. */
-export async function walk(root, { maxFiles = MAX_FILES, maxDepth = MAX_DEPTH } = {}) {
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const run = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  return out;
+}
+
+/**
+ * Song files under `root` (no hidden folders, no links followed): [{ rel ('/' separated), size, modifiedAt }].
+ * A folder or file that cannot be read right now (no access, a network drive that does not answer) goes into
+ * `problems` as { rel, code } ('' = the folder itself): what is under it is not known, which is not the same as gone.
+ */
+export async function walk(root, { maxFiles = MAX_FILES, maxDepth = MAX_DEPTH, problems = [] } = {}) {
   const out = [];
   const visit = async (dir, rel, depth) => {
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      return; // no access to this folder: skip it
+    } catch (err) {
+      problems.push({ rel, code: err?.code ?? 'unreadable' });
+      return;
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const e of entries) {
+    const shown = entries.filter((e) => !e.name.startsWith('.') && (e.isDirectory() || (e.isFile() && isAudio(e.name))));
+    // the files' details all at once (a few at a time), then everything in name order as before
+    const files = shown.filter((e) => !e.isDirectory());
+    const infos = new Map(
+      (await mapLimit(files, STATS_AT_ONCE, (e) => stat(join(dir, e.name)).catch((err) => ({ err })))).map((info, i) => [files[i].name, info]),
+    );
+    for (const e of shown) {
       if (out.length >= maxFiles) return;
-      if (e.name.startsWith('.')) continue;
       const path = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) {
         if (depth < maxDepth) await visit(join(dir, e.name), path, depth + 1);
-      } else if (e.isFile() && isAudio(e.name)) {
-        const info = await stat(join(dir, e.name)).catch(() => undefined);
-        if (info) out.push({ rel: path, size: info.size, modifiedAt: Math.round(info.mtimeMs) });
+        continue;
       }
+      const info = infos.get(e.name);
+      // gone between the listing and now: really gone; anything else: unknown
+      if (info?.err) {
+        if (info.err.code !== 'ENOENT') problems.push({ rel: path, code: info.err.code ?? 'unreadable', file: true });
+      } else if (info) out.push({ rel: path, size: info.size, modifiedAt: Math.round(info.mtimeMs) });
     }
   };
   await visit(root, '', 0);
@@ -130,8 +153,23 @@ export function createDeviceMusic(file, { pickFolder, musicDir }) {
   };
   const suggested = async () => {
     const dir = musicDir();
-    if (!dir || !isDir(dir)) return null;
+    if (!dir || !(await isDir(dir))) return null;
     return (await load()).some((f) => f.id === folderId(dir)) ? null : dir;
+  };
+  const report = async () => {
+    const files = [];
+    const problems = [];
+    for (const f of await load()) {
+      // a folder that is not there right now (a network drive, an unplugged disk): its songs are unknown, not gone
+      if (!(await isDir(f.path))) {
+        problems.push({ folder: f.id, rel: '', code: 'missing' });
+        continue;
+      }
+      const p = [];
+      for (const s of await walk(f.path, { problems: p })) files.push({ folder: f.id, ...s });
+      for (const x of p) problems.push({ folder: f.id, ...x });
+    }
+    return { files, problems };
   };
 
   return {
@@ -141,7 +179,7 @@ export function createDeviceMusic(file, { pickFolder, musicDir }) {
     async addFolder(path) {
       const suggestion = await suggested();
       const chosen = path && suggestion && resolve(path) === resolve(suggestion) ? suggestion : await pickFolder();
-      if (!chosen || !isDir(chosen)) return null;
+      if (!chosen || !(await isDir(chosen))) return null;
       const list = await load();
       const id = folderId(chosen);
       const have = list.find((f) => f.id === id);
@@ -156,15 +194,29 @@ export function createDeviceMusic(file, { pickFolder, musicDir }) {
       folders = list.filter((f) => f.id !== id);
       await save();
     },
+    /**
+     * The folder moved (another drive, a new network path): the picker chooses where it is now and it takes the old
+     * one's place in the list. The app then finds its songs at the new place and keeps them (likes, plays).
+     */
+    async relocateFolder(id) {
+      const list = await load();
+      const i = list.findIndex((f) => f.id === id);
+      if (i < 0) return null;
+      const chosen = await pickFolder();
+      if (!chosen || !(await isDir(chosen))) return null;
+      const f = { id: folderId(chosen), path: resolve(chosen) };
+      // already in the list somewhere else: the old entry just goes
+      if (list.some((x, j) => j !== i && x.id === f.id)) list.splice(i, 1);
+      else list[i] = f;
+      await save();
+      return { ...f };
+    },
     /** every song file in every folder: [{ folder (id), rel, size, modifiedAt }]; a folder that is not there is skipped */
     async scan() {
-      const out = [];
-      for (const f of await load()) {
-        if (!existsSync(f.path)) continue;
-        for (const s of await walk(f.path)) out.push({ folder: f.id, ...s });
-      }
-      return out;
+      return (await report()).files;
     },
+    /** scan() plus what could not be read right now: { files, problems: [{ folder, rel ('' = all of it), code }] } */
+    scanReport: report,
     /** app://host-caster/_device/<id>/<rel>: `path` is the decoded URL path */
     async serve(request, path) {
       const rest = path.slice(DEVICE_PREFIX.length);

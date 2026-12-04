@@ -14,6 +14,8 @@ class FakeHub implements DeviceHub {
   connected = true;
   iceServers: RTCIceServer[] = [];
   relay = true;
+  /** the server refuses this device's relay frames (relay-failed with this reason) */
+  relayFail?: DeviceHubEvents['relay-failed']['reason'];
   sent: SignalPayload[] = [];
   relayed = 0;
   private emitter = createEmitter<DeviceHubEvents>();
@@ -45,8 +47,9 @@ class FakeHub implements DeviceHub {
   sendBinary(to: string, data: Uint8Array): boolean {
     if (!this.connected) return false;
     const peer = this.net.get(to);
-    if (!this.relay) {
-      setTimeout(() => this.emit('relay-failed', { to, reason: 'off' }), 0);
+    if (!this.relay || this.relayFail) {
+      const reason = this.relayFail ?? 'off';
+      setTimeout(() => this.emit('relay-failed', { to, reason }), 0);
       return true;
     }
     if (!peer?.connected) return true;
@@ -65,8 +68,8 @@ class FakeHub implements DeviceHub {
   }
 }
 
-/** WebRTC stand-in: offer -> answer -> a memory transport pair; `works: false` never connects */
-function fakeDirect(state: { works: boolean; tries: number }): DirectConnector {
+/** WebRTC stand-in: offer -> answer -> a memory transport pair (after `delayMs`); `works: false` never connects */
+function fakeDirect(state: { works: boolean; tries: number; delayMs?: number }): DirectConnector {
   const pending = new Map<string, (t: Transport) => void>();
   return (opts: DirectOptions): DirectAttempt => {
     let resolve!: (t: Transport) => void;
@@ -76,7 +79,13 @@ function fakeDirect(state: { works: boolean; tries: number }): DirectConnector {
       reject = rej;
     });
     opened.catch(() => undefined);
-    const timer = setTimeout(() => reject(new Error('timeout')), opts.timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => reject(new Error('timeout')), opts.timeoutMs);
+    let ended = false;
+    const end = (e: Error) => {
+      ended = true;
+      clearTimeout(timer);
+      reject(e);
+    };
     if (opts.initiator) {
       state.tries++;
       pending.set(opts.sid, (t) => {
@@ -85,10 +94,13 @@ function fakeDirect(state: { works: boolean; tries: number }): DirectConnector {
       });
       void opts.send({ kind: 'offer', sid: opts.sid, sdp: 'v=0 fake' });
     } else {
-      void opts.send({ kind: 'answer', sid: opts.sid, sdp: 'v=0 fake answer' }).then(() => {
+      void opts.send({ kind: 'answer', sid: opts.sid, sdp: 'v=0 fake answer' }).then(async () => {
         if (!state.works) return;
+        if (state.delayMs) await wait(state.delayMs);
+        if (ended) return;
         const [a, b] = memoryPair();
         clearTimeout(timer);
+        timer = undefined;
         resolve(b);
         setTimeout(() => pending.get(opts.sid)?.(a), 0);
       });
@@ -97,9 +109,9 @@ function fakeDirect(state: { works: boolean; tries: number }): DirectConnector {
       sid: opts.sid,
       opened,
       signal: (p) => {
-        if (p.kind === 'bye') reject(new Error(p.reason === 'not-sharing' ? 'not-sharing' : `bye-${p.reason}`));
+        if (p.kind === 'bye') end(new Error(p.reason === 'not-sharing' ? 'not-sharing' : `bye-${p.reason}`));
       },
-      close: (reason) => reject(new Error(reason)),
+      close: (reason) => end(new Error(reason)),
     };
   };
 }
@@ -119,12 +131,27 @@ const respond: Responder = (r, out) => {
 };
 
 const managers: LinkManager[] = [];
-function world(opts: { direct?: boolean; relay?: boolean; sharing?: boolean; idleMs?: number; models?: boolean } = {}) {
+interface WorldOptions {
+  direct?: boolean;
+  /** the serving device has no WebRTC (it refuses offers at once) */
+  servingDirect?: boolean;
+  /** the direct link opens this much later */
+  directDelayMs?: number;
+  relay?: boolean;
+  sharing?: boolean;
+  idleMs?: number;
+  songIdleMs?: number;
+  models?: boolean;
+  openTimeoutMs?: number;
+  headStartMs?: number;
+}
+
+function world(opts: WorldOptions = {}) {
   const net = new Map<string, FakeHub>();
   const hp = new FakeHub('player', net);
   const hs = new FakeHub('serving', net);
   hp.relay = hs.relay = opts.relay ?? true;
-  const state = { works: opts.direct ?? true, tries: 0 };
+  const state = { works: opts.direct ?? true, tries: 0, delayMs: opts.directDelayMs };
   let sharing = opts.sharing ?? true;
   let models = opts.models ?? false;
   // devices each side no longer counts as approved
@@ -141,10 +168,12 @@ function world(opts: { direct?: boolean; relay?: boolean; sharing?: boolean; idl
         void out.write(new TextEncoder().encode('{"ok":true}')).then(() => out.end());
       },
       respond,
-      direct,
-      openTimeoutMs: 60,
+      direct: serves && opts.servingDirect === false ? undefined : direct,
+      openTimeoutMs: opts.openTimeoutMs ?? 60,
       relayTimeoutMs: 500,
+      directHeadStartMs: opts.headStartMs,
       idleMs: opts.idleMs,
+      songIdleMs: opts.songIdleMs,
       approved: (d) => !removed[hub.me as 'player' | 'serving'].has(d),
     });
   const player = mk(hp, false);
@@ -158,6 +187,11 @@ function world(opts: { direct?: boolean; relay?: boolean; sharing?: boolean; idl
 afterEach(() => {
   for (const m of managers.splice(0)) m.stop();
 });
+
+/** the sids of a manager's tries (each open link keeps its own) */
+const tries = (m: LinkManager) => [...(m as unknown as { attempts: Map<string, unknown> }).attempts.keys()].sort();
+const linkSids = (m: LinkManager) => m.stats().map((s) => s.sid).sort();
+const sentOf = <K extends SignalPayload['kind']>(hub: FakeHub, kind: K) => hub.sent.filter((p): p is Extract<SignalPayload, { kind: K }> => p.kind === kind);
 
 async function readAll(m: LinkManager, device = 'serving'): Promise<{ ok: boolean; bytes: number; code?: string }> {
   const link = await m.open(device);
@@ -207,8 +241,11 @@ describe('LinkManager', () => {
   });
 
   it('without a direct connection and with the relay off: unreachable', async () => {
-    const w = world({ direct: false, relay: false });
+    const w = world({ direct: false, relay: false, headStartMs: 10 });
     await expect(w.player.open('serving')).rejects.toMatchObject({ code: 'unreachable' });
+    // no relay try beside the direct one
+    expect(sentOf(w.hp, 'relay-hello')).toHaveLength(0);
+    expect(tries(w.player)).toEqual([]);
   });
 
   it('a device that does not share says so (no relay try)', async () => {
@@ -241,7 +278,7 @@ describe('LinkManager', () => {
   });
 
   it('closes an idle link and tells the other side', async () => {
-    const w = world({ idleMs: 50 });
+    const w = world({ idleMs: 50, songIdleMs: 50 });
     expect((await readAll(w.player)).ok).toBe(true);
     expect(w.player.stats()).toHaveLength(1);
     await wait(120);
@@ -347,5 +384,131 @@ describe('LinkManager', () => {
     await wait(20);
     expect(link.closed).toBe(true);
     await expect(w.player.open('serving', 'models')).rejects.toBeInstanceOf(LinkError);
+  });
+});
+
+describe('LinkManager: direct and relay side by side', () => {
+  it('a direct link that opens within the head start: no relay try at all', async () => {
+    const w = world({ headStartMs: 40, openTimeoutMs: 2000 });
+    expect((await readAll(w.player)).ok).toBe(true);
+    await wait(80);
+    expect(w.player.stats().map((s) => s.transport)).toEqual(['direct']);
+    expect(sentOf(w.hp, 'relay-hello')).toHaveLength(0);
+    expect(tries(w.player)).toEqual(linkSids(w.player));
+    expect(tries(w.serving)).toEqual(linkSids(w.serving));
+  });
+
+  it('a slow direct try: the relay starts after the head start and wins; the direct try ends on both sides', async () => {
+    const w = world({ direct: false, openTimeoutMs: 2000, headStartMs: 30 });
+    const t0 = Date.now();
+    const link = await w.player.open('serving');
+    // long before the direct try would have given up
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(link.kind).toBe('relay');
+    const [offer] = sentOf(w.hp, 'offer');
+    const [hello] = sentOf(w.hp, 'relay-hello');
+    // the relay-hello names the direct try still running, so the serving device does not drop it
+    expect(hello!.alongside).toBe(offer!.sid);
+    // the losing direct try was called off with a bye
+    expect(sentOf(w.hp, 'bye').some((b) => b.sid === offer!.sid && b.reason === 'failed')).toBe(true);
+    await wait(30);
+    expect(tries(w.player)).toEqual([hello!.sid]);
+    expect(linkSids(w.player)).toEqual([hello!.sid]);
+    expect(tries(w.serving)).toEqual([hello!.sid]);
+    expect(w.serving.stats().map((s) => s.transport)).toEqual(['relay']);
+    expect((await readAll(w.player)).ok).toBe(true);
+  });
+
+  it('a direct link that opens while the relay try is under way wins; the relay try ends on both sides', async () => {
+    const w = world({ directDelayMs: 80, openTimeoutMs: 2000, headStartMs: 10 });
+    // the serving device's relay-ack takes long
+    const signal = w.hs.signal.bind(w.hs);
+    w.hs.signal = async (to, p) => {
+      if (p.kind === 'relay-ack') await wait(300);
+      return signal(to, p);
+    };
+    const link = await w.player.open('serving');
+    expect(link.kind).toBe('direct');
+    const [offer] = sentOf(w.hp, 'offer');
+    const [hello] = sentOf(w.hp, 'relay-hello');
+    expect(hello!.alongside).toBe(offer!.sid);
+    await wait(20);
+    expect(sentOf(w.hp, 'bye').some((b) => b.sid === hello!.sid && b.reason === 'failed')).toBe(true);
+    expect(tries(w.player)).toEqual([offer!.sid]);
+    expect(w.serving.stats().map((s) => s.transport)).toEqual(['direct']);
+    expect(tries(w.serving)).toEqual([offer!.sid]);
+    // the late ack finds no try and changes nothing
+    await wait(350);
+    expect(w.player.stats().map((s) => s.transport)).toEqual(['direct']);
+    expect(tries(w.player)).toEqual([offer!.sid]);
+    expect((await readAll(w.player)).ok).toBe(true);
+  });
+
+  it('a direct try that fails at once goes to the relay without waiting for the head start', async () => {
+    const w = world({ servingDirect: false, openTimeoutMs: 5000, headStartMs: 5000 });
+    const t0 = Date.now();
+    const link = await w.player.open('serving');
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(link.kind).toBe('relay');
+    const [hello] = sentOf(w.hp, 'relay-hello');
+    expect(hello!.alongside).toBeUndefined();
+    await wait(20);
+    expect(tries(w.player)).toEqual([hello!.sid]);
+    expect(tries(w.serving)).toEqual([hello!.sid]);
+  });
+
+  it('both fail: the relay says more than an unreachable direct try, and nothing is left open', async () => {
+    const w = world({ direct: false, openTimeoutMs: 150, headStartMs: 10 });
+    // the server's relay limit is used up: no relay frame gets through either way
+    w.hp.relayFail = w.hs.relayFail = 'limit';
+    await expect(w.player.open('serving')).rejects.toMatchObject({ code: 'relay_limit' });
+    await wait(20);
+    expect(tries(w.player)).toEqual([]);
+    expect(w.player.stats()).toEqual([]);
+    expect(w.player.hasLink('serving')).toBe(false);
+  });
+
+  it('stopped during the race: the open fails, no relay try starts later and no try is left', async () => {
+    const w = world({ direct: false, openTimeoutMs: 2000, headStartMs: 50 });
+    const opening = w.player.open('serving');
+    await wait(10);
+    w.player.stop();
+    await expect(opening).rejects.toBeInstanceOf(LinkError);
+    await wait(100);
+    expect(sentOf(w.hp, 'relay-hello')).toHaveLength(0);
+    expect(tries(w.player)).toEqual([]);
+  });
+});
+
+describe('LinkManager: links that carry songs stay open', () => {
+  it('stays open between songs past the idle time, on both sides, then closes', async () => {
+    const w = world({ idleMs: 50, songIdleMs: 300 });
+    expect((await readAll(w.player)).ok).toBe(true);
+    await wait(150);
+    expect(w.player.stats()).toHaveLength(1);
+    expect(w.serving.stats()).toHaveLength(1);
+    // the next song uses the same link
+    expect((await readAll(w.player)).ok).toBe(true);
+    expect(w.state.tries).toBe(1);
+    await wait(400);
+    expect(w.player.stats()).toHaveLength(0);
+    await wait(20);
+    expect(w.serving.stats()).toHaveLength(0);
+  });
+
+  it('a link for models only closes after the plain idle time', async () => {
+    const w = world({ sharing: false, models: true, idleMs: 50, songIdleMs: 300 });
+    const link = await w.player.open('serving', 'models');
+    await new Promise<void>((resolve) =>
+      link.fetch({ provider: { kind: 'brain', id: 'b1' }, method: 'GET', path: 'models', headers: {} }, undefined, {
+        resp: () => undefined,
+        data: () => undefined,
+        end: () => resolve(),
+        error: () => resolve(),
+      }),
+    );
+    await wait(120);
+    expect(link.closed).toBe(true);
+    expect(link.closeReason).toBe('idle');
   });
 });

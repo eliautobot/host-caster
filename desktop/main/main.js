@@ -436,6 +436,14 @@ function bridge() {
   handle('desktop:music-add', (path) => deviceMusic.addFolder(typeof path === 'string' ? path : undefined));
   handle('desktop:music-remove', (id) => deviceMusic.removeFolder(String(id)));
   handle('desktop:music-scan', () => deviceMusic.scan());
+  handle('desktop:music-scan-report', () => deviceMusic.scanReport());
+  // a line from the page into logs/desktop.log (what a music folder look changed, ...): short, plain text only
+  ipcMain.on('desktop:log', (e, level, message) => {
+    if (!fromApp(e)) return;
+    const write = level === 'warn' ? log.warn : level === 'error' ? log.error : log.info;
+    write(`page: ${String(message).replace(/[\r\n]+/g, ' ').slice(0, 500)}`);
+  });
+  handle('desktop:music-relocate', (id) => deviceMusic.relocateFolder(String(id)));
   // the download page (the file for each system and how to open an unsigned build the first time); the file itself
   // only when the manifest names no page
   handle('desktop:update-open', () => {

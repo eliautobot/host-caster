@@ -41,10 +41,10 @@ function memoryResponder(songs: Record<string, Uint8Array>, log: { started: numb
 }
 
 const links: Link[] = [];
-function pair(respond: Responder, opts: MemoryTransportOptions = {}, idleMs = 0) {
+function pair(respond: Responder, opts: MemoryTransportOptions = {}, idleMs = 0, songIdleMs = 0) {
   const [ta, tb] = memoryPair(opts);
-  const player = new Link({ me: 'A', peer: 'B', role: 'player', transport: ta, serves: false, idleMs });
-  const server = new Link({ me: 'B', peer: 'A', role: 'server', transport: tb, serves: true, respond, idleMs });
+  const player = new Link({ me: 'A', peer: 'B', role: 'player', transport: ta, serves: false, idleMs, songIdleMs });
+  const server = new Link({ me: 'B', peer: 'A', role: 'server', transport: tb, serves: true, respond, idleMs, songIdleMs });
   links.push(player, server);
   return { player, server, ta: ta as MemoryTransport, tb: tb as MemoryTransport };
 }
@@ -248,6 +248,29 @@ describe('link session', () => {
     await wait(80);
     expect(player.closed).toBe(true);
     expect(player.closeReason).toBe('idle');
+  });
+
+  it('a link that carried a song stays songIdleMs after it on both sides; one with covers only closes after idleMs', async () => {
+    const { player, server } = pair(memoryResponder({ s1: song(1000) }), {}, 40, 200);
+    const c = collector();
+    player.read({ song: 's1', start: 0 }, c.handlers);
+    await c.done;
+    await wait(100);
+    // past idleMs, within songIdleMs: the next song would use it
+    expect(player.closed).toBe(false);
+    expect(server.closed).toBe(false);
+    await wait(180);
+    expect(player.closed).toBe(true);
+    expect(player.closeReason).toBe('idle');
+    expect(server.closed).toBe(true);
+
+    const covers = pair(memoryResponder({}), {}, 40, 200);
+    const a = collector();
+    covers.player.art('a1', a.handlers);
+    expect((await a.done).ok).toBe(false);
+    await wait(80);
+    expect(covers.player.closed).toBe(true);
+    expect(covers.player.closeReason).toBe('idle');
   });
 
   it('closes on a frame that breaks the protocol, and on a HELLO from the wrong device', async () => {

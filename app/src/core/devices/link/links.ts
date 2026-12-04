@@ -1,7 +1,9 @@
 // Your devices: this device's links. A player asks for a link to a serving device with open(): one link per pair,
-// reused for every request, closed after 120 s without one. Direct first (WebRTC, 10 s to open), then the server
-// relay when the server relays (hub ticket). The serving side answers offers and relay-hellos only while it shares
-// (else bye 'not-sharing'); a new offer from a player replaces that player's older link (one per pair).
+// reused for every request, closed after 120 s without one (10 min after a song, so the queue's next songs use it).
+// Direct first (WebRTC, 10 s to open); when the server relays (hub ticket) a relay try starts beside it after 3 s
+// (at once when direct fails) and the first link that is ready is used, the other try is called off (bye).
+// The serving side answers offers and relay-hellos only while it shares (else bye 'not-sharing'); a new offer from a
+// player replaces that player's older link (one per pair), except the direct try a relay-hello names as `alongside`.
 // Models (v2 FETCH, gateway.ts): a device that lets the others use its models accepts links too, also when it does not
 // share music; open(device, 'models') takes a link whose HELLO says either, open(device) (music) one that shares.
 import { ephemeralPair, relaySessionKey } from '../crypto';
@@ -47,7 +49,11 @@ export interface LinkManagerOptions {
   direct?: DirectConnector;
   openTimeoutMs?: number;
   relayTimeoutMs?: number;
+  /** the direct try runs alone this long before the relay try starts beside it (default 3 s) */
+  directHeadStartMs?: number;
   idleMs?: number;
+  /** a link that carried a song stays this long after it (default 10 min) */
+  songIdleMs?: number;
   /** a serving answer that waits this long for credit gives up (session.ts, default 3 min) */
   creditWaitMs?: number;
 }
@@ -59,8 +65,12 @@ export interface LinkInfo extends LinkStats {
 const OPEN_TIMEOUT_MS = 10_000;
 /** with no server relay to fall back on, a direct link gets longer (a phone waking up, a slow first ICE round) */
 const OPEN_TIMEOUT_NO_RELAY_MS = 20_000;
+/** with the server relay to fall back on, the direct try runs alone this long, then the relay try starts beside it */
+const DIRECT_HEAD_START_MS = 3000;
 const IDLE_MS = 120_000;
-/** a serving link waits a little longer than the player's idle time (the player closes first) */
+/** a link that carried a song stays open this long after it: the queue's next songs come over it */
+const SONG_IDLE_MS = 600_000;
+/** a serving link waits a little longer than the player's idle times (the player closes first) */
 const SERVER_IDLE_EXTRA_MS = 30_000;
 /** an existing link unused this long is pinged before a new song goes over it */
 const CHECK_AFTER_MS = 20_000;
@@ -82,12 +92,28 @@ interface Entry {
   relay?: RelayTransport;
 }
 
+/** one of the two tries connectBoth runs side by side */
+interface Lane {
+  /** the try's link is ready: true when it may become the pair's link (the other try was not ready first) */
+  claim(): boolean;
+  /** set when the try is called off (the other one won, or the race is over) */
+  stopped?: LinkError;
+  /** set by the try once it runs: ends it with `err` */
+  stop?(err: LinkError): void;
+  /** set by the direct try: its sid */
+  sid?: string;
+  /** the relay try: the sid of the direct try still running beside it (its relay-hello names it) */
+  beside?(): string | undefined;
+}
+
 export class LinkManager {
   private players = new Map<string, Link>();
   private opening = new Map<string, Promise<Link>>();
   private entries = new Map<Link, Entry>();
   private attempts = new Map<string, Attempt>();
   private relays = new Map<string, RelayTransport>();
+  /** direct and relay tries running side by side (connectBoth): ends one with an error */
+  private races = new Set<(err: LinkError) => void>();
   private offs: (() => void)[] = [];
   private changeCbs = new Set<() => void>();
   private relayOnly = false;
@@ -177,20 +203,86 @@ export class LinkManager {
     if (!hub.connected || !hub.me) throw new LinkError('no_hub', 'Not connected to your devices');
     if (!this.allowed(device)) throw new LinkError('not_allowed', 'The device is not one of your approved devices');
     if (!hub.online(device)) throw new LinkError('offline', 'The device is offline');
-    let first: LinkError | undefined;
-    if (this.opts.direct && !this.relayOnly) {
-      try {
-        return await this.connectDirect(device);
-      } catch (err) {
-        first = asLinkError(err);
-        if (first.code !== 'unreachable') throw first;
-      }
+    if (!this.opts.direct || this.relayOnly) {
+      if (!hub.relay) throw new LinkError('unreachable', 'No direct connection and the server does not relay');
+      return this.connectRelay(device);
     }
-    if (!hub.relay) throw first ?? new LinkError('unreachable', 'No direct connection and the server does not relay');
-    return this.connectRelay(device);
+    // no relay to fall back on: direct alone, with more time
+    if (!hub.relay) return this.connectDirect(device);
+    return this.connectBoth(device);
   }
 
-  private async connectDirect(device: string): Promise<Link> {
+  /**
+   * Direct and relay side by side: the direct try starts, the relay try DIRECT_HEAD_START_MS later (at once when the
+   * direct try fails as unreachable), and the first link that is ready is the pair's link; the other try is called
+   * off (its attempt, transport and the other side's half end through the usual bye). A direct try that fails for
+   * another reason (not sharing, offline, not allowed) ends both. Both failed: the relay's error when direct was
+   * only unreachable (relay_off, relay_limit say more).
+   */
+  private connectBoth(device: string): Promise<Link> {
+    return new Promise<Link>((resolve, reject) => {
+      let won = false;
+      let over = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let directErr: LinkError | undefined;
+      let relayErr: LinkError | undefined;
+      let relayRuns = false;
+      const off = (lane: Lane, err: LinkError) => {
+        lane.stopped ??= err;
+        lane.stop?.(lane.stopped);
+      };
+      // the first try whose link is ready wins; the other one is called off at once
+      const claim = (other: Lane) => {
+        if (won || over) return false;
+        won = true;
+        off(other, new LinkError('unreachable', 'Another connection was ready first'));
+        return true;
+      };
+      const direct: Lane = { claim: () => claim(relay) };
+      const relay: Lane = { claim: () => claim(direct), beside: () => (directErr || direct.stopped ? undefined : direct.sid) };
+      const finish = (err?: LinkError, link?: Link) => {
+        if (over) return;
+        over = true;
+        clearTimeout(timer);
+        this.races.delete(finish);
+        if (link) return resolve(link);
+        off(direct, err!);
+        off(relay, err!);
+        reject(err!);
+      };
+      this.races.add(finish);
+      const startRelay = () => {
+        clearTimeout(timer);
+        if (relayRuns || over || won) return;
+        // the server stopped relaying meanwhile: direct alone
+        if (!this.hub.relay) {
+          if (directErr) finish(directErr);
+          return;
+        }
+        relayRuns = true;
+        this.connectRelay(device, relay).then(
+          (link) => finish(undefined, link),
+          (err: unknown) => {
+            relayErr = asLinkError(err);
+            if (directErr) finish(directErr.code === 'unreachable' ? relayErr : directErr);
+          },
+        );
+      };
+      this.connectDirect(device, direct).then(
+        (link) => finish(undefined, link),
+        (err: unknown) => {
+          directErr = asLinkError(err);
+          if (over || won) return;
+          if (directErr.code !== 'unreachable') return finish(directErr);
+          if (!relayRuns) return startRelay();
+          if (relayErr) finish(relayErr);
+        },
+      );
+      timer = setTimeout(startRelay, this.opts.directHeadStartMs ?? DIRECT_HEAD_START_MS);
+    });
+  }
+
+  private async connectDirect(device: string, lane?: Lane): Promise<Link> {
     const hub = this.hub;
     const sid = newSid();
     const timeoutMs = this.opts.openTimeoutMs ?? (hub.relay ? OPEN_TIMEOUT_MS : OPEN_TIMEOUT_NO_RELAY_MS);
@@ -199,10 +291,15 @@ export class LinkManager {
     failed.catch(() => undefined);
     const attempt = this.opts.direct!({ sid, initiator: true, iceServers: hub.iceServers, send: (p) => hub.signal(device, p), timeoutMs });
     this.attempts.set(sid, { peer: device, role: 'player', direct: attempt, fail });
+    if (lane) {
+      lane.sid = sid;
+      lane.stop = fail;
+      if (lane.stopped) fail(lane.stopped);
+    }
     let transport: Transport | undefined;
     try {
       transport = await Promise.race([attempt.opened, failed]);
-      return await this.ready(device, this.track(device, 'player', transport, sid), failed, timeoutMs);
+      return await this.ready(device, this.track(device, 'player', transport, sid), failed, timeoutMs, lane);
     } catch (err) {
       const e = asLinkError(err);
       this.attempts.delete(sid);
@@ -214,21 +311,22 @@ export class LinkManager {
     }
   }
 
-  private async connectRelay(device: string): Promise<Link> {
+  private async connectRelay(device: string, lane?: Lane): Promise<Link> {
     const hub = this.hub;
     const sid = newSid();
     const timeoutMs = this.opts.relayTimeoutMs ?? OPEN_TIMEOUT_MS;
     const [mine, tag] = await Promise.all([ephemeralPair(), relayTag(sid)]);
+    // called off while the keys were made: nothing was sent yet
+    if (lane?.stopped) throw lane.stopped;
     let giveAck!: (epk: string) => void;
     let fail!: (e: LinkError) => void;
-    const ack = new Promise<string>((resolve, reject) => {
-      giveAck = resolve;
-      fail = reject;
-    });
-    const failed = ack.then(() => new Promise<never>(() => undefined));
+    // a failure ends the try also after the ack (while the HELLO is still on its way)
+    const failed = new Promise<never>((_, reject) => (fail = reject));
     failed.catch(() => undefined);
-    const key = ack.then((theirs) => relaySessionKey(mine.privateKey, theirs, sid));
+    const ack = new Promise<string>((resolve) => (giveAck = resolve));
+    const key = Promise.race([ack, failed]).then((theirs) => relaySessionKey(mine.privateKey, theirs, sid));
     key.catch(() => undefined);
+    if (lane) lane.stop = fail;
     // the transport exists before the ack: frames that come with it wait for the key, in order
     const transport = new RelayTransport(hub, device, sid, tag, key, true);
     this.relays.set(relayKey(transport), transport);
@@ -236,8 +334,11 @@ export class LinkManager {
     const timer = setTimeout(() => fail(new LinkError('unreachable', 'The device did not answer through the server')), timeoutMs);
     try {
       const link = this.track(device, 'player', transport, sid, transport);
-      if (!(await hub.signal(device, { kind: 'relay-hello', sid, epk: mine.epk }))) throw new LinkError('no_hub', 'Not connected to your devices');
-      return await this.ready(device, link, failed, timeoutMs);
+      // the direct try still running beside this one: the serving device keeps it (one per pair, but these two race)
+      const alongside = lane?.beside?.();
+      if (!(await hub.signal(device, { kind: 'relay-hello', sid, epk: mine.epk, ...(alongside ? { alongside } : {}) })))
+        throw new LinkError('no_hub', 'Not connected to your devices');
+      return await this.ready(device, link, failed, timeoutMs, lane);
     } catch (err) {
       const e = asLinkError(err);
       this.attempts.delete(sid);
@@ -250,7 +351,7 @@ export class LinkManager {
   }
 
   /** waits for the serving device's HELLO; the link becomes this pair's link */
-  private async ready(device: string, link: Link, failed: Promise<never>, timeoutMs: number): Promise<Link> {
+  private async ready(device: string, link: Link, failed: Promise<never>, timeoutMs: number, lane?: Lane): Promise<Link> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new LinkError('unreachable', 'The device did not answer')), timeoutMs)));
     try {
@@ -259,6 +360,8 @@ export class LinkManager {
       });
       // the device shares its music, or lets this device use its models (it said so: an older one only the first)
       if (!hello.serves && !hello.models) throw new LinkError('not_sharing', 'The device does not share its music');
+      // racing the other kind of link (connectBoth): it was ready first, this one is called off
+      if (lane && !lane.claim()) throw lane.stopped ?? new LinkError('unreachable', 'Another connection was ready first');
     } catch (err) {
       link.close(asLinkError(err).code);
       throw err;
@@ -311,11 +414,15 @@ export class LinkManager {
     void this.hub.signal(to, { kind: 'bye', sid, reason });
   }
 
-  /** a player's older links and tries end when it starts a new one (one per pair) */
-  private dropServing(from: string, keepSid: string) {
-    for (const [link, entry] of this.entries) if (link.role === 'server' && link.peer === from && entry.sid !== keepSid) link.close('replaced');
+  /**
+   * A player's older links and tries end when it starts a new one (one per pair); `alongside`: the player's direct try
+   * that races this relay try (it ends with a bye when the relay wins).
+   */
+  private dropServing(from: string, keepSid: string, alongside?: string) {
+    const keep = (sid: string) => sid === keepSid || (alongside !== undefined && sid === alongside);
+    for (const [link, entry] of this.entries) if (link.role === 'server' && link.peer === from && !keep(entry.sid)) link.close('replaced');
     for (const [sid, a] of this.attempts) {
-      if (a.role !== 'server' || a.peer !== from || sid === keepSid) continue;
+      if (a.role !== 'server' || a.peer !== from || keep(sid)) continue;
       this.attempts.delete(sid);
       a.direct?.close('replaced');
       a.relay?.close('replaced');
@@ -358,7 +465,7 @@ export class LinkManager {
     if (!this.accepting()) return this.refuse(from, p.sid, 'not-sharing');
     if (!this.hub.relay) return this.refuse(from, p.sid, 'failed');
     if (this.attempts.has(p.sid)) return;
-    this.dropServing(from, p.sid);
+    this.dropServing(from, p.sid, typeof p.alongside === 'string' ? p.alongside : undefined);
     const [mine, tag] = await Promise.all([ephemeralPair(), relayTag(p.sid)]);
     const key = relaySessionKey(mine.privateKey, p.epk, p.sid);
     const transport = new RelayTransport(this.hub, from, p.sid, tag, key, false);
@@ -379,6 +486,7 @@ export class LinkManager {
 
   private track(peer: string, role: LinkRole, transport: Transport, sid: string, relay?: RelayTransport): Link {
     const idle = this.opts.idleMs ?? IDLE_MS;
+    const songIdle = this.opts.songIdleMs ?? SONG_IDLE_MS;
     const link = new Link({
       me: this.hub.me ?? '',
       peer,
@@ -389,6 +497,7 @@ export class LinkManager {
       respond: role === 'server' ? this.opts.respond : undefined,
       fetch: role === 'server' ? this.opts.fetchRespond : undefined,
       idleMs: role === 'player' ? idle : idle + SERVER_IDLE_EXTRA_MS,
+      songIdleMs: role === 'player' ? songIdle : songIdle + SERVER_IDLE_EXTRA_MS,
       helloTimeoutMs: (this.opts.openTimeoutMs ?? OPEN_TIMEOUT_MS) + 5000,
       creditWaitMs: this.opts.creditWaitMs,
     });
@@ -462,6 +571,8 @@ export class LinkManager {
   }
 
   closeAll(reason = 'closed'): void {
+    // a race ends first, so a direct try that fails here does not start its relay try
+    for (const end of [...this.races]) end(new LinkError('unreachable', 'Closed'));
     for (const a of this.attempts.values()) {
       a.fail?.(new LinkError('unreachable', 'Closed'));
       a.direct?.close(reason);

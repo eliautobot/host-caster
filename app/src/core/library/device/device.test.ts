@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { Track } from '../../types';
 import { fromNative } from './android';
-import { fromDesktop } from './desktop';
+import { fromDesktop, gapsOf, tagBytes } from './desktop';
 import { musicOnly, notMusic } from './filters';
-import { movedFrom, planDeviceSync } from './plan';
+import { inGap, movedFrom, planDeviceSync } from './plan';
 import type { DeviceSong } from './types';
 
 const song = (id: number, o: Partial<DeviceSong> = {}): DeviceSong => ({
@@ -40,7 +40,7 @@ const track = (o: Partial<Track>): Track =>
   }) as Track;
 
 const asTrack = (s: DeviceSong, o: Partial<Track> = {}) =>
-  track({ title: s.title, artist: s.artist, album: s.album, durationMs: s.durationMs, source: 'device', ref: s.ref, file: { name: s.name, size: s.size, mime: s.mime, modifiedAt: s.modifiedAt }, ...o });
+  track({ title: s.title, artist: s.artist, album: s.album, durationMs: s.durationMs, source: 'device', ref: s.ref, file: { name: s.name, path: s.path, size: s.size, mime: s.mime, modifiedAt: s.modifiedAt }, ...o });
 
 describe('music only', () => {
   it('keeps songs', () => {
@@ -139,6 +139,88 @@ describe('looking again', () => {
   it('an empty look (memory card out, drive not there) removes nothing', () => {
     const plan = planDeviceSync([asTrack(song(1)), asTrack(song(2))], [], { platform: 'android', excluded: [] });
     expect(plan.remove).toEqual([]);
+  });
+});
+
+describe('a folder that could not be read right now (a network drive, an unplugged disk)', () => {
+  const desk = (id: number, folder = 'f1', o: Partial<DeviceSong> = {}) =>
+    song(id, { ref: `desktop:${folder}/Music/${id}.mp3`, folder: 'Music', path: `Music/${id}.mp3`, ...o });
+  it('keeps its songs: unknown is not deleted (the other folder is still looked at)', () => {
+    const a = desk(1, 'f1');
+    const b = desk(2, 'f2', { folder: 'Z', path: 'Z/2.mp3', ref: 'desktop:f2/Z/2.mp3' });
+    const gone = desk(3, 'f1');
+    const plan = planDeviceSync([asTrack(a), asTrack(b), asTrack(gone)], [b], { platform: 'desktop', excluded: [], unreachable: ['desktop:f1/'] });
+    expect(plan.remove).toEqual([]);
+    expect(plan.unreachable).toBe(2);
+  });
+
+  it('a folder inside it, or one file: only those stay', () => {
+    const a = desk(1);
+    const inside = song(2, { ref: 'desktop:f1/Music/Live/2.mp3', folder: 'Music/Live', path: 'Music/Live/2.mp3' });
+    const deleted = desk(3);
+    const plan = planDeviceSync([asTrack(a), asTrack(inside), asTrack(deleted)], [a], { platform: 'desktop', excluded: [], unreachable: ['desktop:f1/Music/Live/'] });
+    expect(plan.remove.map((t) => t.ref)).toEqual(['desktop:f1/Music/3.mp3']);
+    expect(plan.unreachable).toBe(1);
+    expect(inGap('desktop:f1/Music/Live/2.mp3', ['desktop:f1/Music/Live/'])).toBe(true);
+    expect(inGap('desktop:f1/Music/Lively.mp3', ['desktop:f1/Music/Live/'])).toBe(false);
+    expect(inGap('desktop:f1/x.mp3', ['desktop:f1/x.mp3'])).toBe(true);
+  });
+
+  it('switched off by the person: its songs still go', () => {
+    const a = desk(1);
+    const plan = planDeviceSync([asTrack(a)], [desk(9, 'f2')], { platform: 'desktop', excluded: ['Music'], unreachable: ['desktop:f1/'] });
+    expect(plan.remove.map((t) => t.ref)).toEqual(['desktop:f1/Music/1.mp3']);
+  });
+
+  it('the same files at a new place (the folder moved) take its rows, likes and plays', () => {
+    const row = asTrack(desk(1), { liked: true, playCount: 9 });
+    const there = desk(1, 'f9', { ref: 'desktop:f9/Music/1.mp3', title: undefined, artist: undefined, album: undefined });
+    const plan = planDeviceSync([row], [there], { platform: 'desktop', excluded: [], unreachable: ['desktop:f1/'] });
+    expect(plan.move).toEqual([{ track: row, song: there }]);
+    expect(plan.add).toEqual([]);
+    expect(plan.unreachable).toBe(0);
+  });
+
+  it('the desktop app reports which places could not be read', () => {
+    const g = gapsOf(
+      [
+        { folder: 'f1', rel: '' },
+        { folder: 'f2', rel: 'Live' },
+        { folder: 'f2', rel: 'Live/a.mp3', file: true },
+      ],
+      new Map([['f1', '\\\\Desktop-x\\Z\\Music']]),
+    );
+    expect(g.unreachable).toEqual(['desktop:f1/', 'desktop:f2/Live/', 'desktop:f2/Live/a.mp3']);
+    expect(g.missing).toEqual(['\\\\Desktop-x\\Z\\Music']);
+  });
+});
+
+describe('reading tags: only the bytes that hold them', () => {
+  const id3 = (tagSize: number) => {
+    const b = new Uint8Array(64);
+    b.set([0x49, 0x44, 0x33, 4, 0, 0]);
+    b[6] = (tagSize >> 21) & 0x7f;
+    b[7] = (tagSize >> 14) & 0x7f;
+    b[8] = (tagSize >> 7) & 0x7f;
+    b[9] = tagSize & 0x7f;
+    return b;
+  };
+  it('MP3: the ID3 tag (with its cover) plus room for the first frames', () => {
+    expect(tagBytes('a.mp3', id3(300_000), 9_000_000)).toBe(10 + 300_000 + 64 * 1024);
+    expect(tagBytes('a.mp3', id3(2_000), 9_000_000)).toBe(10 + 2_000 + 64 * 1024);
+    expect(tagBytes('a.mp3', new Uint8Array(64), 9_000_000)).toBe(128 * 1024);
+    expect(tagBytes('a.mp3', id3(9_000_000), 20_000_000)).toBe(4 * 1024 * 1024);
+    expect(tagBytes('small.mp3', id3(300_000), 50_000)).toBe(50_000);
+  });
+  it('FLAC: all its metadata blocks', () => {
+    const b = new Uint8Array(64);
+    b.set([0x66, 0x4c, 0x61, 0x43]);
+    b.set([0x00, 0, 0, 34], 4); // STREAMINFO
+    b.set([0x86, 0x01, 0x00, 0x00], 4 + 4 + 34); // last block: a 64 KB picture
+    expect(tagBytes('a.flac', b, 40_000_000)).toBe(4 + 4 + 34 + 4 + 65_536 + 16 * 1024);
+  });
+  it('other kinds: 1 MB as before', () => {
+    expect(tagBytes('a.m4a', new Uint8Array(64), 9_000_000)).toBe(1024 * 1024);
   });
 });
 

@@ -235,7 +235,8 @@ export type SignalPayload =
   | { kind: 'answer'; sid: string; sdp: string }
   | { kind: 'ice'; sid: string; candidate: RTCIceCandidateInit | null }
   | { kind: 'bye'; sid: string; reason: 'not-sharing' | 'closed' | 'busy' | 'failed' }
-  | { kind: 'relay-hello'; sid: string; epk: string }
+  /** alongside: the sid of the player's direct try that races this relay try (the serving device keeps it) */
+  | { kind: 'relay-hello'; sid: string; epk: string; alongside?: string }
   | { kind: 'relay-ack'; sid: string; epk: string };
 
 /** A sealed signal opened: the payload plus who sent it. */

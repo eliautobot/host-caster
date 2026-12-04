@@ -3,6 +3,7 @@
 // added, deleted ones removed, moved or renamed ones keep their row (id, likes, plays, share id), nothing else is
 // touched. Device songs never sync to other devices.
 import { db, getBlob, kvGet, kvSet, putBlob, saveTracks } from '../../db';
+import { desktop } from '../../native/desktop';
 import { defaultSongId, freshSongId } from '../../devices/remoteTracks';
 import { onForeground } from '../../native/links';
 import type { Draft, Track } from '../../types';
@@ -11,20 +12,30 @@ import { DuplicateIndex, hereTracks } from '../dedupe';
 import { hash53, titleFromFileName } from '../text';
 import { deleteTracks } from '../tracks';
 import { notMusic } from './filters';
-import { dropStaleSkips, fileSig, isDuplicateSong, movedFrom, planDeviceSync, refPlatform, rememberSong, type DevicePlan, type SkippedFile } from './plan';
+import { dropStaleSkips, fileSig, inGap, isDuplicateSong, movedFrom, planDeviceSync, refPlatform, rememberSong, type DevicePlan, type SkippedFile } from './plan';
 import { devicePlatform, scannerFor } from './scanners';
-import { DEFAULT_DEVICE_SETTINGS, type DeviceAccess, type DeviceMusicSettings, type DevicePlatform, type DeviceRoot, type DeviceSong } from './types';
+import { DEFAULT_DEVICE_SETTINGS, type DeviceAccess, type DeviceMusicSettings, type DevicePlatform, type DeviceRoot, type DeviceScanner, type DeviceSong, type ScanGaps } from './types';
 
 export * from './types';
 export { devicePlatform, webFoldersSupported } from './scanners';
-export { movedFrom, planDeviceSync, refPlatform, type DevicePlan } from './plan';
+export { inGap, movedFrom, planDeviceSync, refPlatform, type DevicePlan } from './plan';
 export { notMusic, musicOnly, MIN_SONG_MS } from './filters';
 
 const SETTINGS_KEY = 'devicemusic:settings';
 const SKIPPED_KEY = 'devicemusic:skipped';
-/** after the app comes back, look again at most this often */
-const RESCAN_GAP_MS = 60_000;
+/**
+ * after the app comes back, look again at most this often (each look lists every file; on a network drive with
+ * thousands of songs that is minutes of work, so not on every return to the window)
+ */
+const RESCAN_GAP_MS = 20 * 60_000;
 const BATCH = 50;
+/** files whose tags are read at the same time (each one waits on the disk or the network, not on this device) */
+const TAGS_AT_ONCE = 6;
+/** the progress shown at most this often (a re-render per song slowed adding thousands) */
+const PROGRESS_EVERY_MS = 150;
+/** an automatic look never takes out more than this many songs (or this share of them) without asking */
+const AUTO_REMOVE_MAX = 25;
+const AUTO_REMOVE_SHARE = 0.1;
 
 export interface DeviceMusicState {
   /** undefined: this app cannot find device music (the option stays hidden) */
@@ -43,12 +54,46 @@ export interface DeviceMusicState {
   roots: DeviceRoot[];
   /** desktop: the system Music folder, when none is picked yet */
   suggested?: string;
+  /** what the last look could not read right now (their songs stay) */
+  gaps?: ScanGaps;
+  /** an automatic look found many songs gone and took none out: they go only when the person says so */
+  held?: { count: number };
+  /** the results shown are from the last look; a fresh one is running */
+  checking?: boolean;
+}
+
+/** one line in the desktop app's log (what a look changed): the answer to "where did my songs go" */
+function logLine(level: 'info' | 'warn', message: string): void {
+  try {
+    desktop?.log?.(level, message);
+  } catch {
+    // an older desktop app: no log from the page
+  }
+}
+
+/** `fn` on every item, `limit` at a time, the results in order as they are ready */
+async function* ahead<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): AsyncGenerator<[T, R]> {
+  const running: Promise<[T, R]>[] = [];
+  let i = 0;
+  const start = () => {
+    const item = items[i++]!;
+    running.push(fn(item).then((r) => [item, r] as [T, R]));
+  };
+  while (i < items.length && running.length < limit) start();
+  while (running.length) {
+    const done = await running.shift()!;
+    if (i < items.length) start();
+    yield done;
+  }
 }
 
 class DeviceMusic {
   private emitter = createEmitter<{ change: DeviceMusicState }>();
   private _state: DeviceMusicState = { settings: DEFAULT_DEVICE_SETTINGS, access: 'unsupported', phase: 'idle', roots: [] };
   private scanned: DeviceSong[] = [];
+  private gaps: ScanGaps = { unreachable: [], missing: [] };
+  /** when `scanned` was listed (0 = not this session) */
+  private scannedAt = 0;
   private busy?: Promise<unknown>;
   private lastAuto = 0;
   private loaded?: Promise<void>;
@@ -117,27 +162,60 @@ class DeviceMusic {
     return root;
   }
 
-  /** desktop/web: forget a folder; its songs leave the library */
+  /** desktop/web: forget a folder; its songs leave the library (the person asked: no limit) */
   async removeRoot(id: string): Promise<void> {
     const scanner = await scannerFor();
     await scanner?.removeRoot?.(id);
     await this.refresh();
-    if (this._state.settings.enabled) await this.sync({ quiet: true });
+    if (this._state.settings.enabled) await this.sync({ quiet: true, fresh: true, confirmed: true });
   }
 
-  /** Looks (no changes yet): what is there, per folder. */
+  /**
+   * desktop: the folder moved (another drive, a new network path): where it is now replaces it, and its songs are
+   * found there with their likes, plays and playlists (the same file name and size). undefined = cancelled.
+   */
+  async relocateRoot(id: string): Promise<DeviceRoot | undefined> {
+    const scanner = await scannerFor();
+    const root = await scanner?.relocateRoot?.(id);
+    await this.refresh();
+    if (root && this._state.settings.enabled) await this.sync({ quiet: true, fresh: true });
+    return root;
+  }
+
+  private async scanNow(scanner: DeviceScanner): Promise<void> {
+    if (scanner.scanFull) {
+      const r = await scanner.scanFull();
+      this.scanned = r.songs;
+      this.gaps = r.gaps;
+    } else {
+      this.scanned = await scanner.scan();
+      this.gaps = { unreachable: [], missing: [] };
+    }
+    this.scannedAt = Date.now();
+  }
+
+  private plan(library: Track[], platform: DevicePlatform): DevicePlan {
+    return planDeviceSync(library, this.scanned, { platform, excluded: this._state.settings.excluded, skipped: this.skipped, unreachable: this.gaps.unreachable });
+  }
+
+  /**
+   * Looks (no changes yet): what is there, per folder. With an earlier look this session, its results show at once
+   * and a fresh look runs behind them (`checking`): opening the sheet never waits on listing every file again.
+   */
   look(): Promise<DevicePlan | undefined> {
     return this.exclusive(async () => {
       const scanner = await scannerFor();
       if (!scanner) return undefined;
-      this.set({ phase: 'scanning', error: undefined });
+      const earlier = this.scannedAt > 0;
+      if (earlier) this.set({ phase: 'idle', plan: this.plan(await db.tracks.toArray(), scanner.platform), gaps: this.gaps, checking: true, error: undefined });
+      else this.set({ phase: 'scanning', error: undefined });
       try {
-        this.scanned = await scanner.scan();
-        const plan = planDeviceSync(await db.tracks.toArray(), this.scanned, { platform: scanner.platform, excluded: this._state.settings.excluded, skipped: this.skipped });
-        this.set({ phase: 'idle', plan });
+        await this.scanNow(scanner);
+        const plan = this.plan(await db.tracks.toArray(), scanner.platform);
+        this.set({ phase: 'idle', plan, gaps: this.gaps, checking: false });
         return plan;
       } catch (err) {
-        this.set({ phase: 'error', error: message(err) });
+        this.set(earlier ? { checking: false } : { phase: 'error', error: message(err), checking: false });
         return undefined;
       }
     });
@@ -150,33 +228,39 @@ class DeviceMusic {
     else excluded.add(key);
     await this.saveSettings({ excluded: [...excluded] });
     const platform = this._state.platform;
-    if (platform && this.scanned.length) {
-      this.set({ plan: planDeviceSync(await db.tracks.toArray(), this.scanned, { platform, excluded, skipped: this.skipped }) });
-    }
+    if (platform && this.scanned.length) this.set({ plan: this.plan(await db.tracks.toArray(), platform) });
   }
 
   /**
    * Brings the library in line with the device (after a look, or a fresh one): adds, updates, removes. Turns device
-   * music on. `quiet` = an automatic look (no error shown when access is gone).
+   * music on. `quiet` = an automatic look (no error shown when access is gone; many songs gone are not taken out
+   * without asking, see `held`). `confirmed` = the person said yes to taking songs out.
    */
-  sync(opts: { quiet?: boolean; fresh?: boolean } = {}): Promise<DeviceMusicState['result']> {
+  sync(opts: { quiet?: boolean; fresh?: boolean; confirmed?: boolean } = {}): Promise<DeviceMusicState['result']> {
     return this.exclusive(async () => {
       const scanner = await scannerFor();
       if (!scanner) return undefined;
       try {
         if (opts.fresh || !this.scanned.length) {
           this.set({ phase: 'scanning', error: undefined });
-          this.scanned = await scanner.scan();
+          await this.scanNow(scanner);
         }
         const library = await db.tracks.toArray();
-        const plan = planDeviceSync(library, this.scanned, { platform: scanner.platform, excluded: this._state.settings.excluded, skipped: this.skipped });
-        this.set({ phase: 'adding', plan, progress: { done: 0, total: plan.add.length + plan.update.length }, error: undefined });
+        const plan = this.plan(library, scanner.platform);
+        const total = plan.add.length + plan.update.length;
+        this.set({ phase: 'adding', plan, gaps: this.gaps, checking: false, progress: { done: 0, total }, error: undefined });
+        // an add the app is closed or updated in the middle of goes on at the next start (autoSync)
+        await this.saveSettings({ enabled: true, pending: true });
         const result = { added: 0, removed: 0, updated: 0, skipped: 0 };
         // files that moved or were renamed: the row stays (id, likes, plays, playlists, its id on other devices)
         for (const { track, song } of plan.move) {
           await db.tracks.update(track.id, movedTrack(track, song));
           result.updated++;
         }
+        // many songs gone at once on an automatic look: more likely a drive that is not right than deleted music
+        const mine = library.filter((t) => t.source === 'device' && refPlatform(t.ref) === scanner.platform).length;
+        const many = plan.remove.length > Math.max(AUTO_REMOVE_MAX, Math.round(mine * AUTO_REMOVE_SHARE));
+        const hold = Boolean(opts.quiet && !opts.confirmed && many);
         // files that are gone leave at the end: a renamed file (desktop, web) is known only once its tags are read
         const leaving = new Map(plan.remove.map((t) => [t.id, t]));
         const index = new DuplicateIndex(hereTracks(await db.tracks.toArray()).filter((t) => !leaving.has(t.id)));
@@ -185,9 +269,17 @@ class DeviceMusic {
         const covers = new Map<string, string | undefined>();
         let drafts: Draft<Track>[] = [];
         let done = 0;
-        const step = () => this.set({ progress: { done: ++done, total: plan.add.length + plan.update.length } });
-        for (const s of plan.add) {
-          const song = await this.withTags(s).catch(() => undefined);
+        let shown = 0;
+        const step = () => {
+          done++;
+          const now = Date.now();
+          if (done === total || now - shown >= PROGRESS_EVERY_MS) {
+            shown = now;
+            this.set({ progress: { done, total } });
+          }
+        };
+        // tags of several files read at once (the waiting is the disk's or the network's); handled in order
+        for await (const [s, song] of ahead(plan.add, TAGS_AT_ONCE, (x) => this.withTags(x).catch(() => undefined))) {
           step();
           // tags read just now: a short file, or a song the library already has
           if (!song) {
@@ -220,31 +312,42 @@ class DeviceMusic {
           }
         }
         if (drafts.length) result.added += (await saveTracks(drafts)).length;
-        if (leaving.size) {
+        const held = hold ? leaving.size : 0;
+        if (leaving.size && !hold) {
           await deleteTracks([...leaving.keys()]);
           result.removed = leaving.size;
         }
-        for (const { track, song: s } of plan.update) {
-          const song = await this.withTags(s).catch(() => undefined);
+        for await (const [{ track }, song] of ahead(plan.update, TAGS_AT_ONCE, (u) => this.withTags(u.song).catch(() => undefined))) {
           step();
           if (!song) continue;
           const d = toDraft(song, (await this.cover(song, covers)) ?? track.artworkId);
           await db.tracks.update(track.id, { ...d, liked: track.liked, playCount: track.playCount, addedAt: track.addedAt, updatedAt: Date.now() });
           result.updated++;
         }
-        // forget skipped files that are gone
+        // forget skipped files that are gone (not the ones in a place that could not be read)
         const present = new Set(this.scanned.map((x) => x.ref));
-        for (const ref of Object.keys(this.skipped)) if (!present.has(ref)) delete this.skipped[ref];
+        for (const ref of Object.keys(this.skipped)) if (!present.has(ref) && !inGap(ref, this.gaps.unreachable)) delete this.skipped[ref];
         await kvSet(SKIPPED_KEY, this.skipped);
-        await this.saveSettings({ enabled: true, lastScanAt: Date.now() });
-        const after = planDeviceSync(await db.tracks.toArray(), this.scanned, { platform: scanner.platform, excluded: this._state.settings.excluded, skipped: this.skipped });
-        this.set({ phase: 'idle', progress: undefined, result, plan: after });
+        await this.saveSettings({ enabled: true, pending: false, lastScanAt: Date.now() });
+        const after = this.plan(await db.tracks.toArray(), scanner.platform);
+        this.set({ phase: 'idle', progress: undefined, result, plan: after, held: held ? { count: held } : undefined });
+        const kept = plan.unreachable ? `, ${plan.unreachable} kept (could not read ${this.gaps.missing.length ? this.gaps.missing.join(', ') : 'part of a folder'} right now)` : '';
+        logLine('info', `music folders ${opts.quiet ? '(automatic)' : ''}: ${result.added} added, ${result.updated} updated, ${result.removed} removed, ${result.skipped} skipped${kept}`);
+        if (held) logLine('warn', `music folders: ${held} songs were not found and were kept until the person confirms (an automatic look never removes that many)`);
         return result;
       } catch (err) {
+        logLine('warn', `music folders: stopped: ${message(err)}`);
         this.set({ phase: opts.quiet ? 'idle' : 'error', progress: undefined, error: message(err) });
         return undefined;
       }
     });
+  }
+
+  /** The person says the songs an automatic look did not find can go (or keeps them: `false`). */
+  async settleHeld(remove: boolean): Promise<DeviceMusicState['result']> {
+    this.set({ held: undefined });
+    if (!remove) return undefined;
+    return this.sync({ confirmed: true });
   }
 
   /** Turns device music off: its songs leave the library (the files stay where they are). */
@@ -254,21 +357,29 @@ class DeviceMusic {
       const mine = (await db.tracks.where('source').equals('device').toArray()).filter((t) => refPlatform(t.ref) === platform);
       await deleteTracks(mine.map((t) => t.id));
       // a fresh start next time: folder choices and skipped files are forgotten too
-      await this.saveSettings({ enabled: false, excluded: [], lastScanAt: undefined });
+      await this.saveSettings({ enabled: false, excluded: [], lastScanAt: undefined, pending: false });
       this.skipped = {};
       await kvSet(SKIPPED_KEY, this.skipped);
       this.scanned = [];
-      this.set({ plan: undefined, result: undefined });
+      this.scannedAt = 0;
+      this.gaps = { unreachable: [], missing: [] };
+      this.set({ plan: undefined, result: undefined, gaps: undefined, held: undefined });
+      logLine('info', `music folders: turned off, ${mine.length} songs taken out of the library`);
       return mine.length;
     });
   }
 
-  /** On start and when the app comes back: "Keep my music up to date". Never asks for anything. */
+  /**
+   * On start and when the app comes back: "Keep my music up to date" (at most every 20 minutes), and an add that was
+   * cut short (the app closed or updated) goes on. Never asks for anything.
+   */
   async autoSync(): Promise<void> {
     await this.load();
     const { settings, platform } = this._state;
-    if (!platform || !settings.enabled || !settings.autoUpdate || this.busy) return;
-    if (Date.now() - this.lastAuto < RESCAN_GAP_MS) return;
+    if (!platform || !settings.enabled || this.busy) return;
+    const resume = Boolean(settings.pending);
+    if (!settings.autoUpdate && !resume) return;
+    if (!resume && Date.now() - this.lastAuto < RESCAN_GAP_MS) return;
     this.lastAuto = Date.now();
     await this.refresh();
     if (this._state.access !== 'granted') return;

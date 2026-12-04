@@ -158,3 +158,63 @@
   min-width: 0;
   font-size: var(--text-sm);
 }
+
+/* 0.1.18: a folder that is not reachable, the question about songs not found, the look running behind the results */
+.aw-devmusic__root-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.aw-devmusic__root-gone {
+  color: var(--warning, #e0a030);
+  font-size: var(--text-xs);
+}
+
+.aw-devmusic__held {
+  display: flex;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  margin-bottom: var(--space-3);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--warning, #e0a030) 14%, transparent);
+  box-shadow: var(--inner-line);
+}
+
+.aw-devmusic__held > svg {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+  color: var(--warning, #e0a030);
+}
+
+.aw-devmusic__held-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.aw-devmusic__held-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.aw-devmusic__checking {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-2) 0;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+
+.aw-devmusic__checking svg {
+  width: 14px;
+  height: 14px;
+}

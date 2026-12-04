@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { create } from 'zustand';
 import { Check, ListPlus, Radio } from 'lucide-react';
 import { addStream, createPlaylist, updatePlaylist } from '@/core/library';
+import { deviceMusic } from '@/core/library/device';
 import type { Playlist, Track } from '@/core/types';
 import { navigate } from '@/state/router';
 import { runAction } from '../actions';
@@ -32,7 +33,30 @@ export const dialogs = {
   close: () => useDialogs.setState({ dialog: undefined }),
 };
 
+/**
+ * An automatic look at the music folders found many songs gone and took none out (core/library/device): say so once,
+ * with a way to review, so a drive that was not connected never quietly empties the library.
+ */
+function useHeldSongsNotice() {
+  useEffect(() => {
+    let told = 0;
+    return deviceMusic.on('change', (s) => {
+      const n = s.held?.count ?? 0;
+      if (!n) told = 0;
+      else if (n !== told) {
+        told = n;
+        toast({
+          title: `${n === 1 ? '1 song was' : `${n} songs were`} not found in your music folders`,
+          description: 'They are still in your library. Review to keep or remove them.',
+          action: { label: 'Review', onClick: () => dialogs.deviceMusic() },
+        });
+      }
+    });
+  }, []);
+}
+
 export function LibraryDialogs() {
+  useHeldSongsNotice();
   const dialog = useDialogs((s) => s.dialog);
   // keep the last dialog rendered while the sheet animates out
   const [last, setLast] = useState<Dialog>();

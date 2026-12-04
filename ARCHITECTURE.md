@@ -853,6 +853,18 @@ the same account that the person approved. Same code in both editions (`server/s
   or was renamed (`planDeviceSync` pairs a file that left with one that came by name + size, or by size + duration +
   tags, Android at once, desktop/web after the tags are read: `movedFrom`), so its id, likes and plays stay here and its
   id stays on the other devices. Turning device music off and on again (or removing and adding a file) can give new ids.
+  Unknown is never deleted (`core/library/device`): the desktop scan reports what it could not read right now
+  (`scanReport`: a folder that is not there, a network drive that does not answer, a folder or file inside one), the
+  app turns that into ref prefixes (`ScanGaps`), and `planDeviceSync` keeps the songs under them (`plan.unreachable`;
+  a folder the person switched off still goes, and the same files at a new place still take their rows). An automatic
+  look (`quiet`) that finds more than max(25, 10 %) of the device songs gone takes none out (`state.held`, a Review
+  toast) until the person confirms (`settleHeld`). Tags are read 6 files at a time and only the bytes that hold them
+  (`tagBytes`: the ID3v2 size + 64 KB, all FLAC metadata blocks, else 1 MB); progress at most every 150 ms; an add cut
+  short (`settings.pending`) goes on at the next start; automatic looks at start and at most every 20 min when the app
+  comes back; the sheet shows the last look at once and checks behind it (`checking`); a folder that moved can be
+  pointed at its new place (`relocateRoot`, its songs pair as moved files); each look's changes go to the desktop log.
+  The desktop main process never checks folders synchronously (a slow network drive froze it) and reads file details
+  16 at a time.
   A pulled song whose id changed but is the same file (size, duration, tags) takes over what the puller had added.
   Remote tracks never sync (not in SYNCED_SOURCES) and are account data (gone at sign-out, Start over, or when their
   device leaves or stops sharing). What this device added to them (liked, playCount, lastPlayedAt, addedAt) is kept in
@@ -861,7 +873,7 @@ the same account that the person approved. Same code in both editions (`server/s
   imports and device music leave out remote rows (`hereTracks`): a file added here is always this device's own copy.
   Covers come over the link as <= 320 px thumbnails (blob `rart-<art>`).
 - **Links** (`link/`): the player device opens one RTCPeerConnection with one ordered channel per pair (signals sealed
-  with K(signal), so the server cannot swap DTLS fingerprints), 10 s to open, else the server relay (ephemeral ECDH per
+  with K(signal), so the server cannot swap DTLS fingerprints), the server relay tried alongside from 3 s on (whichever opens first is kept; direct only: 20 s), a song link kept 10 min after its last request so the next song does not open a new one (others 120 s), and the next queued remote song's link opened ahead (`warmNext`), else the server relay (ephemeral ECDH per
   session, AES-GCM frames with direction + counter IVs); 120 s idle close. One binary protocol on both: HELLO, READ
   {song, start, end, window}, HEAD, DATA, END, ERROR, CANCEL, CREDIT (per-request credit as the consumer reads, data
   channel backpressure under 1 MB), ART, PING/PONG. The serving device answers only while it shares, only songs in its

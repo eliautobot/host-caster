@@ -4,7 +4,7 @@
 // picked up on the next start, and Remove from library takes them out (the files stay). No server is needed.
 //   desktop/scripts/build-app.sh; HC_E2E=desktop/e2e/music-folder.e2e.mjs MEDIA=<dir with hc-test-1..5.mp3,
 //   short-beep.mp3> [HC_ELECTRON=<electron binary>] desktop/e2e/run-xvfb.sh
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -102,6 +102,32 @@ try {
   await page.goto('app://host-caster/#/library');
   const synced = await until(page, () => /Late Addition/.test(document.body.innerText) && !/Lantern Test/.test(document.body.innerText), null, 30000);
   check('next start: the new song is added and the deleted one removed', synced, `${await rows(page)} rows`);
+
+  // the folder is not there at the next start (a network drive that did not answer, a disk not plugged in): its songs
+  // stay in the library, the sheet says it is not reachable, and they are all there again once it is back
+  const before = await rows(page);
+  await page.goto('app://host-caster/#/library/albums');
+  const covered = await until(page, () => [...document.querySelectorAll('main img')].some((i) => i.complete && i.naturalWidth >= 600), null, 15000);
+  check('the cover inside a 1 MB tag is read (only the bytes the tag says)', covered);
+  await page.goto('app://host-caster/#/library');
+  await app.close();
+  const away = `${music}-away`;
+  renameSync(music, away);
+  ({ app, page } = await launch());
+  await page.goto('app://host-caster/#/library');
+  await wait(9000); // the look 4 s after start, and its result
+  check('folder not there at start: its songs stay', (await rows(page)) === before, `${await rows(page)} of ${before} rows`);
+  await page.getByRole('button', { name: 'Add music' }).click();
+  await page.getByRole('menuitem', { name: 'Add a music folder' }).click();
+  const said = await until(page, () => /Not reachable right now/.test(document.body.innerText), null, 20000);
+  check('the sheet says the folder is not reachable right now', said);
+  await page.keyboard.press('Escape');
+  await app.close();
+  renameSync(away, music);
+  ({ app, page } = await launch());
+  await page.goto('app://host-caster/#/library');
+  await wait(9000);
+  check('back again: the same songs, nothing added twice', (await rows(page)) === before, `${await rows(page)} of ${before} rows`);
 
   await page.getByRole('button', { name: 'Add music' }).click();
   await page.getByRole('menuitem', { name: 'Add a music folder' }).click();

@@ -2,7 +2,8 @@
 // remoteSongUrl(track) (resolveTrackUrl, case 'remote') checks the device is online and the link opens (so the player
 // gets a clear error early), then picks where the media element reads from: the desktop app's bridge
 // (app://host-caster/_remote/...), the Android app's bridge (/_hostcaster_remote_/<token>/...), the service worker
-// (/_hc_remote/... on the web), else a blob of the whole song downloaded first.
+// (/_hc_remote/... on the web), else a blob of the whole song downloaded first. From the first remote song on it
+// follows the player: when the next song of the queue is on another device, that device's link opens ahead.
 // startLinks(ctx) runs the links once this device has the account key (devices index), stopLinks() at sign-out.
 import { deviceFetch } from '../ai/http';
 import { setThisDevice } from '../ai/choices';
@@ -274,6 +275,8 @@ export async function remoteSongUrl(track: Track): Promise<string> {
     if (code === 'not_sharing') throw new PlaybackError(`${remoteDeviceName(track.ref)} is not sharing its music right now`, 'failed');
     throw new PlaybackError(unreachableText(track.ref), 'failed');
   }
+  // from now on the next song's link is opened ahead (followPlayer), whichever way this song is read
+  void watchPlayer();
   if (desktopBridgeAvailable()) return desktopRemoteUrl(ref.deviceId, ref.songId);
   if (androidBridgeAvailable()) return androidRemoteUrl(ref.deviceId, ref.songId);
   if (await swBridgeReady()) return swRemoteUrl(ref.deviceId, ref.songId);
@@ -296,10 +299,13 @@ export async function remoteSongUrl(track: Track): Promise<string> {
 /** remote songs the decks hold: [the current one, the one before it (still fading out)] */
 let deckRefs: (string | undefined)[] = [];
 let watching: Promise<void> | undefined;
+/** the song and next song whose link was opened ahead last (once per song change, not on every player state) */
+let warmedFor: string | undefined;
 
 /**
- * The whole-song fallback follows the player: a download for a song the player moved away from stops (only the
- * current song and the one after it may load), and the songs loaded in a deck are never revoked to make room.
+ * Follows the player: a whole-song download for a song the player moved away from stops (only the current song and
+ * the one after it may load), the songs loaded in a deck are never revoked to make room, and the next song's link
+ * opens ahead.
  */
 function watchPlayer(): Promise<void> {
   watching ??= import('../player')
@@ -320,8 +326,24 @@ export function followPlayer(s: Pick<PlayerState, 'track' | 'queue' | 'index'>):
   const cur = s.track?.source === 'remote' ? s.track.ref : undefined;
   if (cur !== deckRefs[0]) deckRefs = [cur, deckRefs[0]];
   const next = s.queue[s.index + 1];
-  const wanted = new Set([cur, next?.source === 'remote' ? next.ref : undefined]);
+  const nextRef = next?.source === 'remote' ? next.ref : undefined;
+  const wanted = new Set([cur, nextRef]);
   abortRemoteBlobs((ref) => wanted.has(ref));
+  warmNext(s.track?.id, nextRef);
+}
+
+/**
+ * The next song is on another device: its link opens (or an old one is checked) in the background, so it is ready
+ * when that song starts. Only the link: no song is asked for. Failures do not matter here (the song says so itself).
+ */
+function warmNext(current: string | undefined, nextRef: string | undefined): void {
+  const key = nextRef ? `${current ?? ''}|${nextRef}` : undefined;
+  if (key === warmedFor) return;
+  warmedFor = key;
+  const deviceId = nextRef ? parseRemoteRef(nextRef)?.deviceId : undefined;
+  const cur = currentLinks();
+  if (!deviceId || !cur || deviceId === cur.ctx.hub.me) return;
+  cur.links.ensure(deviceId).catch(() => undefined);
 }
 
 /** Every link, for the debug hooks and the e2e (transport direct|relay, bytes, active requests). */

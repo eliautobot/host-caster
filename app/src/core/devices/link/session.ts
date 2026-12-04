@@ -92,6 +92,11 @@ export interface LinkOptions {
   fetch?: FetchResponder;
   /** closes after this long without a request (0 = never) */
   idleMs?: number;
+  /**
+   * A link that carried a song (READ, either side) stays open at least this long after that song's last request, so
+   * the next songs of the queue come over it instead of a new link (default 0: only idleMs counts).
+   */
+  songIdleMs?: number;
   /** the other side's HELLO must come within this long */
   helloTimeoutMs?: number;
   /**
@@ -130,6 +135,8 @@ interface PendingRead {
   granted: number;
   ungranted: number;
   step: number;
+  /** a READ (keeps the link longer, see songIdleMs) */
+  song: boolean;
 }
 
 class Answer implements Outgoing {
@@ -137,6 +144,8 @@ class Answer implements Outgoing {
   private ctrl = new AbortController();
   private wake?: () => void;
   done = false;
+  /** answers a READ (keeps the link longer, see songIdleMs) */
+  song = false;
 
   constructor(
     readonly req: number,
@@ -269,6 +278,8 @@ export class Link {
   private requests = 0;
   private readonly openedAt = Date.now();
   private lastUsedAt = Date.now();
+  /** the last time a song request (READ) ended on this link (0 = never) */
+  private lastSongAt = 0;
 
   constructor(private opts: LinkOptions) {
     this.peer = opts.peer;
@@ -358,7 +369,7 @@ export class Link {
   /** Asks for bytes of a song. */
   read(body: Omit<ReadBody, 'window'> & { window?: number }, handlers: ReadHandlers): ReadHandle {
     const window = clampWindow(body.window ?? DEFAULT_WINDOW);
-    return this.request(window, handlers, (req) => ({ type: 'read', req, body: { ...body, window } }));
+    return this.request(window, handlers, (req) => ({ type: 'read', req, body: { ...body, window } }), true);
   }
 
   /** Asks for a cover thumbnail (HEAD, DATA, END). */
@@ -421,7 +432,7 @@ export class Link {
     });
   }
 
-  private request(window: number, handlers: PendingRead['handlers'], frame: (req: number) => Frame): ReadHandle {
+  private request(window: number, handlers: PendingRead['handlers'], frame: (req: number) => Frame, song = false): ReadHandle {
     const req = this.nextReq;
     this.nextReq = this.nextReq >= 0xffff_fff0 ? 1 : this.nextReq + 1;
     const link = this;
@@ -429,7 +440,7 @@ export class Link {
       queueMicrotask(() => handlers.error('link_lost', 'The connection closed'));
       return { req, consumed: () => undefined, cancel: () => undefined };
     }
-    const pending: PendingRead = { handlers, received: 0, granted: window, ungranted: 0, step: Math.max(1, Math.min(256 * 1024, Math.floor(window / 4))) };
+    const pending: PendingRead = { handlers, received: 0, granted: window, ungranted: 0, step: Math.max(1, Math.min(256 * 1024, Math.floor(window / 4))), song };
     this.reads.set(req, pending);
     this.requests++;
     this.touch();
@@ -450,7 +461,7 @@ export class Link {
         if (link.reads.get(req) !== pending) return;
         link.reads.delete(req);
         if (!link.closed) link.sendFrame({ type: 'cancel', req });
-        link.finished();
+        link.finished(pending.song);
       },
     };
   }
@@ -490,9 +501,10 @@ export class Link {
 
   /** @internal */
   finishAnswer(req: number): void {
+    const a = this.answers.get(req);
     this.answers.delete(req);
     this.bodies.delete(req);
-    this.finished();
+    this.finished(a?.song);
   }
 
   private receive(bytes: Uint8Array) {
@@ -529,7 +541,7 @@ export class Link {
         this.answers.delete(f.req);
         this.bodies.delete(f.req);
         a.abort();
-        return this.finished();
+        return this.finished(a.song);
       }
       case 'head':
         return this.reads.get(f.req)?.handlers.head?.(f.body);
@@ -544,14 +556,14 @@ export class Link {
         const p = this.reads.get(f.req);
         if (!p) return;
         this.reads.delete(f.req);
-        this.finished();
+        this.finished(p.song);
         return p.handlers.end();
       }
       case 'error': {
         const p = this.reads.get(f.req);
         if (!p) return;
         this.reads.delete(f.req);
-        this.finished();
+        this.finished(p.song);
         return p.handlers.error(f.body.code, f.body.message);
       }
     }
@@ -576,6 +588,7 @@ export class Link {
     this.answers.set(f.req, answer);
     this.requests++;
     this.touch();
+    answer.song = f.type === 'read';
     const respond = this.role === 'server' ? this.opts.respond : undefined;
     if (!respond) return answer.error('not_sharing', 'This device does not share its music');
     try {
@@ -635,16 +648,20 @@ export class Link {
     this.idleTimer = undefined;
   }
 
-  private finished() {
+  private finished(song = false) {
     this.lastUsedAt = Date.now();
+    if (song) this.lastSongAt = this.lastUsedAt;
     this.armIdle();
   }
 
+  /** closes after idleMs without a request, but not before songIdleMs after the last song request */
   private armIdle() {
     const ms = this.opts.idleMs ?? 0;
     if (!(ms > 0) || this.closed || this.active) return;
     clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => !this.active && this.close('idle'), ms);
+    const songMs = this.opts.songIdleMs ?? 0;
+    const wait = this.lastSongAt && songMs > ms ? Math.max(ms, this.lastSongAt + songMs - Date.now()) : ms;
+    this.idleTimer = setTimeout(() => !this.active && this.close('idle'), wait);
   }
 
   close(reason = 'closed'): void {

@@ -60,6 +60,16 @@ export interface DeviceMusicSettings {
   /** folder keys left out */
   excluded: string[];
   lastScanAt?: number;
+  /** an add was started and has not finished (the app closed or updated): the next start picks it up */
+  pending?: boolean;
+}
+
+/** What a scan could not read right now (a network drive that did not answer, a folder that is not there). */
+export interface ScanGaps {
+  /** Track.ref prefixes ('desktop:<folder>/' = a whole folder, 'desktop:<folder>/<dir>/' = a folder in it) or exact refs */
+  unreachable: string[];
+  /** the picked folders that were not there at all (labels for the person) */
+  missing: string[];
 }
 
 export const DEFAULT_DEVICE_SETTINGS: DeviceMusicSettings = { enabled: false, autoUpdate: true, excluded: [] };
@@ -71,6 +81,8 @@ export interface DeviceScanner {
   requestAccess(): Promise<DeviceAccess>;
   /** every audio file the system lists (filters run after) */
   scan(): Promise<DeviceSong[]>;
+  /** scan() plus what could not be read right now: songs under those places are kept, never taken as deleted */
+  scanFull?(): Promise<{ songs: DeviceSong[]; gaps: ScanGaps }>;
   /** fills in tags (desktop/web: read from the file) */
   readTags?(song: DeviceSong): Promise<DeviceSong & { picture?: { data: Uint8Array; mime: string } }>;
   /** cover art for a song (Android: one per album) */
@@ -82,6 +94,8 @@ export interface DeviceScanner {
   /** a picker opens; desktop: `path` adds the suggested folder without one. undefined = cancelled */
   addRoot?(path?: string): Promise<DeviceRoot | undefined>;
   removeRoot?(id: string): Promise<void>;
+  /** desktop: the folder moved; a picker chooses where it is now (its songs keep their likes and plays). undefined = cancelled */
+  relocateRoot?(id: string): Promise<DeviceRoot | undefined>;
   /** desktop: the system Music folder, suggested first */
   suggestedRoot?(): Promise<string | undefined>;
   /** Android: the app's page in the system settings (after "don't allow" twice) */
