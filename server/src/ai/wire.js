@@ -14,18 +14,24 @@ const MAX_TOOLS_SIZE = 64_000;
 const MAX_CONTENT = 24_000;
 
 const bad = (msg) => new HttpError(400, 'invalid_request', msg);
+/**
+ * Too many tools, or too large: the app asks the same turn the JSON way (the tools as plain text) instead of failing.
+ * Its own code, so the app knows it whatever the words.
+ */
+export const toolsTooLarge = (msg, status = 400) => new HttpError(status, 'tools_too_large', msg);
 
 /** Validates `tools` (absent = none). */
 export function readTools(body) {
   if (body?.tools === undefined || body.tools === null) return undefined;
-  if (!Array.isArray(body.tools) || body.tools.length > MAX_TOOLS) throw bad(`tools must be a list of at most ${MAX_TOOLS}`);
+  if (!Array.isArray(body.tools)) throw bad(`tools must be a list of at most ${MAX_TOOLS}`);
+  if (body.tools.length > MAX_TOOLS) throw toolsTooLarge(`tools must be a list of at most ${MAX_TOOLS}`);
   const tools = body.tools.map((t) => {
     if (!t || !NAME.test(String(t.name ?? ''))) throw bad('every tool needs a name (letters, digits, _ and -)');
     const parameters = t.parameters && typeof t.parameters === 'object' && !Array.isArray(t.parameters) ? t.parameters : { type: 'object', properties: {} };
-    if (JSON.stringify(parameters).length > 4000) throw bad('a tool schema is too large');
+    if (JSON.stringify(parameters).length > 4000) throw toolsTooLarge('a tool schema is too large');
     return { name: String(t.name), description: String(t.description ?? '').slice(0, 1000), parameters };
   });
-  if (JSON.stringify(tools).length > MAX_TOOLS_SIZE) throw bad('the tools are too large together');
+  if (JSON.stringify(tools).length > MAX_TOOLS_SIZE) throw toolsTooLarge('the tools are too large together');
   return tools.length ? tools : undefined;
 }
 

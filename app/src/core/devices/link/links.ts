@@ -7,6 +7,7 @@
 // Models (v2 FETCH, gateway.ts): a device that lets the others use its models accepts links too, also when it does not
 // share music; open(device, 'models') takes a link whose HELLO says either, open(device) (music) one that shares.
 import { ephemeralPair, relaySessionKey } from '../crypto';
+import { waitForPresence } from '../presence';
 import type { DeviceHub, OpenedSignal, SignalPayload } from '../types';
 import type { DirectAttempt, DirectConnector } from './peer';
 import { RelayTransport, newSid, relayTag, tagKey } from './relay';
@@ -62,6 +63,8 @@ export interface LinkManagerOptions {
   readHeadMs?: number;
   /** ensure(): the ping of a link in doubt must answer within this long (default 4 s) */
   checkMs?: number;
+  /** a hub that is not connected, or a device it says is offline, is woken and waited for this long first (presence.ts) */
+  presenceWaitMs?: number;
 }
 
 export interface LinkInfo extends LinkStats {
@@ -205,6 +208,9 @@ export class LinkManager {
 
   private async connect(device: string): Promise<Link> {
     const hub = this.hub;
+    if (!this.allowed(device)) throw new LinkError('not_allowed', 'The device is not one of your approved devices');
+    // presence may be behind (this hub reconnecting, the other device just back): wake the hub and wait a little
+    await waitForPresence(hub, () => hub.connected && Boolean(hub.me) && hub.online(device), { ms: this.opts.presenceWaitMs });
     if (!hub.connected || !hub.me) throw new LinkError('no_hub', 'Not connected to your devices');
     if (!this.allowed(device)) throw new LinkError('not_allowed', 'The device is not one of your approved devices');
     if (!hub.online(device)) throw new LinkError('offline', 'The device is offline');

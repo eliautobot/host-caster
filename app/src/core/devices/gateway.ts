@@ -3,17 +3,26 @@
 // on; a provider in THIS device's own synced records placed on this device (runsOn) with a local address; a path its
 // kind uses, with the method it uses. The URL is built from the provider's own base URL (never from the request) and
 // the key is added here (the request never carries one). At most 4 at once per device (busy), a body up to 25 MB, an
-// answer up to 50 MB, 60 s without a byte from the model ends it (timeout). Not an open proxy.
+// answer up to 50 MB. A chat, speech or transcription may wait GENERATE_IDLE_MS for the model's first byte (answers
+// are not streamed, and a model that loads cold takes a while); a model list IDLE_MS; then it ends (timeout). The
+// requesting device has no limit of its own (its caller's applies), and its cancel stops the call here. Not an open
+// proxy.
+// ChatGPT plan brains (desktop app only, planChat): a FETCH to PLAN_CHAT_PATH for a ChatGPT plan brain of this
+// device's own records placed on this computer goes to the local helper as one chat (system, messages, tools, json)
+// with the record's own model; nothing else of the request goes on, and the same limits apply.
 import { joinUrl } from '../ai/http';
 import { isLocalAddress } from '../ai/local';
-import { canRunOn, type ModelKind } from '../ai/place';
+import { canRunOn, PLAN_CHAT_PATH, type ModelKind } from '../ai/place';
 import type { RunsOn } from '../types';
 import type { FetchBody, LinkErrorCode } from './link/protocol';
 import { LinkAbort, type FetchResponder, type Outgoing } from './link/session';
 
 export const MAX_FETCHES_PER_PEER = 4;
 export const MAX_ANSWER_BYTES = 50 * 1024 * 1024;
+/** a model list (GET) without a byte from the model this long ends (timeout) */
 export const IDLE_MS = 60_000;
+/** a chat, speech or transcription (POST): the model may load cold first and answers in one piece at the end */
+export const GENERATE_IDLE_MS = 150_000;
 const REFUSE_CLOSE_MS = 200;
 /** the desktop helper's own failure (it could not reach the address), core/native PROXY_ERROR_HEADER */
 const PROXY_ERROR_HEADER = 'x-hc-proxy-error';
@@ -25,6 +34,17 @@ export interface GatewayProvider {
   baseUrl?: string;
   apiKey?: string;
   runsOn?: RunsOn | null;
+  /** a ChatGPT plan brain's model (this computer's record decides it, never the request) */
+  model?: string;
+}
+
+/** A ChatGPT plan chat as this desktop app's helper takes it (desktop/main/helper/server.js POST /api/ai/chat). */
+export interface PlanHelperChat {
+  brain: { kind: 'chatgpt'; model: string };
+  system: string;
+  messages: unknown[];
+  tools?: unknown[];
+  json?: boolean;
 }
 
 export interface GatewaySource {
@@ -38,7 +58,12 @@ export interface GatewaySource {
   provider(kind: ModelKind, id: string): Promise<GatewayProvider | undefined>;
   /** this device's fetch for providers (desktop helper, native HTTP) */
   fetch(url: string, init: RequestInit & { signal?: AbortSignal }): Promise<Response>;
+  /** a ChatGPT plan chat in this desktop app's local helper; undefined: this device runs none for the others */
+  planChat?(chat: PlanHelperChat, signal: AbortSignal): Promise<Response>;
+  /** model lists (default IDLE_MS) */
   idleMs?: number;
+  /** chats, speech, transcriptions (default GENERATE_IDLE_MS) */
+  generateIdleMs?: number;
   maxAnswer?: number;
 }
 
@@ -121,6 +146,41 @@ export function gatewayTarget(
   return { url, method: rule.method, headers };
 }
 
+const badPlan = () => new GatewayRefusal('bad_request', 'That is not a chat this brain takes');
+
+/**
+ * The helper chat for a FETCH to a ChatGPT plan brain, or a GatewayRefusal. Pure. Only a brain of this device's own
+ * records placed on this device; only the chat (system, messages, tools, json) goes on, with the record's own model.
+ */
+export function planTarget(
+  request: Pick<FetchBody, 'provider' | 'method' | 'path'>,
+  p: GatewayProvider | undefined,
+  me: string | undefined,
+  body: Uint8Array,
+): PlanHelperChat {
+  if (request.provider.kind !== 'brain' || !p || !me || p.kind !== 'chatgpt' || p.runsOn?.deviceId !== me) {
+    throw new GatewayRefusal('not_found', 'That brain is not set up to run on this computer');
+  }
+  if (request.method !== 'POST' || request.path !== PLAN_CHAT_PATH) throw new GatewayRefusal('bad_request', 'That is not a request this brain takes');
+  if (!p.model) throw new GatewayRefusal('not_found', 'That brain has no model picked on this computer');
+  let j: unknown;
+  try {
+    j = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    throw badPlan();
+  }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) throw badPlan();
+  const { system, messages, tools, json } = j as Record<string, unknown>;
+  if ((system !== undefined && typeof system !== 'string') || !Array.isArray(messages) || (tools !== undefined && !Array.isArray(tools))) throw badPlan();
+  return {
+    brain: { kind: 'chatgpt', model: p.model },
+    system: typeof system === 'string' ? system : '',
+    messages,
+    ...(tools ? { tools } : {}),
+    ...(json === true ? { json: true } : {}),
+  };
+}
+
 export class ModelGateway {
   private perPeer = new Map<string, number>();
   private total = 0;
@@ -162,7 +222,8 @@ export class ModelGateway {
     const ctl = new AbortController();
     const stop = () => ctl.abort();
     out.signal.addEventListener('abort', stop);
-    const idleMs = this.src.idleMs ?? IDLE_MS;
+    // a generation may wait for a model that loads cold; a list answers quickly or not at all
+    const idleMs = request.method === 'POST' ? (this.src.generateIdleMs ?? GENERATE_IDLE_MS) : (this.src.idleMs ?? IDLE_MS);
     let idle: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
     const arm = () => {
@@ -175,25 +236,40 @@ export class ModelGateway {
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
       const p = await this.src.provider(request.provider.kind, request.provider.id);
-      const target = gatewayTarget(request, p, this.src.me());
+      const me = this.src.me();
+      let call: () => Promise<Response>;
+      /** what could not be reached, for the words of a failure */
+      let where: string;
+      if (request.path === PLAN_CHAT_PATH || p?.kind === 'chatgpt') {
+        const planChat = this.src.planChat;
+        if (!planChat) throw new GatewayRefusal('not_allowed', 'This device does not run ChatGPT plan brains for your other devices');
+        const chat = planTarget(request, p, me, body);
+        call = () => planChat(chat, ctl.signal);
+        where = 'the Host-Caster helper on this computer';
+      } else {
+        const target = gatewayTarget(request, p, me);
+        call = () =>
+          this.src.fetch(target.url, {
+            method: target.method,
+            headers: target.headers,
+            body: target.method === 'POST' ? (body as Uint8Array<ArrayBuffer>) : undefined,
+            signal: ctl.signal,
+          });
+        where = new URL(target.url).host;
+      }
       if (out.signal.aborted) return;
       arm();
       let res: Response;
       try {
-        res = await this.src.fetch(target.url, {
-          method: target.method,
-          headers: target.headers,
-          body: target.method === 'POST' ? (body as Uint8Array<ArrayBuffer>) : undefined,
-          signal: ctl.signal,
-        });
+        res = await call();
       } catch {
         if (out.signal.aborted) return;
         if (timedOut) throw new GatewayRefusal('timeout', 'The model did not answer in time');
-        throw new GatewayRefusal('upstream_failed', `This device could not reach ${new URL(target.url).host}`);
+        throw new GatewayRefusal('upstream_failed', `This device could not reach ${where}`);
       }
       if (res.headers.get(PROXY_ERROR_HEADER)) {
         const j = (await res.json().catch(() => undefined)) as { error?: { message?: string } } | undefined;
-        throw new GatewayRefusal('upstream_failed', j?.error?.message ?? `This device could not reach ${new URL(target.url).host}`);
+        throw new GatewayRefusal('upstream_failed', j?.error?.message ?? `This device could not reach ${where}`);
       }
       const headers: Record<string, string> = {};
       for (const k of ANSWER_HEADERS) {

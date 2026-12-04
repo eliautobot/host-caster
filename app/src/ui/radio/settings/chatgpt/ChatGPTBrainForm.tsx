@@ -198,3 +198,19 @@ export function ChatGPTBrainForm({ cg, draft, set }: { cg: ChatGPTState; draft: 
     </div>
   );
 }
+
+/**
+ * A ChatGPT plan brain placed on another computer: the Host-Caster desktop app there runs it with the ChatGPT sign-in
+ * on that computer, and picks its model; this device only names it and uses it through that computer.
+ */
+export function ChatGPTOnComputer({ draft, set, computer }: { draft: BrainDraft; set: (patch: Partial<BrainDraft>) => void; computer: string }) {
+  return (
+    <div className="aw-cgpt" data-plan-on="other">
+      <StatusLine tone="muted">
+        {`Your ChatGPT plan runs in the Host-Caster desktop app on ${computer}, with the ChatGPT sign-in there. This device uses it through ${computer} while Host-Caster is open there.`}
+      </StatusLine>
+      <TextField label="Name" value={draft.name} onChange={(name) => set({ name })} />
+      <TextField label="Model" value={draft.model} readOnly onChange={() => undefined} hint={`Picked in the desktop app on ${computer}`} />
+    </div>
+  );
+}

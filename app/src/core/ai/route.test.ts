@@ -3,7 +3,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Brain } from '../types';
 import { openaiChat } from './openai';
-import { decideRoute, LAN_FRESH_MS, linkPath, linkRequest, resetRouteMemory, routed, RouteError, setModelLinks, type LinkRequest, type ModelLinks } from './route';
+import { ApiError } from '../api/client';
+import { decideRoute, LAN_FRESH_MS, linkPath, linkRequest, PLAN_CHAT_PATH, planChatThroughDevice, planRoute, resetRouteMemory, routed, RouteError, setModelLinks, type LinkRequest, type ModelLinks } from './route';
 import { clearModelStatuses, modelStatus } from './status';
 
 const brain = (patch: Partial<Brain> = {}): Brain => ({
@@ -39,6 +40,25 @@ describe('decideRoute', () => {
   });
   it('this device not on Your devices: only direct can work', () => {
     expect(decideRoute('brain', brain(), { now })).toEqual({ kind: 'not-connected', deviceId: 'pc' });
+  });
+});
+
+describe('planRoute (ChatGPT plan brains)', () => {
+  const plan = (runsOn?: { deviceId: string } | null) => ({ kind: 'chatgpt', baseUrl: undefined, runsOn });
+  it('placed on another computer: through the desktop app there, from a phone, a browser or another desktop app', () => {
+    expect(planRoute(plan({ deviceId: 'pc' }), { me: 'phone', desktop: false, serverPlan: false })).toBe('device');
+    expect(planRoute(plan({ deviceId: 'pc' }), { me: 'phone', desktop: false, serverPlan: true })).toBe('device');
+    expect(planRoute(plan({ deviceId: 'pc' }), { me: 'laptop', desktop: true, serverPlan: false })).toBe('device');
+  });
+  it('on this computer, or not placed in a desktop app: its own helper', () => {
+    expect(planRoute(plan({ deviceId: 'pc' }), { me: 'pc', desktop: true, serverPlan: false })).toBe('helper');
+    expect(planRoute(plan(), { me: 'pc', desktop: true, serverPlan: true })).toBe('helper');
+  });
+  it('not placed on a phone: the server as before; placed, off Your devices: the server when it runs them', () => {
+    expect(planRoute(plan(), { me: 'phone', desktop: false, serverPlan: true })).toBe('server');
+    expect(planRoute(plan(null), { me: 'phone', desktop: false, serverPlan: false })).toBe('server');
+    expect(planRoute(plan({ deviceId: 'pc' }), { desktop: false, serverPlan: true })).toBe('server');
+    expect(planRoute(plan({ deviceId: 'pc' }), { desktop: false, serverPlan: false })).toBe('device');
   });
 });
 
@@ -107,6 +127,101 @@ describe('routed calls', () => {
     expect((err as Error).message).toBe('Studio PC is offline. Open Host-Caster there to use the Ollama brain.');
     expect(modelStatus('brain', 'b1')).toMatchObject({ route: 'via-device', state: 'device-offline', deviceName: 'Studio PC' });
     expect(seen).toHaveLength(0);
+  });
+
+  it('PC looks offline (stale presence, hub reconnecting): wakes the hub, waits for presence, then routes', async () => {
+    online = false;
+    const waits: string[] = [];
+    setModelLinks({
+      ...fake,
+      waitOnline: async (id) => {
+        waits.push(id);
+        online = true;
+        return true;
+      },
+    });
+    answer = async () => new Response(JSON.stringify({ choices: [{ message: { content: 'back' } }] }), { status: 200 });
+    expect(await openaiChat(brain(), { system: 's', messages: [], maxTokens: 5 }, routed('brain', brain(), {}))).toBe('back');
+    expect(waits).toEqual(['pc']);
+    expect(seen).toHaveLength(1);
+    // still offline after the wait: the RouteError, no second wait (waiting again tells nothing new)
+    online = false;
+    waits.length = 0;
+    setModelLinks({ ...fake, waitOnline: async (id) => (waits.push(id), false) });
+    await expect(openaiChat(brain(), { system: 's', messages: [], maxTokens: 5 }, routed('brain', brain(), {}))).rejects.toThrow('Studio PC is offline.');
+    expect(waits).toEqual(['pc']);
+    expect(seen).toHaveLength(1);
+  });
+
+  it('a link failure wakes the hub and tries once more before the RouteError (refusals are not tried again)', async () => {
+    let wakes = 0;
+    setModelLinks({ ...fake, wake: () => wakes++, waitOnline: async () => true });
+    let fails = 1;
+    answer = async () => {
+      if (fails-- > 0) throw Object.assign(new Error('link lost'), { code: 'unreachable' });
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'second time' } }] }), { status: 200 });
+    };
+    expect(await openaiChat(brain(), { system: 's', messages: [], maxTokens: 5 }, routed('brain', brain(), {}))).toBe('second time');
+    expect([wakes, seen.length]).toEqual([1, 2]);
+    expect(modelStatus('brain', 'b1')).toMatchObject({ state: 'ok', route: 'via-device' });
+    // fails twice: one RouteError (the caller falls back)
+    seen = [];
+    fails = 2;
+    const err = await openaiChat(brain(), { system: 's', messages: [], maxTokens: 5 }, routed('brain', brain(), {})).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RouteError);
+    expect([wakes, seen.length]).toEqual([2, 2]);
+    // the PC refused: no second try
+    seen = [];
+    answer = async () => {
+      throw Object.assign(new Error('x'), { code: 'not_allowed' });
+    };
+    await expect(openaiChat(brain(), { system: 's', messages: [], maxTokens: 5 }, routed('brain', brain(), {}))).rejects.toBeInstanceOf(RouteError);
+    expect([wakes, seen.length]).toEqual([2, 1]);
+    // the caller gave up: no second try
+    seen = [];
+    fails = 5;
+    answer = async () => {
+      ctl.abort();
+      throw Object.assign(new Error('link lost'), { code: 'unreachable' });
+    };
+    const ctl = new AbortController();
+    await expect(openaiChat(brain(), { system: 's', messages: [], maxTokens: 5 }, routed('brain', brain(), { signal: ctl.signal }))).rejects.toBeTruthy();
+    expect(seen).toHaveLength(1);
+  });
+
+  it('a ChatGPT plan brain placed on the PC: the chat goes to its desktop app (no model, no key; tools as they are)', async () => {
+    const plan = brain({ id: 'cg', name: 'ChatGPT', kind: 'chatgpt', preset: undefined, baseUrl: undefined, model: 'gpt-5', transport: 'server', runsOn: { deviceId: 'pc' } });
+    const tools = [{ name: 'lookup', description: 'Look it up', parameters: { type: 'object', properties: { q: { type: 'string' } } } }];
+    answer = async () => new Response(JSON.stringify({ text: '', toolCalls: [{ id: 'c1', name: 'lookup', args: { q: 'x' } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const r = await planChatThroughDevice<{ text: string; toolCalls: unknown[] }>(plan, { system: 's', messages: [{ role: 'user', content: 'hi' }], tools });
+    expect(r.toolCalls).toEqual([{ id: 'c1', name: 'lookup', args: { q: 'x' } }]);
+    expect(seen[0]!.deviceId).toBe('pc');
+    expect(seen[0]!.req).toMatchObject({ method: 'POST', path: PLAN_CHAT_PATH, headers: { 'content-type': 'application/json' } });
+    const sent = JSON.parse(new TextDecoder().decode(seen[0]!.req.body)) as Record<string, unknown>;
+    expect(sent).toEqual({ system: 's', messages: [{ role: 'user', content: 'hi' }], tools });
+    expect(modelStatus('brain', 'cg')).toMatchObject({ route: 'via-device', state: 'ok', deviceName: 'Studio PC' });
+    // the PC's helper answered with an error: its code and words (a usage limit, tools refused)
+    answer = async () => new Response(JSON.stringify({ error: { code: 'usage_limit', message: 'You reached your ChatGPT usage limit' } }), { status: 429 });
+    const err = await planChatThroughDevice(plan, { system: 's', messages: [] }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err).toMatchObject({ status: 429, code: 'usage_limit', message: 'You reached your ChatGPT usage limit' });
+    // ChatGPT plan brains turned off in the desktop app there: says which computer (the helper's words name a server)
+    answer = async () => new Response(JSON.stringify({ error: { code: 'chatgpt_off', message: 'ChatGPT plan brains are turned off on this Host-Caster server' } }), { status: 404 });
+    await expect(planChatThroughDevice(plan, { system: 's', messages: [] })).rejects.toThrow('ChatGPT plan brains are turned off in the Host-Caster desktop app on Studio PC (Settings, Desktop app, there).');
+    // a PC that does not run it for the others (an older app, or its switch off)
+    answer = async () => {
+      throw Object.assign(new Error('x'), { code: 'not_allowed' });
+    };
+    await expect(planChatThroughDevice(plan, { system: 's', messages: [] })).rejects.toThrow(/Studio PC does not run your ChatGPT plan for your other devices/);
+    // the PC is offline: says where the plan runs
+    online = false;
+    await expect(planChatThroughDevice(plan, { system: 's', messages: [] })).rejects.toThrow(
+      'Your ChatGPT plan runs in the Host-Caster desktop app on Studio PC, which is offline. Open Host-Caster there to use the ChatGPT brain.',
+    );
+    expect(modelStatus('brain', 'cg')).toMatchObject({ state: 'device-offline' });
+    // this device is not on Your devices
+    setModelLinks({ ...fake, me: () => undefined });
+    await expect(planChatThroughDevice(plan, { system: 's', messages: [] })).rejects.toThrow(/Connect this device in Settings, Your devices/);
   });
 
   it('the PC refuses or cannot reach the model: unreachable with the reason', async () => {

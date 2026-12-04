@@ -16,3 +16,20 @@ export function markFellBack(kind: ModelKind, id: string): void {
   const s = modelStatus(kind, id);
   if (s && !s.fellBack) recordModelStatus(kind, id, { ...s, fellBack: true });
 }
+
+/**
+ * The first reason stays first: the device's error, then why its backup did not stand in ("Windows PC is offline;
+ * Host-Caster AI is not on your plan"). The device's error object is kept (its class and code: the on-air notice's
+ * Fix link still opens that device's model).
+ */
+export function keepFirstReason<E>(err: E, why: string): E {
+  if (err instanceof Error && why && !err.message.includes(why)) err.message = `${err.message.replace(/[.\s]+$/, '')}; ${why}`;
+  return err;
+}
+
+/** The backup was tried and failed too: the device's reason first, then the backup's. A cancel stays a cancel. */
+export function backupFailed(err: unknown, backup: { name: string }, backupErr: unknown): unknown {
+  if (backupErr instanceof Error && backupErr.name === 'AbortError') return backupErr;
+  const why = backupErr instanceof Error ? backupErr.message : String(backupErr);
+  return keepFirstReason(err, `${backup.name} did not answer either (${why.replace(/[.\s]+$/, '')})`);
+}

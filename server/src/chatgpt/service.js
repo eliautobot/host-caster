@@ -275,10 +275,12 @@ export function createChatGPT(app, deps = {}) {
   }
 
   /**
-   * One break / test line on the user's plan. `force` skips the usage-limit pause (the Test button).
+   * One break / test line on the user's plan. `force` skips the usage-limit pause (the Test button). `signal`: the
+   * app's request (gone = the call to ChatGPT stops at once, no more tries).
    * @param {{ model: string, system: string, messages: { role: string, content: string }[], json?: boolean, force?: boolean }} req
+   * @param {{ signal?: AbortSignal }} [opts]
    */
-  async function chat(userId, req) {
+  async function chat(userId, req, { signal } = {}) {
     need();
     const active = store.active(userId);
     if (active?.paused_until && active.paused_until > Date.now() && !req.force) throw chatgptError.limit();
@@ -296,8 +298,9 @@ export function createChatGPT(app, deps = {}) {
     try {
       return await withToken(userId, async (token) => {
         for (let i = 0; ; i++) {
+          if (signal?.aborted) throw new HttpError(499, 'client_gone', 'The request was cancelled');
           try {
-            return await streamResponse(cfg.apiBase, token, body);
+            return await streamResponse(cfg.apiBase, token, body, undefined, signal);
           } catch (err) {
             const param = String(err.param ?? '');
             if (err.code === 'chatgpt_unsupported' && i < 2 && body.reasoning && /reasoning/.test(param)) delete body.reasoning;
@@ -308,6 +311,7 @@ export function createChatGPT(app, deps = {}) {
         }
       });
     } catch (err) {
+      if (err?.code === 'client_gone') throw err;
       logFailure(err, 'response');
       const row = store.active(userId);
       if (row && err.code === 'chatgpt_limit') store.update(row, { paused_until: Date.now() + LIMIT_PAUSE_MS, last_error: err.code });

@@ -122,7 +122,12 @@ browser comes back to Host-Caster on this computer. Pick a model, Test, Save, an
 
 - The ChatGPT sign-in is kept **only on this computer**, locked with the system keychain (Keychain on macOS, Windows
   data protection, the Secret Service keyring on Linux; without a keyring Linux gets basic protection in a file only you
-  can read, and Settings says so). It never goes to Host-Caster's servers, and the web and phone apps cannot use it.
+  can read, and Settings says so). It never goes to Host-Caster's servers or to your other devices.
+- **Your phone, tablet and other devices** use the brain through this computer while Host-Caster is open here: the
+  brain's **Runs on** names this computer (set when you add it here, or the first time it answers here; change it in the
+  brain's sheet). Their hosts' chats go to this computer over Your devices, end-to-end encrypted, and only the chat
+  (with this computer's model for that brain) goes to ChatGPT; "Let my other devices use the models on this computer"
+  (Settings, Your devices) turns it off. When this computer is offline they say so and use the brain's fallback.
 - Usage counts against your ChatGPT plan's limits; Host-Caster does not charge for it.
 
 **Why it is off by default.** OpenAI's Sign in with ChatGPT lets open-source apps that run locally use a person's

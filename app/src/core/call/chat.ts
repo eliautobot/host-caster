@@ -2,11 +2,11 @@
 // in text with the same powers as a call (lookups, memory, Your list, actions with a Yes/No card, song requests).
 // The thread lasts for this listening session (kept on the device for 12 hours) and the listener's words go in the
 // journal like a call-in. Off by default: "Hosts may mention our chat on air" lets the next break bring it up.
-import { getSettings, getStation, kvGet, kvSet } from '../db';
+import { getBrain, getHost, getSettings, getStation, kvGet, kvSet } from '../db';
 import { radio } from '../radio';
 import { summarize } from '../context/context';
 import { createEmitter } from '../util/emitter';
-import { hostsBrain, type HostsBrain } from './brain';
+import { hostsBrain, wakeHostsBrain, type HostsBrain } from './brain';
 import { focusTurnLine } from '../radio/focusLines';
 import { onFocusOffer } from '../radio/focusStore';
 import { answerFocusOffer } from '../radio/focusTake';
@@ -38,6 +38,10 @@ export interface ChatState {
   busy: boolean;
   /** a lookup is running for the answer being written */
   lookingUp: boolean;
+  /** "Waking up gemma-4-26b on Windows PC…": the hosts' model is loading for the answer being written */
+  waking?: string;
+  /** the hosts' brain is thinking about the answer (since this time; a thinking model), until the reply arrives */
+  thinkingSince?: number;
   /** the next breaks may bring up the chat */
   onAir: boolean;
   /** first host message after a send: ms from send to its first words (measured) */
@@ -48,6 +52,15 @@ import { CHAT_KEY as KEY, CHAT_ON_AIR_KEY as ON_AIR_KEY } from './onair';
 const KEEP_MS = 12 * 3600_000;
 const MAX_KEEP = 80;
 const BRAIN_TTL_MS = 10 * 60_000;
+
+/** What the station's hosts and their brains are right now (their records' update times): a change means a new brain. */
+async function brainSignature(stationId: string): Promise<string> {
+  const station = await getStation(stationId);
+  if (!station) return '';
+  const hosts = await Promise.all(station.hostIds.map((h) => getHost(h)));
+  const brains = await Promise.all([...new Set(hosts.map((h) => h?.brainId).filter((x): x is string => Boolean(x)))].map((b) => getBrain(b)));
+  return [station.updatedAt, ...hosts.map((h) => `${h?.id}:${h?.updatedAt}:${h?.brainId ?? ''}`), ...brains.map((x) => `${x?.id}:${x?.updatedAt}`)].join('|');
+}
 /** the reply appears in pieces this far apart (a few words at a time) */
 const REVEAL_MS = 35;
 
@@ -55,7 +68,7 @@ class HostChat {
   private emitter = createEmitter<{ state: ChatState }>();
   private _state: ChatState = { messages: [], unread: 0, open: false, busy: false, lookingUp: false, onAir: false };
   private seq = 0;
-  private brain?: { station: string; at: number; p: Promise<HostsBrain> };
+  private brain?: { station: string; sig: string; at: number; p: Promise<HostsBrain> };
   private loaded?: Promise<void>;
   private controller?: AbortController;
 
@@ -96,7 +109,21 @@ class HostChat {
 
   setOpen(open: boolean): void {
     this.set({ open, ...(open ? { unread: 0 } : {}) });
-    if (open) void this.load();
+    if (open) {
+      void this.load();
+      // a local model takes a while to load: it starts waking while the listener types
+      void this.wake().catch(() => undefined);
+    }
+  }
+
+  /** Wakes the hosts' model when it is local (the hosts built for the last message, else just the station's brain). */
+  private async wake(): Promise<void> {
+    const id = radio.state.stationId ?? (await getSettings()).activeStationId;
+    if (!id) return;
+    const b = this.brain;
+    if (b && b.station === id && Date.now() - b.at < BRAIN_TTL_MS) return (await b.p).warm();
+    const station = await getStation(id);
+    if (station) await wakeHostsBrain(station);
   }
 
   async setOnAir(on: boolean): Promise<void> {
@@ -106,7 +133,7 @@ class HostChat {
 
   clear(): void {
     this.controller?.abort();
-    this.set({ messages: [], unread: 0, busy: false, lookingUp: false });
+    this.set({ messages: [], unread: 0, busy: false, lookingUp: false, waking: undefined, thinkingSince: undefined });
     this.save();
   }
 
@@ -114,13 +141,16 @@ class HostChat {
     const id = radio.state.stationId ?? (await getSettings()).activeStationId;
     if (!id) throw new Error('Pick a station first, then message its hosts.');
     const b = this.brain;
-    if (b && b.station === id && Date.now() - b.at < BRAIN_TTL_MS) return b.p;
+    // a host, the station's line-up or a host's brain changed (on this device or synced from another): the next
+    // message already goes to the new brain, not the one kept from before
+    const sig = await brainSignature(id);
+    if (b && b.station === id && b.sig === sig && Date.now() - b.at < BRAIN_TTL_MS) return b.p;
     const p = (async () => {
       const station = await getStation(id);
       if (!station) throw new Error('Pick a station first, then message its hosts.');
       return hostsBrain(station, 'text', { requestSong: (said) => radio.requestSong(said), nowPlaying: () => summarize(radio.nowPlaying), music: radio.musicHooks() });
     })();
-    this.brain = { station: id, at: Date.now(), p };
+    this.brain = { station: id, sig, at: Date.now(), p };
     p.catch(() => {
       if (this.brain?.p === p) this.brain = undefined;
     });
@@ -151,13 +181,18 @@ class HostChat {
     while (this._state.busy) await new Promise((r) => setTimeout(r, 150));
     const typing = this.add({ who: 'host', text: '', pending: true });
     const controller = (this.controller = new AbortController());
-    this.set({ busy: true, lookingUp: false });
+    this.set({ busy: true, lookingUp: false, waking: undefined, thinkingSince: undefined });
     try {
       const hosts = await this.hosts();
       this.patch(typing.id, { hostId: hosts.lead.id });
-      const reply = await hosts.reply(said, history, { signal: controller.signal, onLookup: () => this.set({ lookingUp: true }) });
+      const reply = await hosts.reply(said, history, {
+        signal: controller.signal,
+        onLookup: () => this.set({ lookingUp: true }),
+        onWaking: (text) => this.set({ waking: text }),
+        onThinking: (since) => this.set({ thinkingSince: since }),
+      });
       if (controller.signal.aborted) return;
-      this.set({ lastReplyMs: Date.now() - t0, lookingUp: false });
+      this.set({ lastReplyMs: Date.now() - t0, lookingUp: false, waking: undefined, thinkingSince: undefined });
       const lines = reply.lines.length ? reply.lines : [{ hostId: hosts.lead.id, text: 'Sorry, I lost my train of thought there. Can you say that again?' }];
       for (const [i, l] of lines.entries()) {
         const msg = i === 0 ? typing : this.add({ who: 'host', hostId: l.hostId, text: '', pending: true });
@@ -171,7 +206,7 @@ class HostChat {
       if (controller.signal.aborted) return;
       this.patch(typing.id, { pending: false, text: "Sorry, I can't answer right now.", notice: err instanceof Error ? err.message : String(err) });
     } finally {
-      if (this.controller === controller) this.set({ busy: false, lookingUp: false });
+      if (this.controller === controller) this.set({ busy: false, lookingUp: false, waking: undefined, thinkingSince: undefined });
       this.save();
     }
   }

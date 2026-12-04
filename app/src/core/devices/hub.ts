@@ -1,8 +1,13 @@
 // Your devices: the hub socket (presence, "the list changed", sealed signals, relay frames). One per device:
 // POST /api/devices/socket for a one-time ticket, then a WebSocket to the server (same origin on the web, api.baseUrl
 // in the apps). Reconnects 1 s .. 30 s with jitter, at once when the network or the app comes back. A newer socket of
-// this device (another tab) closes this one with 4000: this one waits until its app is shown again, so two tabs never
-// take the socket from each other in a loop. This device's id is its own (deps.me()), never the one the server's hello
+// this device closes this one with 4000: in a browser that is another tab, and this one waits until its page is shown
+// again (or, while it is shown, asks for the socket back after PARK_MIN_MS .. PARK_MAX_MS), so two tabs never take the
+// socket from each other in a quick loop; the desktop and phone apps have one window, so they connect again after a
+// short wait (longer each time in a row). A refused ticket (signed out, no device for this session, a proxy in the
+// way) is tried again after REFUSED_MIN_MS .. REFUSED_MAX_MS and at once when the app wakes; the devices service stops
+// the hub when the refusal is for good (signed out, removed). Every wait of that kind says why in the log.
+// This device's id is its own (deps.me()), never the one the server's hello
 // names (a mismatch closes the socket and asks for a refresh). The server's clock (hello and pong carry `now`) dates
 // sealed signals, so two devices whose clocks differ still link. Contract: .work/device-share.md, "Hub".
 import { ApiError } from '../api/client';
@@ -22,6 +27,14 @@ const MAX_PAIR_CHARS = 4096;
 const MAX_BINARY_BYTES = 256 * 1024;
 /** close code of a socket replaced by a newer one of the same device */
 export const CLOSE_REPLACED = 4000;
+/** a refused ticket is asked for again after this long, doubling up to REFUSED_MAX_MS (and at once on wake) */
+export const REFUSED_MIN_MS = 30_000;
+export const REFUSED_MAX_MS = 5 * 60_000;
+/** a browser tab whose socket another tab took asks for it back after this long while it is shown, doubling */
+export const PARK_MIN_MS = 60_000;
+export const PARK_MAX_MS = 10 * 60_000;
+/** a socket that stayed open this long was not in a replace loop: the waits after a replace start over */
+const REPLACED_STABLE_MS = 5 * 60_000;
 
 /** The WebSocket parts the hub uses (tests pass a fake). */
 export interface HubSocket {
@@ -50,8 +63,20 @@ export interface HubDeps {
   onMismatch?(serverMe: string): void;
   /** calls cb when the network or the app comes back; returns the unsubscribe */
   onWake?(cb: () => void): () => void;
-  /** the ticket says this device cannot connect (removed, signed out): the hub stops */
+  /**
+   * the ticket was refused (signed out, no device for this session, removed, or a proxy in the way): the hub asks again
+   * later (REFUSED_MIN_MS, doubling) and on wake; the caller checks and stops it when the refusal is for good
+   */
   onRefused?(err: ApiError): void;
+  /**
+   * this app has one window (the desktop and phone apps): a newer socket of this device is never another tab, so a
+   * replaced socket connects again after a short wait instead of waiting to be shown again
+   */
+  singleWindow?(): boolean;
+  /** the page is shown right now (a parked browser tab asks for the socket back only while shown); default: shown */
+  visible?(): boolean;
+  /** one line for the app's log about why the hub is not connected (default: the console) */
+  log?(line: string): void;
   random?(): number;
   now?(): number;
 }
@@ -59,10 +84,16 @@ export interface HubDeps {
 const OPEN = 1;
 
 /** Reconnect delay after `attempt` failures in a row: 1 s, 2 s, 4 s ... 30 s, each +-20 % (never under 1 s). */
-export function backoffMs(attempt: number, random = Math.random()): number {
-  const base = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** Math.max(0, attempt));
-  return Math.round(Math.min(RECONNECT_MAX_MS, Math.max(RECONNECT_MIN_MS, base * (0.8 + 0.4 * random))));
+export function backoffMs(attempt: number, random = Math.random(), min = RECONNECT_MIN_MS, max = RECONNECT_MAX_MS): number {
+  const base = Math.min(max, min * 2 ** Math.max(0, attempt));
+  return Math.round(Math.min(max, Math.max(min, base * (0.8 + 0.4 * random))));
 }
+
+/** the ticket answers that mean "not for this device right now" (signed out, no device bound, removed, no hub here) */
+const isRefusal = (err: unknown): err is ApiError =>
+  err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404 || (err.status === 409 && err.code === 'no_device'));
+
+const seconds = (ms: number) => `${Math.round(ms / 1000)} s`;
 
 /** wss://host/api/devices/socket?ticket=... from the API base ('' = this page's origin) */
 export function socketUrl(baseUrl: string, path: string, ticket: string): string {
@@ -100,8 +131,16 @@ export class Hub implements DeviceHub {
   private pingTimer?: ReturnType<typeof setInterval>;
   private pongTimer?: ReturnType<typeof setTimeout>;
   private offWake?: () => void;
-  /** closed by a newer socket of this device: wait for the app to be shown again */
+  /** a browser tab closed by a newer socket of this device: waits until shown again (or parkTimer, while shown) */
   private parked = false;
+  private parkTimer?: ReturnType<typeof setTimeout>;
+  /** sockets replaced by a newer one in a row (the waits after a replace grow with it) */
+  private replaced = 0;
+  /** when the socket said hello (how long it stayed decides whether a replace starts the waits over) */
+  private connectedAt?: number;
+  /** the last ticket refusal while the hub waits to ask again; refusals in a row */
+  private refusal?: ApiError;
+  private refusals = 0;
   private onlineSet = new Set<string>();
   private nonces = new NonceCache();
   private opened = new Map<string, Promise<OpenedSignal | undefined>>();
@@ -144,6 +183,14 @@ export class Hub implements DeviceHub {
   get running(): boolean {
     return !this.stopped;
   }
+  /** the last ticket was refused: the hub asks again later (or on wake) */
+  get refused(): boolean {
+    return Boolean(this.refusal);
+  }
+  /** a browser tab that gave the socket to another tab of this device */
+  get isParked(): boolean {
+    return this.parked;
+  }
 
   online(deviceId: string): boolean {
     return this._connected && this.onlineSet.has(deviceId);
@@ -159,6 +206,9 @@ export class Hub implements DeviceHub {
     this.stopped = false;
     this.parked = false;
     this.attempt = 0;
+    this.replaced = 0;
+    this.refusal = undefined;
+    this.refusals = 0;
     this.offWake = this.deps.onWake?.(() => this.wake());
     void this.connect();
   }
@@ -169,6 +219,10 @@ export class Hub implements DeviceHub {
     this.offWake?.();
     this.offWake = undefined;
     clearTimeout(this.timer);
+    this.timer = undefined;
+    clearTimeout(this.parkTimer);
+    this.parkTimer = undefined;
+    this.refusal = undefined;
     const ws = this.ws;
     this.detach();
     if (ws) {
@@ -180,10 +234,13 @@ export class Hub implements DeviceHub {
     }
   }
 
-  /** The network or the app came back: connect now, or check the open socket still answers. */
+  /**
+   * The network or the app came back, or a request needs the hub now: connect now (also after a refused ticket, or
+   * parked in a tab), or check the open socket still answers.
+   */
   wake(): void {
     if (this.stopped) return;
-    this.parked = false;
+    this.unpark();
     if (this._connected) return this.ping(5000);
     if (this.connecting || (this.ws && !this._connected)) return;
     clearTimeout(this.timer);
@@ -272,6 +329,22 @@ export class Hub implements DeviceHub {
     return Boolean(this.ws && this._connected && this.ws.readyState === OPEN);
   }
 
+  /** a line for the log: why the hub is not connected */
+  private note(line: string): void {
+    try {
+      if (this.deps.log) this.deps.log(line);
+      else console.warn(`[hostcaster] devices: ${line}`);
+    } catch {
+      // logging never stops the hub
+    }
+  }
+
+  private unpark(): void {
+    this.parked = false;
+    clearTimeout(this.parkTimer);
+    this.parkTimer = undefined;
+  }
+
   private async connect(): Promise<void> {
     if (this.stopped || this.connecting || this.parked) return;
     this.connecting = true;
@@ -281,12 +354,7 @@ export class Hub implements DeviceHub {
     } catch (err) {
       this.connecting = false;
       if (this.stopped) return;
-      // no device for this session (removed, or a request that expired) or signed out: no point in trying again
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403 || (err.status === 409 && err.code === 'no_device') || err.status === 404)) {
-        this.stop();
-        this.deps.onRefused?.(err);
-        return;
-      }
+      if (isRefusal(err)) return this.ticketRefused(err);
       this.retry();
       return;
     }
@@ -318,14 +386,34 @@ export class Hub implements DeviceHub {
     }, HELLO_TIMEOUT_MS);
   }
 
+  private random(): number {
+    return this.deps.random?.() ?? Math.random();
+  }
+
   private retry(): void {
+    this.retryIn(backoffMs(this.attempt++, this.random()));
+  }
+
+  private retryIn(wait: number): void {
     if (this.stopped || this.parked) return;
     clearTimeout(this.timer);
-    const wait = backoffMs(this.attempt++, this.deps.random?.() ?? Math.random());
     this.timer = setTimeout(() => {
       this.timer = undefined;
       void this.connect();
     }, wait);
+  }
+
+  /**
+   * The server refused the ticket. Signed out, removed or no device for this session: the devices service hears it
+   * (onRefused), takes the device back or stops the hub. Until then (and when it was a proxy or a server restarting)
+   * the hub asks again later, never stopping by itself: an app that stays open must not stay off Your devices.
+   */
+  private ticketRefused(err: ApiError): void {
+    this.refusal = err;
+    const wait = backoffMs(this.refusals++, this.random(), REFUSED_MIN_MS, REFUSED_MAX_MS);
+    this.note(`hub: the server refused the socket ticket (${err.status} ${err.code}); trying again in ${seconds(wait)} or when the app wakes`);
+    this.deps.onRefused?.(err);
+    this.retryIn(wait);
   }
 
   /** Forgets the socket (and its timers) without waiting for a close handshake that may never come. */
@@ -366,14 +454,40 @@ export class Hub implements DeviceHub {
     this.ws = undefined;
     this._connected = false;
     this.onlineSet.clear();
+    const since = this.connectedAt;
+    this.connectedAt = undefined;
     if (was) this.emitter.emit('close', { code, reason });
     if (this.stopped) return;
-    if (code === CLOSE_REPLACED) {
-      // another tab or window of this device took the socket: wait until this one is shown again
-      this.parked = true;
+    if (code === CLOSE_REPLACED) return this.replacedBy(since);
+    this.retry();
+  }
+
+  /** A newer socket of this device took this one's place (`since`: when this one said hello). */
+  private replacedBy(since: number | undefined): void {
+    if (since !== undefined && this.localNow() - since >= REPLACED_STABLE_MS) this.replaced = 0;
+    const n = this.replaced++;
+    if (this.deps.singleWindow?.()) {
+      // one window: the newer socket was this app's own (one the server still held, a start that overlapped), so the
+      // app would otherwise stay off Your devices while it is open; connect again, waiting longer each time in a row
+      const wait = backoffMs(n + 1, this.random());
+      this.note(`hub: the socket was replaced by a newer one of this device; connecting again in ${seconds(wait)}`);
+      this.retryIn(wait);
       return;
     }
-    this.retry();
+    // a browser: another tab of this device took the socket. This one waits until it is shown again, and while it is
+    // shown asks for the socket back after a while (the other tab may be gone), waiting longer each time in a row
+    this.parked = true;
+    const wait = backoffMs(n, this.random(), PARK_MIN_MS, PARK_MAX_MS);
+    this.note(`hub: another tab of this device took the socket; this one waits until it is shown again (or ${seconds(wait)} while shown)`);
+    clearTimeout(this.parkTimer);
+    this.parkTimer = setTimeout(() => {
+      this.parkTimer = undefined;
+      if (this.stopped || !this.parked || this.deps.visible?.() === false) return;
+      this.note('hub: taking the socket back after a while (this page is shown)');
+      this.unpark();
+      this.attempt = 0;
+      void this.connect();
+    }, wait);
   }
 
   private ping(timeoutMs = PONG_TIMEOUT_MS): void {
@@ -413,7 +527,10 @@ export class Hub implements DeviceHub {
         }
         this.takeServerTime(msg.now);
         this._connected = true;
+        this.connectedAt = this.localNow();
         this.attempt = 0;
+        this.refusal = undefined;
+        this.refusals = 0;
         this.onlineSet = new Set(Array.isArray(msg.online) ? (msg.online as string[]) : []);
         clearInterval(this.pingTimer);
         this.pingTimer = setInterval(() => this.ping(), PING_EVERY_MS);

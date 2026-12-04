@@ -8,20 +8,39 @@ import { headers as anthropicHeaders, base as anthropicBase } from '../ai/anthro
 import { isFallback } from '../ai/brains';
 import { NoModelError } from '../ai/generate';
 import { mergeSignal, postJson, ProviderError, joinUrl, type FetchOpts } from '../ai/http';
-import { routed, routesItself } from '../ai/route';
-import { fallbackBrain } from '../ai/generate';
-import { markFellBack } from '../ai/fallback';
-import { headers as openaiHeaders, isOllama, stripThinking } from '../ai/openai';
+import { placePlanHere, planChatThroughDevice, planRouteHere, routed, routesItself } from '../ai/route';
+import { backupFor } from '../ai/generate';
+import { backupFailed, keepFirstReason, markFellBack } from '../ai/fallback';
+import { noteAnswered } from '../ai/warmth';
+import { postRefused, stripThinking } from '../ai/openai';
+import { mayThink, noteThinker, ranOutThinking, roomierBudget, showsThinking, tokenBudget } from '../ai/thinking';
 import { isDesktop } from '../native/desktop';
 import type { AgentMessage, Brain, ToolCall, ToolSpec } from '../types';
+import { toolMode } from './mode';
 
-/** The server took the model but not this many tools: the turn is asked the JSON way, the brain's mode is kept. */
+/**
+ * The server took the model but not this many tools (or not this much of them): the turn is asked the JSON way, the
+ * brain's mode is kept. `brain` = the brain that was asked (a backup when the device of the turn's brain is out of reach).
+ */
 export class TooManyToolsError extends Error {
   override name = 'TooManyToolsError';
+  constructor(
+    message: string,
+    public brain?: Brain,
+  ) {
+    super(message);
+  }
 }
 
+/** The model or its server does not take tools. `brain` = the brain that refused (a backup, or the turn's own). */
 export class ToolsUnsupportedError extends Error {
   override name = 'ToolsUnsupportedError';
+  constructor(
+    message: string,
+    public brain?: Brain,
+  ) {
+    super(message);
+  }
 }
 
 export interface StepRequest {
@@ -88,10 +107,12 @@ export function fromOpenAIToolCalls(message: OpenAIMessage | undefined): ToolCal
 async function openaiStep(brain: Brain, req: StepRequest, fo: FetchOpts): Promise<StepResult> {
   if (!brain.baseUrl) throw new ProviderError('This brain has no server address');
   const tokenKey = brain.preset === 'openai' ? 'max_completion_tokens' : 'max_tokens';
+  // a model that may think keeps thinking, with room for its thoughts on top of the reply's length (core/ai/thinking.ts)
+  const thinks = await mayThink(brain);
   const body: Record<string, unknown> = {
     model: brain.model,
     messages: [{ role: 'system', content: req.system }, ...toOpenAIMessages(req.messages)],
-    [tokenKey]: req.maxTokens,
+    [tokenKey]: tokenBudget(req.maxTokens, thinks),
     stream: false,
   };
   if (req.tools?.length) {
@@ -99,28 +120,26 @@ async function openaiStep(brain: Brain, req: StepRequest, fo: FetchOpts): Promis
     body.tool_choice = 'auto';
   }
   if (brain.temperature !== undefined) body.temperature = brain.temperature;
-  if (isOllama(brain)) body.reasoning_effort = 'none';
-  if (brain.preset === 'openrouter' || /^https:\/\/openrouter\.ai\//.test(brain.baseUrl)) body.reasoning = { enabled: false };
   const url = joinUrl(brain.baseUrl, 'chat/completions');
-  type Res = { choices?: { message?: OpenAIMessage; finish_reason?: string }[] };
-  let res: Res;
-  try {
-    res = await postJson<Res>(url, body, openaiHeaders(brain), fo);
-  } catch (err) {
-    if (err instanceof ProviderError && req.tools?.length && (err.status === 400 || err.status === 404 || err.status === 422 || err.status === 500) && TOOLS_REFUSED.test(err.message)) {
+  type Res = { choices?: { message?: OpenAIMessage; finish_reason?: string }[]; usage?: { completion_tokens_details?: { reasoning_tokens?: number } } };
+  const toolsRefused = (err: ProviderError) => {
+    if (req.tools?.length && (err.status === 400 || err.status === 404 || err.status === 422 || err.status === 500) && TOOLS_REFUSED.test(err.message)) {
       throw new ToolsUnsupportedError(err.message);
     }
-    if (err instanceof ProviderError && err.status === 400 && /temperature|reasoning/i.test(err.message)) {
-      delete body.temperature;
-      delete body.reasoning_effort;
-      delete body.reasoning;
-      res = await postJson<Res>(url, body, openaiHeaders(brain), fo);
-    } else throw err;
+  };
+  let res = await postRefused<Res>(brain, url, body, fo, toolsRefused);
+  if (showsThinking(res)) noteThinker(brain);
+  let message = res.choices?.[0]?.message;
+  const said = (m: OpenAIMessage | undefined) => stripThinking(typeof m?.content === 'string' ? m.content : '');
+  // a thinking model that spent the whole budget thinking (no words, no tool calls): once more with room
+  if (!(req.tools?.length && fromOpenAIToolCalls(message).length) && ranOutThinking(res, said(message))) {
+    noteThinker(brain);
+    body[tokenKey] = roomierBudget(req.maxTokens, Number(body[tokenKey]) || req.maxTokens);
+    res = await postRefused<Res>(brain, url, body, fo, toolsRefused);
+    message = res.choices?.[0]?.message;
   }
-  const message = res.choices?.[0]?.message;
   const toolCalls = req.tools?.length ? fromOpenAIToolCalls(message) : [];
-  const text = stripThinking(typeof message?.content === 'string' ? message.content : '');
-  return { text, toolCalls };
+  return { text: said(message), toolCalls };
 }
 
 // ---- Anthropic on the device --------------------------------------------------------------------------------------
@@ -171,23 +190,46 @@ async function anthropicStep(brain: Brain, req: StepRequest, fo: FetchOpts): Pro
 
 // ---- dispatch ------------------------------------------------------------------------------------------------------
 
-const viaHelper = (brain: Brain) => isDesktop && brain.kind === 'chatgpt';
+/** where a ChatGPT plan brain runs from here: this desktop app, the computer it is placed on, or the server (route.ts) */
+const planVia = (brain: Brain) => (brain.kind === 'chatgpt' ? planRouteHere(brain, isDesktop, api.config?.chatgptPlan !== false) : undefined);
+const viaHelper = (brain: Brain) => planVia(brain) === 'helper';
+const viaDevice = (brain: Brain) => planVia(brain) === 'device';
 const viaServer = (brain: Brain) => (brain.transport === 'server' && !routesItself('brain', brain)) || brain.kind === 'chatgpt' || brain.kind === 'hostcaster';
 
 /** A model reached through the server that the server says takes no tools. */
 const refused = (err: unknown) => err instanceof ApiError && err.code === 'tools_unsupported';
-/** An older server that takes fewer tools than this turn offers: this turn goes the JSON way (not remembered). */
-const tooMany = (err: unknown) => err instanceof ApiError && err.status === 400 && /tools must be a list of at most|tools are too large/i.test(err.message);
+/**
+ * The server takes fewer tools, or less of them, than this turn offers (tools_too_large; Host-Caster AI's size limit
+ * with the tools' schemas; an older server's words): this turn goes the JSON way (not remembered).
+ */
+const tooMany = (err: unknown) =>
+  err instanceof ApiError &&
+  (err.code === 'tools_too_large' ||
+    (err.status === 413 && err.code === 'included_prompt_too_long') ||
+    (err.status === 400 && /tools must be a list of at most|tools are too large|tool schema is too large/i.test(err.message)));
 
 export async function modelStep(brain: Brain, req: StepRequest, opts: FetchOpts = {}): Promise<StepResult> {
   try {
-    return await stepWith(brain, req, opts);
+    const r = await stepWith(brain, req, opts);
+    // a local model that answered is loaded (core/ai/warmth.ts)
+    noteAnswered(brain);
+    return r;
   } catch (err) {
-    // the device it runs on cannot be reached: its fallback brain takes the step
-    const fb = await fallbackBrain(brain, err);
-    if (!fb) throw err;
+    // the device it runs on cannot be reached: its backup takes the step when it can (core/ai/usable.ts)
+    const fb = await backupFor(brain, err);
+    if (!fb.brain) throw fb.skipped ? keepFirstReason(err, fb.skipped) : err;
     markFellBack('brain', brain.id);
-    return stepWith(fb, req, opts);
+    // a backup known to refuse tools is asked the JSON way at once (no request that is bound to fail)
+    if (req.tools?.length && (await toolMode(fb.brain)) === 'json') throw new ToolsUnsupportedError(`${fb.brain.name} takes no tools`, fb.brain);
+    try {
+      const r = await stepWith(fb.brain, req, opts);
+      noteAnswered(fb.brain);
+      return r;
+    } catch (err2) {
+      // the backup refused the tools: the loop asks the JSON way (and remembers that for the backup, not this brain)
+      if (err2 instanceof ToolsUnsupportedError || err2 instanceof TooManyToolsError) throw err2;
+      throw backupFailed(err, fb.brain, err2);
+    }
   }
 }
 
@@ -203,6 +245,12 @@ async function stepWith(brain: Brain, req: StepRequest, opts: FetchOpts): Promis
         { brain: { kind: brain.kind, model: brain.model }, system: req.system, messages: req.messages, tools: req.tools },
         { timeoutMs: fo.timeoutMs, signal: mergeSignal(fo) },
       );
+      void placePlanHere(brain.id);
+      return { text: r.text ?? '', toolCalls: r.toolCalls ?? [] };
+    }
+    // placed on another computer: the desktop app there runs it, tools as they are
+    if (viaDevice(brain)) {
+      const r = await planChatThroughDevice<{ text?: string; toolCalls?: ToolCall[] }>(brain, { system: req.system, messages: req.messages, tools: req.tools }, mergeSignal(fo));
       return { text: r.text ?? '', toolCalls: r.toolCalls ?? [] };
     }
     if (viaServer(brain)) {
@@ -218,8 +266,9 @@ async function stepWith(brain: Brain, req: StepRequest, opts: FetchOpts): Promis
     if (brain.kind === 'anthropic') return await anthropicStep(brain, req, ro);
     return await openaiStep(brain, req, ro);
   } catch (err) {
-    if (req.tools?.length && refused(err)) throw new ToolsUnsupportedError((err as Error).message);
-    if (req.tools?.length && tooMany(err)) throw new TooManyToolsError((err as Error).message);
+    if (req.tools?.length && refused(err)) throw new ToolsUnsupportedError((err as Error).message, brain);
+    if (req.tools?.length && tooMany(err)) throw new TooManyToolsError((err as Error).message, brain);
+    if (err instanceof ToolsUnsupportedError || err instanceof TooManyToolsError) err.brain ??= brain;
     throw err;
   }
 }

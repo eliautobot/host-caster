@@ -38,11 +38,12 @@ test('AI proxy: OpenAI-compatible chat with the key from secrets, JSON mode, max
   const retried = await call('POST', '/api/ai/chat', chat('new'));
   assert.equal(retried.statusCode, 200);
   const last = JSON.parse(fake.log.filter((r) => r.path === '/openai/v1/chat/completions').at(-1).body);
-  assert.equal(last.max_completion_tokens, 50);
+  // (no preset, a private address: a local server, whose model may think, so the allowance comes on top)
+  assert.equal(last.max_completion_tokens, 50 + 2048);
   assert.equal(last.max_tokens, undefined);
 });
 
-test('AI proxy: local servers get no JSON mode (Ollama loops on it), reasoning off, thinking stripped, loop retried', async (t) => {
+test('AI proxy: local servers get no JSON mode (Ollama loops on it), thinking left on and stripped, loop retried', async (t) => {
   const { call, fake } = await setup(t);
   const sentBody = () => JSON.parse(fake.log.filter((r) => r.path === '/openai/v1/chat/completions').at(-1).body);
   await call('PUT', '/api/secrets/brain:ol', { value: 'sk-good' });
@@ -50,7 +51,8 @@ test('AI proxy: local servers get no JSON mode (Ollama loops on it), reasoning o
   const res = await call('POST', '/api/ai/chat', { ...chat(undefined, { json: true }), brain: ollama });
   assert.equal(res.statusCode, 200, res.body);
   assert.equal(sentBody().response_format, undefined);
-  assert.equal(sentBody().reasoning_effort, 'none');
+  assert.equal(sentBody().reasoning_effort, undefined);
+  assert.equal(sentBody().max_tokens, 50 + 2048);
   assert.equal(sentBody().stream, false);
 
   const thinker = await call('POST', '/api/ai/chat', { ...chat(undefined), brain: { ...ollama, model: 'thinker' } });
@@ -61,6 +63,81 @@ test('AI proxy: local servers get no JSON mode (Ollama loops on it), reasoning o
   const loopy = await call('POST', '/api/ai/chat', { ...chat(undefined, { json: true }), brain: { id: 'lp', kind: 'openai', preset: 'openrouter', baseUrl: `${fake.base}/openai/v1`, model: 'loopy' } });
   assert.equal(loopy.statusCode, 200, loopy.body);
   assert.equal(sentBody().response_format, undefined);
+});
+
+test('AI proxy: thinking models keep thinking, with room for their thoughts on top of the reply', async (t) => {
+  const { call, fake } = await setup(t);
+  const sent = () => fake.log.filter((r) => r.path === '/openai/v1/chat/completions').map((r) => JSON.parse(r.body));
+  const budget = (b) => b.max_completion_tokens ?? b.max_tokens;
+  // a local server: any model may think, so the allowance comes with the first request, and nothing asks it not to
+  await call('PUT', '/api/secrets/brain:lm', { value: 'sk-good' });
+  const lm = { id: 'lm', kind: 'openai', preset: 'lmstudio', baseUrl: `${fake.base}/openai/v1`, model: 'deep-thinker' };
+  const first = await call('POST', '/api/ai/chat', { ...chat(undefined), brain: lm });
+  assert.equal(first.statusCode, 200, first.body);
+  assert.equal(first.json().text, 'Thought it through');
+  assert.deepEqual(sent().map((b) => [b.reasoning_effort, b.reasoning, budget(b)]), [[undefined, undefined, 50 + 2048]]);
+
+  // a cloud model whose name does not say it thinks, but does: the empty answer cut at the budget is asked again with
+  // room, and from then on it gets the reply's length plus the allowance in one request
+  await call('PUT', '/api/secrets/brain:my', { value: 'sk-good' });
+  const mystery = { id: 'my', kind: 'openai', preset: 'openrouter', baseUrl: `${fake.base}/openai/v1`, model: 'mystery-7b' };
+  const second = await call('POST', '/api/ai/chat', { ...chat(undefined), brain: mystery });
+  assert.equal(second.json().text, 'Thought it through');
+  assert.deepEqual(sent().slice(1).map((b) => [b.reasoning, budget(b)]), [[undefined, 50], [undefined, 50 + 2048]]);
+  await call('POST', '/api/ai/chat', { ...chat(undefined, { maxTokens: 80 }), brain: mystery });
+  assert.deepEqual(sent().slice(3).map(budget), [80 + 2048]);
+
+  // an OpenAI reasoning model reasons at its own default, with the allowance from the first request
+  await call('PUT', '/api/secrets/brain:g5', { value: 'sk-good' });
+  const g5 = { id: 'g5', kind: 'openai', preset: 'openai', baseUrl: `${fake.base}/openai/v1`, model: 'gpt-5-mini' };
+  assert.equal((await call('POST', '/api/ai/chat', { ...chat(undefined), brain: g5 })).statusCode, 200);
+  assert.equal(sent().at(-1).reasoning_effort, undefined);
+  assert.equal(budget(sent().at(-1)), 50 + 2048);
+
+  // a cloud model that does not think: the reply's length, no reasoning fields
+  await call('PUT', '/api/secrets/brain:or', { value: 'sk-good' });
+  await call('POST', '/api/ai/chat', { ...chat(undefined), brain: { id: 'or', kind: 'openai', preset: 'openrouter', baseUrl: `${fake.base}/openai/v1`, model: 'small' } });
+  assert.equal(sent().at(-1).reasoning, undefined);
+  assert.equal(budget(sent().at(-1)), 50);
+});
+
+test('AI proxy: too many or too large tools answer tools_too_large (the app asks the JSON way)', async (t) => {
+  const { call, fake } = await setup(t);
+  const before = fake.log.length;
+  const tool = (i, size = 10) => ({ name: `t${i}`, description: 'x', parameters: { type: 'object', properties: { q: { type: 'string', description: 'y'.repeat(size) } } } });
+  const many = await call('POST', '/api/ai/chat', chat('oa', { tools: Array.from({ length: 65 }, (_, i) => tool(i)) }));
+  assert.equal(many.statusCode, 400);
+  assert.equal(many.json().error.code, 'tools_too_large');
+  const big = await call('POST', '/api/ai/chat', chat('oa', { tools: [tool(1, 5000)] }));
+  assert.equal(big.json().error.code, 'tools_too_large');
+  const together = await call('POST', '/api/ai/chat', chat('oa', { tools: Array.from({ length: 40 }, (_, i) => tool(i, 1900)) }));
+  assert.equal(together.json().error.code, 'tools_too_large');
+  // not a list at all is a broken request, not a size
+  assert.equal((await call('POST', '/api/ai/chat', chat('oa', { tools: 'all' }))).json().error.code, 'invalid_request');
+  assert.equal(fake.log.length, before, 'no provider call');
+});
+
+test('AI proxy: when the app hangs up, the server stops the provider call and tries no more (real HTTP)', async (t) => {
+  const { app, fake, cookie, call } = await setup(t);
+  await call('PUT', '/api/secrets/brain:sl', { value: 'sk-good' });
+  const base = await app.listen({ port: 0, host: '127.0.0.1' });
+  fake.state.chatClosed = 0;
+  const sent = () => fake.log.filter((r) => r.path === '/openai/v1/chat/completions').length;
+  const before = sent();
+  const ctl = new AbortController();
+  const req = fetch(`${base}/api/ai/chat`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-hostcaster': '1' },
+    body: JSON.stringify({ ...chat(undefined), brain: { id: 'sl', kind: 'openai', preset: 'groq', baseUrl: `${fake.base}/openai/v1`, model: 'slow' } }),
+    signal: ctl.signal,
+  }).catch((e) => e);
+  await new Promise((r) => setTimeout(r, 200));
+  ctl.abort();
+  await req;
+  for (let i = 0; i < 40 && fake.state.chatClosed < 1; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(fake.state.chatClosed, 1, 'the provider call was dropped');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(sent() - before, 1, 'no other try');
 });
 
 test('AI proxy: upstream key errors are 400 upstream_auth (never 401), unknown brain 404', async (t) => {

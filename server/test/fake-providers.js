@@ -272,6 +272,25 @@ export async function startFakeProviders(t) {
       // a small local model that loops in JSON mode, and one that thinks out loud first
       if (b.model === 'loopy' && b.response_format) return json(res, 500, { error: { message: 'prediction aborted, token repeat limit reached' } });
       if (b.model === 'thinker') return json(res, 200, { model: b.model, choices: [{ message: { role: 'assistant', content: '<think>what to say</think>Hello there' } }] });
+      // a model that takes chatDelayMs (default 5 s) to answer; chatClosed = requests the server dropped before the answer
+      if (b.model === 'slow') {
+        res.once('close', () => {
+          if (!res.writableFinished) state.chatClosed = (state.chatClosed ?? 0) + 1;
+        });
+        await new Promise((r) => setTimeout(r, state.chatDelayMs ?? 5000));
+        if (res.destroyed) return;
+        return json(res, 200, { model: b.model, choices: [{ message: { role: 'assistant', content: 'Finally.' }, finish_reason: 'stop' }] });
+      }
+      // a model that thinks whatever it is told (its thoughts hidden, counted against max_tokens): 300 tokens of thinking
+      if (b.model === 'deep-thinker' || b.model === 'mystery-7b') {
+        const budget = Number(b.max_completion_tokens ?? b.max_tokens);
+        if (budget < 300) return json(res, 200, { model: b.model, choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'length' }], usage: { completion_tokens: budget } });
+        return json(res, 200, { model: b.model, choices: [{ message: { role: 'assistant', content: 'Thought it through' }, finish_reason: 'stop' }], usage: { completion_tokens: 320, completion_tokens_details: { reasoning_tokens: 300 } } });
+      }
+      // an OpenAI reasoning model that knows only 'minimal' and up (the app never asks for 'none': thinking stays on)
+      if (b.model === 'gpt-5-mini' && b.reasoning_effort === 'none') {
+        return json(res, 400, { error: { message: "Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'minimal', 'low', 'medium', and 'high'.", param: 'reasoning_effort' } });
+      }
       // tools: 'notools' is a model without them (Ollama's words); 'tooler' asks for the first tool once, then answers
       if (b.tools && b.model === 'notools') return json(res, 400, { error: { message: 'registry.ollama.ai/library/notools does not support tools' } });
       if (b.tools && b.model === 'tooler') {

@@ -134,6 +134,27 @@ describe('desktop local helper', () => {
     assert.equal(typeof answer.text, 'string');
     assert.ok(answer.text.length > 0);
 
+    // tools pass through (the hosts' lookups, also for a phone that uses the plan through this PC): a call first, then
+    // an answer that uses its result
+    const lookup = { name: 'lookup', description: 'Look something up', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } };
+    const asked = await post('/api/ai/chat', { brain: { kind: 'chatgpt', model: models.models[0].slug }, system: 'You are a radio host.', messages: [{ role: 'user', content: 'Look up q4' }], tools: [lookup] });
+    assert.equal(asked.status, 200);
+    const toolCall = (await asked.json()).toolCalls?.[0];
+    assert.equal(toolCall?.name, 'lookup');
+    assert.deepEqual(toolCall?.args, { query: 'q4' });
+    const told = await post('/api/ai/chat', {
+      brain: { kind: 'chatgpt', model: models.models[0].slug },
+      system: 'You are a radio host.',
+      messages: [
+        { role: 'user', content: 'Look up q4' },
+        { role: 'assistant', content: '', toolCalls: [toolCall] },
+        { role: 'tool', toolCallId: toolCall.id, name: 'lookup', content: 'sales up 4%' },
+      ],
+      tools: [lookup],
+    });
+    assert.equal(told.status, 200);
+    assert.match((await told.json()).text, /sales up 4%/);
+
     // the file holds the registration and a sealed token set, never a token in clear
     const file = readFileSync(join(dir, 'chatgpt.json'), 'utf8');
     for (const t of [...fake.access.keys(), ...fake.refreshes.keys()]) assert.equal(file.includes(t), false);

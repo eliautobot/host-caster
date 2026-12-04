@@ -18,6 +18,7 @@ class FakeHub implements DeviceHub {
   relayFail?: DeviceHubEvents['relay-failed']['reason'];
   sent: SignalPayload[] = [];
   relayed = 0;
+  wake?: () => void;
   private emitter = createEmitter<DeviceHubEvents>();
 
   constructor(
@@ -133,6 +134,8 @@ const respond: Responder = (r, out) => {
 const managers: LinkManager[] = [];
 interface WorldOptions {
   direct?: boolean;
+  /** how long a link waits for presence first (default here 50 ms; the app's is presence.ts PRESENCE_WAIT_MS) */
+  presenceWaitMs?: number;
   /** the serving device has no WebRTC (it refuses offers at once) */
   servingDirect?: boolean;
   /** the direct link opens this much later */
@@ -178,6 +181,7 @@ function world(opts: WorldOptions = {}) {
       idleMs: opts.idleMs,
       songIdleMs: opts.songIdleMs,
       approved: (d) => !removed[hub.me as 'player' | 'serving'].has(d),
+      presenceWaitMs: opts.presenceWaitMs ?? 50,
     });
   const player = mk(hp, false);
   const serving = mk(hs, true);
@@ -257,11 +261,42 @@ describe('LinkManager', () => {
     expect(w.hp.sent.some((p) => p.kind === 'relay-hello')).toBe(false);
   });
 
-  it('an offline device fails at once', async () => {
+  it('an offline device fails after a short wait for presence', async () => {
     const w = world();
     w.hs.connected = false;
     await expect(w.player.open('serving')).rejects.toBeInstanceOf(LinkError);
     await expect(w.player.open('serving')).rejects.toMatchObject({ code: 'offline' });
+  });
+
+  it('a device that presence says is offline, or a hub that is not connected, is woken and waited for before the link fails', async () => {
+    const w = world({ presenceWaitMs: 2000 });
+    let wakes = 0;
+    w.hp.wake = () => wakes++;
+    // this device's hub is down and the other device looks offline; both come back within the wait
+    w.hp.connected = false;
+    w.hs.connected = false;
+    const t0 = Date.now();
+    const opening = w.player.open('serving');
+    await wait(150);
+    w.hp.connected = true;
+    w.hp.emit('open', { me: 'player', online: ['player'] });
+    await wait(150);
+    w.hs.connected = true;
+    w.hp.emit('presence', { online: ['player', 'serving'] });
+    const link = await opening;
+    expect(link.closed).toBe(false);
+    expect(wakes).toBe(1);
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect((await readAll(w.player)).ok).toBe(true);
+    // still offline at the end of the wait: offline; a hub that never connects: no_hub
+    w.player.stop();
+    const v = world({ presenceWaitMs: 300 });
+    v.hs.connected = false;
+    const t1 = Date.now();
+    await expect(v.player.open('serving')).rejects.toMatchObject({ code: 'offline' });
+    expect(Date.now() - t1).toBeGreaterThanOrEqual(250);
+    v.hp.connected = false;
+    await expect(v.player.open('serving')).rejects.toMatchObject({ code: 'no_hub' });
   });
 
   it('forceRelay switches new links to the relay and back', async () => {

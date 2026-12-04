@@ -1,6 +1,6 @@
 // The DevicesApi state machine end to end against an in-memory server (testing/fakeServer.ts): each device has its
 // own database, session and hub socket.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
 import { HostCasterDB } from '../db/schema';
 import type { Track } from '../types';
@@ -683,23 +683,31 @@ describe('DevicesService', () => {
     expect(server.rows).toHaveLength(2);
   });
 
-  it('a refused socket ticket stops the hub only until stop/start (a sign-in again) or a new registration', async () => {
+  it('a refused socket ticket never stops the hub silently: it waits (and says why) and connects when the app wakes', async () => {
     const server = new FakeDevicesServer();
-    const a = device(server, 'u1');
+    let wake: (() => void) | undefined;
+    const a = device(server, 'u1', { onWake: (cb) => ((wake = cb), () => (wake = undefined)) });
     await a.svc.start();
     await a.svc.setup();
     await until(() => a.svc.state.connected, 'hub');
     let refuse = true;
-    server.fail = (req) => (refuse && req.path === '/api/devices/socket' ? new ApiError(401, 'not_signed_in', 'Sign in') : undefined);
-    server.sockets.get(a.svc.state.me!.id)!.serverClose(1006);
-    await until(() => !a.svc.hub.running, 'hub stopped');
-    await a.svc.refresh();
-    expect(a.svc.hub.running).toBe(false);
-    refuse = false;
-    // signed in again (the app stops and starts Your devices)
-    a.svc.stop();
-    await a.svc.start();
-    await until(() => a.svc.state.connected, 'hub again');
+    server.fail = (req) => (refuse && req.path === '/api/devices/socket' ? new ApiError(403, 'forbidden', 'Not allowed') : undefined);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      server.sockets.get(a.svc.state.me!.id)!.serverClose(1006);
+      await until(() => a.svc.hub.refused, 'hub refused');
+      expect(warn.mock.calls.some((c) => /refused the socket ticket \(403 forbidden\)/.test(String(c[0])))).toBe(true);
+      await a.svc.refresh();
+      // still running: it asks again later or when the app wakes
+      expect(a.svc.hub.running).toBe(true);
+      expect(a.svc.state.connected).toBe(false);
+      refuse = false;
+      wake!();
+      await until(() => a.svc.state.connected, 'hub again');
+      expect(a.svc.hub.refused).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('a session that ended by itself: the key, remote songs and covers go, the identity stays; signing in again takes the same key back, never another', async () => {

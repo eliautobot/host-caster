@@ -65,6 +65,12 @@ export interface DevicesDeps {
   socket?: SocketFactory;
   /** network or app came back */
   onWake?(cb: () => void): () => void;
+  /** the app has one window (desktop and phone apps): a replaced hub socket connects again (hub.ts) */
+  singleWindow?(): boolean;
+  /** the page is shown right now (hub.ts: a parked browser tab asks for the socket back only while shown) */
+  visible?(): boolean;
+  /** one line for the app's log (the hub says why it is not connected) */
+  log?(line: string): void;
   /** the server answers again after it did not */
   onReachable?(cb: () => void): () => void;
   now?(): number;
@@ -163,8 +169,8 @@ export class DevicesService implements DevicesApi {
   private pullTimer?: ReturnType<typeof setInterval>;
   private pendingTimer?: ReturnType<typeof setInterval>;
   private forced = false;
-  /** the device whose socket ticket the server refused (no restart loop until the row changes; cleared by stop,
-   * register and rebind) */
+  /** the device whose socket ticket the server refused (cleared by stop, register and rebind: a rebind after a refusal
+   * lets the waiting hub connect at once instead of at its next try) */
   private hubRefused?: string;
   /** a rebind or a key fetch failed for a passing reason: try again when the server is reachable or the app wakes */
   private retryOnWake = false;
@@ -193,9 +199,14 @@ export class DevicesService implements DevicesApi {
       me: () => this.identity?.deviceId,
       onWake: deps.onWake,
       onRefused: () => {
+        // the hub asks again later by itself; the refresh takes this device's row back (a renewed session) or finds it
+        // removed or signed out (and stops the hub)
         this.hubRefused = this.identity?.deviceId ?? this._state.me?.id ?? '';
         void this.refresh();
       },
+      singleWindow: deps.singleWindow,
+      visible: deps.visible,
+      log: deps.log,
       random: deps.random,
       now: deps.now,
     });
@@ -729,9 +740,11 @@ export class DevicesService implements DevicesApi {
 
   private afterLoad(phase: DevicesState['phase'], hasRow: boolean): void {
     // the hub: every device with a row (pending ones pair through it and hear when they are approved)
-    const meId = this.identity?.deviceId ?? this._state.me?.id;
-    if (hasRow && this.hubRefused !== meId) this.hub.start();
-    else if (!hasRow) this.hub.stop();
+    if (hasRow) {
+      this.hub.start();
+      // the row was taken back after the hub's ticket was refused: connect now, not at the hub's next try
+      if (this.hub.refused && this.hubRefused === undefined) this.hub.wake();
+    } else this.hub.stop();
     if (phase === 'ready') {
       this.catalog.start();
       void this.catalog.publish().catch((err: unknown) => console.warn('[hostcaster] devices: publish failed', readable(err)));

@@ -5,13 +5,15 @@
 import { useEffect, useState } from 'react';
 import { Cpu } from 'lucide-react';
 import { NO_BRAIN, PHONE_EARS, withChoice } from '@/core/ai/choices';
-import { canRunOn, runsOnOf, unplaced, type ModelKind, type PlacedProvider } from '@/core/ai/place';
+import { placeable, runsOnOf, unplaced, type ModelKind, type PlacedProvider } from '@/core/ai/place';
 import { statusText } from '@/core/ai/statusText';
+import { backupChoices } from '@/core/ai/usable';
 import { kvGet, kvSet } from '@/core/db';
 import { isDesktop, isNative } from '@/core/native';
 import { DEVICE_VOICE_ID } from '@/core/types';
 import { useDevicesState } from '../../devices/source';
 import { useModels } from '@/state/models';
+import { usePlan } from '@/state/plan';
 import { useSettings } from '@/state/settings';
 import { Button, Select, toast } from '../../components';
 import { useOwnRecognizer } from './EarsChoice';
@@ -29,7 +31,7 @@ export function ProviderStatus({ kind, provider, providers }: { kind: ModelKind;
   const status = useModels((s) => s.statuses[`${kind}:${provider.id}`]);
   const me = useMyDeviceId();
   const recognizer = useOwnRecognizer();
-  if (!canRunOn(kind, provider)) return null;
+  if (!placeable(kind, provider)) return null;
   const fallbackName = provider.fallbackId ? (provider.fallbackId === DEVICE_VOICE_ID ? undefined : providers.find((p) => p.id === provider.fallbackId)?.name) : undefined;
   const t = statusText(kind, status, { here: runsOnOf(kind, provider)?.deviceId === me, fallbackName, recognizer });
   if (!t) return null;
@@ -110,20 +112,29 @@ export function FallbackField({
   onChange: (fallbackId: string | undefined) => void;
 }) {
   const s = useDevicesState();
+  // read again when the plan changes (what Host-Caster AI can do)
+  usePlan((p) => p.status);
   const at = runsOnOf(kind, draft);
   if (!at) return null;
   const dev = s.devices.find((d) => d.id === at.deviceId)?.name ?? 'that device';
   // a fallback that runs on the same device would be out of reach too
   const candidates = providers.filter((p) => p.id !== draft.id && runsOnOf(kind, p)?.deviceId !== at.deviceId);
   const plain = kind === 'brain' ? 'Hosts read short scripted lines' : kind === 'voice' ? "Each device's own voice" : "Each device's own speech recognition, or typing";
+  // a brain this person cannot use now (signed out, not on the plan) cannot stand in: shown with the reason, not picked
+  const { options, pickedWhy } =
+    kind === 'brain' ? backupChoices(candidates, draft.fallbackId) : { options: candidates.map((p) => ({ value: p.id, label: `Use ${p.name}` })), pickedWhy: undefined };
   return (
     <Select
       label={`When ${dev} can't be reached`}
       value={draft.fallbackId ?? ''}
       data-fallback
       onChange={(v) => onChange(v || undefined)}
-      options={[{ value: '', label: plain }, ...candidates.map((p) => ({ value: p.id, label: `Use ${p.name}` }))]}
-      hint={`Every device uses this while ${dev} is off or Host-Caster is closed there.`}
+      options={[{ value: '', label: plain }, ...options]}
+      hint={
+        pickedWhy
+          ? `${pickedWhy}, so the hosts read short scripted lines while ${dev} is off. Pick another one, or fix that first.`
+          : `Every device uses this while ${dev} is off or Host-Caster is closed there.`
+      }
     />
   );
 }

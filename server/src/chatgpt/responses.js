@@ -2,6 +2,7 @@
 // The plan route wants store false + stream true, instructions instead of system messages, and none of temperature,
 // top_p, max_output_tokens, user, metadata ... Success is response.completed, nothing less.
 import { fromResponsesOutput } from '../ai/wire.js';
+import { HttpError } from '../errors.js';
 import { bodyShape, chatgptError, responsesError, upstreamCode } from './errors.js';
 
 const MAX_TEXT = 1024 * 1024;
@@ -21,6 +22,9 @@ const requestIdOf = (res) => res.headers.get('x-request-id') ?? res.headers.get(
 function failure(err, diag) {
   return Object.assign(err, { diag });
 }
+
+/** the app stopped waiting for this answer */
+const clientGone = () => new HttpError(499, 'client_gone', 'The request was cancelled');
 
 async function send(url, init, timeoutMs) {
   try {
@@ -77,7 +81,7 @@ async function* sseEvents(body) {
  *   reasoning?: { effort: string }, text?: object }} req
  * @returns {Promise<{ text: string, model: string, usage?: object }>}
  */
-export async function streamResponse(apiBase, accessToken, req, timeoutMs = 90000) {
+export async function streamResponse(apiBase, accessToken, req, timeoutMs = 90000, gone) {
   const body = {
     model: req.model,
     instructions: req.instructions,
@@ -88,7 +92,10 @@ export async function streamResponse(apiBase, accessToken, req, timeoutMs = 9000
     ...(req.reasoning ? { reasoning: req.reasoning } : {}),
     ...(req.text ? { text: req.text } : {}),
   };
-  const signal = AbortSignal.timeout(timeoutMs);
+  // `gone`: the app stopped waiting (whenGone): the request, or the answer streaming in, stops at once
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = gone ? AbortSignal.any([timeout, gone]) : timeout;
+  const cancelled = () => gone?.aborted && !timeout.aborted;
   const res = await send(
     `${apiBase}/responses`,
     {
@@ -98,7 +105,9 @@ export async function streamResponse(apiBase, accessToken, req, timeoutMs = 9000
       signal,
     },
     timeoutMs,
-  );
+  ).catch((err) => {
+    throw cancelled() ? clientGone() : err;
+  });
   const requestId = requestIdOf(res);
   if (!res.ok) {
     const errBody = await readJson(res);
@@ -127,6 +136,7 @@ export async function streamResponse(apiBase, accessToken, req, timeoutMs = 9000
       }
     }
   } catch (err) {
+    if (cancelled()) throw clientGone();
     if (err?.statusCode) throw err;
     throw failure(chatgptError.failed('The ChatGPT connection was interrupted. Try again.'), { status: res.status, requestId });
   } finally {

@@ -619,6 +619,33 @@
   height: 14px;
 }
 
+/* a thinking model at work: the brain glows softly until the reply arrives */
+.aw-chat__thinking svg {
+  color: var(--accent);
+  animation: aw-chat-think 1.6s var(--ease) infinite;
+}
+
+.aw-chat__thinking-time {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes aw-chat-think {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aw-chat__thinking svg {
+    animation: none;
+  }
+}
+
 .aw-chat__notice {
   font-size: var(--text-xs);
   color: var(--text-3);

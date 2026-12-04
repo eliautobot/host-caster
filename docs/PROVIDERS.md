@@ -102,7 +102,7 @@ talks to all of them. Cloud providers get JSON mode when the hosts write a scrip
 
 | Preset | Default address | Notes |
 | --- | --- | --- |
-| Ollama | `http://localhost:11434/v1` | Default model `llama3.2`. Thinking models (Qwen3, DeepSeek R1, Gemma 4 and friends) are asked to skip the thinking, so they answer in time. |
+| Ollama | `http://localhost:11434/v1` | Default model `llama3.2`. |
 | LM Studio | `http://localhost:1234/v1` | Pick the loaded model with Load models. |
 | llama.cpp server | `http://localhost:8080/v1` | `llama-server` speaks the OpenAI API. |
 | vLLM | `http://localhost:8000/v1` | |
@@ -110,6 +110,12 @@ talks to all of them. Cloud providers get JSON mode when the hosts write a scrip
 | Custom (OpenAI-compatible) | you type it | Anything with `/v1/chat/completions`: LocalAI, text-generation-webui, KoboldCpp, LiteLLM, a company gateway. Add a key only if your server wants one. |
 
 On another machine, use its address instead of `localhost`, for example `http://192.168.1.20:11434/v1`.
+
+Thinking models (Gemma 4, Qwen3, DeepSeek R1, gpt-oss, OpenAI's o-series and GPT-5 onwards) keep thinking: nothing
+asks them not to. Their thoughts never eat the reply: a model on a local server, a model whose name says it thinks, or
+one seen thinking (remembered for a few days) gets 2,048 tokens for its thoughts on top of the reply's length, and one
+that still runs out while thinking is asked once more with more room. While a thinking model works, the chat and the
+call show "Thinking…" until its reply arrives.
 
 Reasoning text that some local models print (`<think>...</think>`) is removed before the host speaks.
 
@@ -134,8 +140,13 @@ billion parameters are plenty. Three things decide whether the app can reach it:
    on your network. Use the phone app, or set the brain to **Host-Caster server** and let your server make the call
    (allow the address on the server with `FETCH_ALLOW`, see [SELF-HOSTING.md](SELF-HOSTING.md#12-security-notes)).
 
-The first answer after a model loads can take 30 seconds or more. Host-Caster starts writing a break well before the
-song ends; if it is still not ready, the break is skipped and the music simply goes on.
+The first answer after a model loads can take 30 seconds or more (a 26B model up to two minutes), and Ollama and LM
+Studio unload a model after a while without requests. Host-Caster wakes a local model with one tiny request when a
+station goes on air, the chat opens or a call starts (never through a backup brain, so it costs nothing), and counts
+it as loaded for 5 minutes after its last answer. Until then a chat or call turn waits up to 90 seconds and says
+"Waking up <model> on <device>…"; if the model is still loading after that, the hosts say so and the warm-up keeps
+going. A break starts being written well before the song ends; if it is still not ready, the break is skipped and the
+music simply goes on.
 
 ### Use it from your other devices ("Runs on")
 
@@ -155,7 +166,9 @@ for the device it runs on.
 - **When <device> can't be reached**: another brain, voice or speech-to-text engine that every device uses
   meanwhile. Without one the hosts read short scripted lines, speak with each device's own voice, and calls use the
   device's own speech recognition or typing. The card in Settings, Home and the on-air notice say so, with a **Fix**
-  link.
+  link. A brain you cannot use right now never stands in (Host-Caster AI while signed out or not on your plan, a
+  ChatGPT plan while signed out); the list shows why, and the notice keeps the first reason first ("Studio PC is
+  offline; Host-Caster AI is not on your plan").
 - **On this device: use it / use another**: a device can use another brain or voice in place of one, always (for
   example a phone that never uses the computer's model). Set it for any of your devices, from any of them.
 - Made before Runs on existed: the device that reaches the model asks once, "Is this model on this computer?".

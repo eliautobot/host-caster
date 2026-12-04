@@ -3,13 +3,18 @@
 // 2. placed on this device: this device's own fetch;
 // 3. placed on another device H: a quick direct try first only for a LAN/tailnet address (never localhost) that this
 //    device reached itself in the last 10 minutes, else through H over the Your devices link (a FETCH, end-to-end
-//    encrypted; core/devices/modelFetch.ts registers itself here with setModelLinks). H offline, the link failing or
-//    H refusing throw a RouteError: the callers fall back (generate/speak/listen) and the status says why.
+//    encrypted; core/devices/modelFetch.ts registers itself here with setModelLinks). H looking offline first wakes
+//    this device's hub and waits a few seconds for presence (core/devices/presence.ts); a failure of the link or of
+//    stale presence is tried once more after that; then H offline, the link failing or H refusing throw a RouteError:
+//    the callers fall back (generate/speak/listen) and the status says why.
+// A ChatGPT plan brain placed on a computer (runsOn) goes the same way to the desktop app there, which runs it in its
+// local helper (planChatThroughDevice; core/devices/gateway.ts PLAN_CHAT_PATH).
 // Every routed call leaves a status (status.ts) for the cards, Home and the on-air notice.
+import { ApiError } from '../api/client';
 import { kvGet, kvSet } from '../db/kv';
 import { deviceFetch, joinUrl, ProviderError, type FetchOpts, type Via } from './http';
 import { isLoopbackAddress } from './local';
-import { canRunOn, runsOnOf, type ModelKind, type PlacedProvider } from './place';
+import { canRunOn, PLAN_CHAT_PATH, runsOnOf, type ModelKind, type PlacedProvider } from './place';
 import { recordModelStatus, type ModelState } from './status';
 
 /** a request as it goes over the link: relative to the provider's base URL; no key (the device it runs on adds it) */
@@ -26,6 +31,12 @@ export interface ModelLinks {
   me(): string | undefined;
   deviceName(id: string): string | undefined;
   online(id: string): boolean;
+  /** wakes the hub and waits a few seconds for `id` to be online (core/devices/presence.ts); false: still offline */
+  waitOnline?(id: string, signal?: AbortSignal): Promise<boolean>;
+  /** connect the hub now, or check the open socket still answers */
+  wake?(): void;
+  /** the hub is connected, so online() is current (not the last list the server gave) */
+  connected?(): boolean;
   /** the request through device `deviceId`; rejects with an error carrying `code` (see modelFetch.ts) */
   fetch(deviceId: string, provider: { kind: ModelKind; id: string }, req: LinkRequest, signal?: AbortSignal): Promise<Response>;
 }
@@ -56,6 +67,54 @@ export class RouteError extends ProviderError {
   ) {
     super(message);
     this.code = `route_${kind}`;
+  }
+}
+
+export { PLAN_CHAT_PATH };
+
+/** A ChatGPT plan chat as it goes to that desktop app: no model (the computer uses its own record's) and no key. */
+export interface PlanChatBody {
+  system: string;
+  messages: unknown[];
+  tools?: unknown[];
+  json?: boolean;
+}
+
+/** Where a ChatGPT plan brain runs from a device: its own desktop app's helper, the computer it is placed on, the server. */
+export type PlanRoute = 'helper' | 'device' | 'server';
+
+/**
+ * Pure: how ChatGPT plan brain `p` is reached from a device (`me` on Your devices, the desktop app or not, the server
+ * runs ChatGPT plan brains or not). Placed on another computer: through the desktop app there (also from another
+ * desktop app). Else a desktop app runs it itself; phones and browsers use the server, as before, except a placed brain
+ * on a device that is not on Your devices with a server that does not run them (the route then says how to connect).
+ */
+export function planRoute(p: Pick<PlacedProvider, 'kind' | 'baseUrl' | 'runsOn'>, here: { me?: string; desktop: boolean; serverPlan: boolean }): PlanRoute {
+  const at = runsOnOf('brain', p)?.deviceId;
+  if (at && here.me && at !== here.me) return 'device';
+  if (here.desktop) return 'helper';
+  if (at && !here.me && !here.serverPlan) return 'device';
+  return 'server';
+}
+
+/** planRoute from THIS device right now */
+export const planRouteHere = (p: Pick<PlacedProvider, 'kind' | 'baseUrl' | 'runsOn'>, desktop: boolean, serverPlan: boolean): PlanRoute =>
+  planRoute(p, { me: links?.me(), desktop, serverPlan });
+
+/**
+ * A ChatGPT plan brain that this desktop app just ran (so its ChatGPT plan is on and signed in here) and that is not
+ * placed yet: it is placed on this computer, so the person's phones and other devices use it through it. Best effort.
+ */
+export async function placePlanHere(brainId: string): Promise<void> {
+  const me = links?.me();
+  if (!me) return;
+  try {
+    const { getBrain, saveBrain } = await import('../db/brains');
+    const cur = await getBrain(brainId);
+    if (!cur || cur.kind !== 'chatgpt' || cur.runsOn?.deviceId) return;
+    await saveBrain({ ...cur, runsOn: { deviceId: me } });
+  } catch {
+    // placing it is a convenience; the chat already worked
   }
 }
 
@@ -151,16 +210,18 @@ export async function linkRequest(url: string, base: string, init: RequestInit):
 const name = (id: string) => links?.deviceName(id) ?? 'the device it runs on';
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-/** a failure of the link (modelFetch.ts codes) in plain words, as a RouteError */
-function routeError(err: unknown, deviceId: string, what: string, kind: ModelKind): RouteError | Error {
+/** a failure of the link (modelFetch.ts codes) in plain words, as a RouteError; `plan`: a ChatGPT plan brain */
+function routeError(err: unknown, deviceId: string, what: string, kind: ModelKind, plan = false): RouteError | Error {
   const e = err as { code?: unknown; message?: unknown; name?: unknown };
   if (e?.name === 'AbortError' || e?.name === 'TimeoutError') return err as Error;
   const dev = name(deviceId);
   switch (e?.code) {
     case 'offline':
+      if (plan) return new RouteError(`Your ChatGPT plan runs in the Host-Caster desktop app on ${dev}, which is offline. Open Host-Caster there to use ${what}.`, 'device-offline', deviceId, kind);
       return new RouteError(`${dev} is offline. Open Host-Caster there to use ${what}.`, 'device-offline', deviceId, kind);
     case 'not_allowed':
     case 'not_sharing':
+      if (plan) return new RouteError(`${dev} does not run your ChatGPT plan for your other devices. Update Host-Caster there and check Settings, Your devices, on ${dev}.`, 'unreachable', deviceId, kind);
       return new RouteError(`${dev} does not let your other devices use its models (Settings, Your devices, on ${dev}).`, 'unreachable', deviceId, kind);
     case 'not_supported':
       return new RouteError(`${dev} needs a newer Host-Caster to share ${what}.`, 'unreachable', deviceId, kind);
@@ -238,21 +299,90 @@ async function direct(kind: ModelKind, p: PlacedProvider, url: string, init: Par
   }
 }
 
-async function throughDevice(kind: ModelKind, p: PlacedProvider, url: string, init: Parameters<Via>[1], deviceId: string): Promise<Response> {
+/** link failures worth one more try after the hub was woken (the link or presence, not the model or the device's answer) */
+const AGAIN_CODES = new Set(['offline', 'unreachable', 'no_hub', 'link_lost']);
+
+const worthAgain = (err: unknown, signal: AbortSignal | undefined): boolean => {
+  const e = err as { code?: unknown; name?: unknown; waited?: unknown } | undefined;
+  if (signal?.aborted || err instanceof ProviderError || e?.name === 'AbortError' || e?.name === 'TimeoutError') return false;
+  // offline after this device already waited for presence: waiting again tells nothing new
+  return !e?.waited && (e?.code === undefined || AGAIN_CODES.has(String(e.code)));
+};
+
+/**
+ * The request through device `deviceId`. Presence that says offline (or a hub that is not connected) first wakes the hub
+ * and waits a few seconds; a failure of the link or of stale presence wakes the hub and tries once more; then the
+ * failure is a RouteError (the caller falls back).
+ */
+async function throughDevice(
+  kind: ModelKind,
+  p: PlacedProvider,
+  deviceId: string,
+  build: () => Promise<LinkRequest>,
+  signal: AbortSignal | undefined,
+  plan = false,
+): Promise<Response> {
   const l = links;
   if (!l) throw new RouteError(`Connect this device in Settings, Your devices, to use ${what(kind, p)}.`, 'unreachable', deviceId, kind);
-  let res: Response | undefined;
+  let req: LinkRequest | undefined;
+  const once = async (): Promise<Response> => {
+    if (!l.online(deviceId) && !(await (l.waitOnline?.(deviceId, signal) ?? false))) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
+      throw Object.assign(new Error('offline'), { code: 'offline', waited: Boolean(l.waitOnline) });
+    }
+    req ??= await build();
+    return l.fetch(deviceId, { kind, id: p.id }, req, signal);
+  };
   try {
-    if (!l.online(deviceId)) throw Object.assign(new Error('offline'), { code: 'offline' });
-    const req = await linkRequest(url, p.baseUrl ?? '', init);
-    res = await l.fetch(deviceId, { kind, id: p.id }, req, init.signal ?? undefined);
+    let res: Response;
+    try {
+      res = await once();
+    } catch (err) {
+      if (!worthAgain(err, signal)) throw err;
+      // the link broke or presence was stale: wake the hub (a socket that stopped answering is replaced) and try again
+      l.wake?.();
+      res = await once();
+    }
     record(kind, p, 'via-device', res, undefined, deviceId);
     return res;
   } catch (err) {
-    const e = err instanceof ProviderError ? err : routeError(err, deviceId, what(kind, p), kind);
+    const e = err instanceof ProviderError ? err : routeError(err, deviceId, what(kind, p), kind, plan);
     record(kind, p, 'via-device', undefined, e, deviceId);
     throw e;
   }
+}
+
+/**
+ * A ChatGPT plan chat through the desktop app the brain is placed on (`runsOn`): that computer runs it in its local
+ * helper with its own record's model. Tools pass through as they are. The answer's JSON ({ text, toolCalls }), an
+ * error answer as an ApiError (its code and words, e.g. a usage limit), a route failure as a RouteError.
+ */
+export async function planChatThroughDevice<T>(brain: PlacedProvider, body: PlanChatBody, signal?: AbortSignal): Promise<T> {
+  const deviceId = brain.runsOn?.deviceId;
+  if (!deviceId) throw new ProviderError(`${brain.name} is not placed on a computer`);
+  if (!links?.me()) {
+    const e = new RouteError(`Your ChatGPT plan runs in the Host-Caster desktop app on ${name(deviceId)}. Connect this device in Settings, Your devices, to use it from here.`, 'unreachable', deviceId, 'brain');
+    record('brain', brain, 'via-device', undefined, e, deviceId);
+    throw e;
+  }
+  const build = async (): Promise<LinkRequest> => ({
+    method: 'POST',
+    path: PLAN_CHAT_PATH,
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify(body)) as Uint8Array<ArrayBuffer>,
+  });
+  const res = await throughDevice('brain', brain, deviceId, build, signal, true);
+  if (!res.ok) {
+    const j = (await res.json().catch(() => undefined)) as { error?: { code?: string; message?: string } } | undefined;
+    const code = j?.error?.code ?? `http_${res.status}`;
+    // the helper's own words name "this server": say which computer it is
+    const message =
+      code === 'chatgpt_off'
+        ? `ChatGPT plan brains are turned off in the Host-Caster desktop app on ${name(deviceId)} (Settings, Desktop app, there).`
+        : (j?.error?.message ?? `${brain.name} answered with an error (HTTP ${res.status})`);
+    throw new ApiError(res.status, code, message);
+  }
+  return (await res.json()) as T;
 }
 
 /** The Via for provider `p` (this device decides at call time: the devices and the link may change meanwhile). */
@@ -272,7 +402,7 @@ export function routeVia(kind: ModelKind, p: PlacedProvider): Via {
         // not reachable from here after all (left the network): through the device it runs on
       }
     }
-    return throughDevice(kind, p, url, init, d.deviceId);
+    return throughDevice(kind, p, d.deviceId, () => linkRequest(url, p.baseUrl ?? '', init), init.signal ?? undefined);
   };
 }
 

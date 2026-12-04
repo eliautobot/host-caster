@@ -326,6 +326,8 @@ export interface GenerateRequest {
   messages: ChatMessage[];
   json?: boolean;
   maxTokens: number;
+  /** a tiny request that only checks the model answers (a warm-up): the budget is exact (no room for thinking) */
+  ping?: boolean;
 }
 
 // Tool calling (core/agent; the server speaks the same shapes, server/src/ai/wire.js)

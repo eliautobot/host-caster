@@ -229,6 +229,8 @@ export interface DeviceHub {
   /** bytes the hub's socket still holds (relay senders count them as buffered) */
   readonly bufferedAmount?: number;
   on<K extends keyof DeviceHubEvents>(event: K, cb: (e: DeviceHubEvents[K]) => void): () => void;
+  /** connect now (or check the open socket still answers): a request needs the hub (presence.ts) */
+  wake?(): void;
 }
 
 /** Inside a sealed signal. `sid` = one link attempt. */

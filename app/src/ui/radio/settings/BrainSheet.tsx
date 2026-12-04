@@ -11,13 +11,17 @@ import { hasAi } from '../fallback';
 import { runAction } from '../../actions';
 import { Button, IconButton, Select, Sheet, Slider, TextField, toast } from '../../components';
 import { FieldGrid, StatusLine } from '../form';
-import { ChatGPTBrainForm } from './chatgpt/ChatGPTBrainForm';
+import { ChatGPTBrainForm, ChatGPTOnComputer } from './chatgpt/ChatGPTBrainForm';
 import { ChatGPTMark } from './chatgpt/ChatGPTMark';
 import type { ChatGPTState } from './chatgpt/useChatGPT';
 import { KeyField, TransportField } from './fields';
-import { RunsOnField, useDefaultRunsOn } from './RunsOn';
+import { PlanRunsOnField, RunsOnField, useDefaultRunsOn, useMyDeviceId } from './RunsOn';
 import { DeviceChoices, FallbackField } from './ModelPlace';
 import { placeForSave } from '@/core/ai/place';
+import { planRoute } from '@/core/ai/route';
+import { isDesktop } from '@/core/native';
+import { useDevicesState } from '../../devices/source';
+import { useSession } from '@/state/session';
 
 type BrainDraft = Draft<Brain>;
 
@@ -131,6 +135,13 @@ export function BrainSheet({ open, onClose, brain, start, cg }: { open: boolean;
   const preset = getPreset(draft?.preset);
   const set = (patch: Partial<BrainDraft>) => setDraft((d) => (d ? { ...d, ...patch } : d));
   const placed = useDefaultRunsOn('brain', open, draft, setDraft);
+  // a ChatGPT plan brain placed on another computer: the desktop app there runs it (no ChatGPT sign-in needed here)
+  const me = useMyDeviceId();
+  const serverPlan = useSession((s) => s.config?.chatgptPlan !== false);
+  const devicesNow = useDevicesState().devices;
+  const planRemote = draft?.kind === 'chatgpt' && planRoute(draft, { me, desktop: isDesktop, serverPlan }) === 'device';
+  const planComputer = devicesNow.find((d) => d.id === draft?.runsOn?.deviceId)?.name ?? 'your computer';
+  const planReady = planRemote || Boolean(cg.status?.connected);
   // online edition: models on the user's own computer or network connect from this device only
   const localOnly = isOnline() && (preset?.group === 'local' || PRIVATE_URL.test(draft?.baseUrl ?? ''));
   const asBrain = (): Brain => ({ id: brain?.id ?? 'draft', createdAt: 0, updatedAt: 0, ...draft! });
@@ -159,7 +170,7 @@ export function BrainSheet({ open, onClose, brain, start, cg }: { open: boolean;
   const save = () =>
     runAction(async () => {
       if (!draft) return;
-      if (draft.kind === 'chatgpt' && !cg.status?.connected) throw new Error('Continue with ChatGPT first');
+      if (draft.kind === 'chatgpt' && !planReady) throw new Error('Continue with ChatGPT first');
       if (draft.kind === 'hostcaster' && !usePlan.getState().status?.includes.brain) throw new Error('Host-Caster AI comes with the Brain, Everything or Premium plan');
       if (!draft.model.trim()) throw new Error('Pick a model');
       if (draft.kind !== 'anthropic' && draft.kind !== 'chatgpt' && draft.kind !== 'hostcaster' && !draft.baseUrl?.trim()) throw new Error('Add the server address');
@@ -224,10 +235,10 @@ export function BrainSheet({ open, onClose, brain, start, cg }: { open: boolean;
                 Back
               </Button>
             )}
-            <Button icon={PlugZap} loading={test?.busy} disabled={draft.kind === 'chatgpt' && !cg.status?.connected} onClick={runTest}>
+            <Button icon={PlugZap} loading={test?.busy} disabled={draft.kind === 'chatgpt' && !planReady} onClick={runTest}>
               Test
             </Button>
-            <Button variant="primary" disabled={draft.kind === 'chatgpt' && (!cg.status?.connected || !draft.model)} onClick={save}>
+            <Button variant="primary" disabled={draft.kind === 'chatgpt' && (!planReady || !draft.model)} onClick={save}>
               Save
             </Button>
           </>
@@ -249,7 +260,15 @@ export function BrainSheet({ open, onClose, brain, start, cg }: { open: boolean;
         </div>
       ) : draft.kind === 'chatgpt' ? (
         <div className="aw-fsec__body aw-sheetform">
-          <ChatGPTBrainForm cg={cg} draft={draft} set={set} />
+          {planRemote ? <ChatGPTOnComputer draft={draft} set={set} computer={planComputer} /> : <ChatGPTBrainForm cg={cg} draft={draft} set={set} />}
+          <PlanRunsOnField
+            draft={draft}
+            onChange={(runsOn) => {
+              placed();
+              set({ runsOn });
+            }}
+          />
+          <FallbackField kind="brain" draft={{ ...draft, id: brain?.id ?? 'draft' }} providers={brains.filter((b) => b.kind !== 'connector' && b.id !== brain?.id)} onChange={(fallbackId) => set({ fallbackId })} />
           {test && !test.busy && (
             <StatusLine tone={test.ok ? 'ok' : 'error'}>
               {test.message}

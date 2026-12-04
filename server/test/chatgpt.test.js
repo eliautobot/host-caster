@@ -372,3 +372,29 @@ test('the hosts lookups on a ChatGPT plan: function tools, the call, then the an
     { type: 'function_call_output', call_id: 'call_1', output: 'Dana Reyes' },
   ]);
 });
+
+test('inference: when the app hangs up, the server stops the ChatGPT request and tries no more (real HTTP)', async (t) => {
+  const { app, fake, a } = await setup(t);
+  await connectByPaste(a);
+  const base = await app.listen({ port: 0, host: '127.0.0.1' });
+  fake.state.responsesDelayMs = 5000;
+  fake.state.responsesClosed = 0;
+  const before = responsesCalls(fake).length;
+  const ctl = new AbortController();
+  const req = fetch(`${base}/api/ai/chat`, {
+    method: 'POST',
+    headers: { cookie: a.cookie, 'content-type': 'application/json', 'x-hostcaster': '1' },
+    body: JSON.stringify({ brain: BRAIN, brainId: BRAIN.id, system: 'You are a radio host.', messages: [{ role: 'user', content: 'Mic check' }], maxTokens: 60 }),
+    signal: ctl.signal,
+  }).catch((e) => e);
+  await new Promise((r) => setTimeout(r, 300));
+  ctl.abort();
+  await req;
+  for (let i = 0; i < 40 && fake.state.responsesClosed < 1; i++) await new Promise((r) => setTimeout(r, 50));
+  fake.state.responsesDelayMs = 0;
+  assert.equal(fake.state.responsesClosed, 1, 'the ChatGPT request was dropped');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(responsesCalls(fake).length - before, 1, 'no other try');
+  // the plan is not marked as failing for a request the app gave up on
+  assert.equal((await a.call('GET', '/api/chatgpt/status')).json().status, 'connected');
+});

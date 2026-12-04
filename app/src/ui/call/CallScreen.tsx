@@ -96,6 +96,10 @@ export function CallScreen() {
       ? `${speaking.name} is talking`
       : s.status === 'thinking' && s.lookingUp
         ? 'Looking it up...'
+        : s.status === 'thinking' && s.waking
+          ? s.waking
+          : s.status === 'thinking' && s.thinkingSince
+            ? `${lead?.name ?? 'Your host'} is thinking… ${Math.max(0, Math.floor((now - s.thinkingSince) / 1000))} s`
         : s.status === 'listening' && s.mic === 'muted'
           ? 'Muted'
           : s.status === 'listening' && s.mic !== 'on'

@@ -9,6 +9,7 @@ import { FALLBACK_BRAIN } from './brains';
 import { generate, listModels, NoModelError, testBrain } from './generate';
 import { extractJson } from './json';
 import { stripThinking } from './openai';
+import { resetThinkingMemory } from './thinking';
 
 const brain = (patch: Partial<Brain> = {}): Brain => ({
   id: 'b1', name: 'Ollama', kind: 'openai', preset: 'ollama', baseUrl: 'http://lan:11434/v1', model: 'gemma3', transport: 'device', createdAt: 0, updatedAt: 0, ...patch,
@@ -16,7 +17,10 @@ const brain = (patch: Partial<Brain> = {}): Brain => ({
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(async () => {
+  vi.unstubAllGlobals();
+  await resetThinkingMemory();
+});
 
 describe('json + text helpers', () => {
   it('extracts JSON from fences and prose', () => {
@@ -48,24 +52,21 @@ describe('generate', () => {
     expect(calls[2]!.response_format).toBeUndefined();
   });
 
-  it('asks Ollama for no thinking, and gives a thinking model room when it ran out', async () => {
+  it('never switches thinking off: a local model gets room for its thoughts on top of the reply length', async () => {
     const calls: Record<string, unknown>[] = [];
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
-      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-      calls.push(body);
-      if (calls.length === 1) return json({ choices: [{ message: { content: '', reasoning: 'Let me think...' }, finish_reason: 'length' }] });
-      return json({ choices: [{ message: { content: 'Hello night owls.' }, finish_reason: 'stop' }] });
+      calls.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return json({ choices: [{ message: { content: 'Hello night owls.', reasoning: 'Let me think...' }, finish_reason: 'stop' }] });
     }));
     expect(await generate(brain(), { system: 'S', messages: [], maxTokens: 100 })).toBe('Hello night owls.');
-    expect(calls[0]!.reasoning_effort).toBe('none');
-    expect(calls[1]!.max_tokens).toBe(1024);
-    // cloud brains keep their own defaults
-    await generate(brain({ preset: 'groq', baseUrl: 'https://api.groq.com/openai/v1' }), { system: 'S', messages: [], maxTokens: 10 });
-    expect(calls[2]!.reasoning_effort).toBeUndefined();
-    expect(calls[2]!.reasoning).toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.reasoning_effort).toBeUndefined();
+    expect(calls[0]!.reasoning).toBeUndefined();
+    // the reply keeps its length; the thinking gets the allowance on top
+    expect(calls[0]!.max_tokens).toBe(100 + 2048);
   });
 
-  it('turns thinking off on OpenRouter, and retries an empty answer cut at the budget even when the thoughts are hidden', async () => {
+  it('retries an empty answer cut at the budget with room, even when the thoughts are hidden (OpenRouter)', async () => {
     const calls: Record<string, unknown>[] = [];
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
@@ -73,10 +74,11 @@ describe('generate', () => {
       if (calls.length === 1) return json({ choices: [{ message: { content: '' }, finish_reason: 'length' }] });
       return json({ choices: [{ message: { content: 'Back with you.' }, finish_reason: 'stop' }] });
     }));
-    const or = brain({ preset: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-6-luna' });
+    const or = brain({ preset: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'meta-llama/llama-4-maverick' });
     expect(await generate(or, { system: 'S', messages: [], maxTokens: 100 })).toBe('Back with you.');
-    expect(calls[0]!.reasoning).toEqual({ enabled: false });
-    expect(calls[1]!.max_tokens).toBe(1024);
+    expect(calls[0]!.reasoning).toBeUndefined();
+    expect(calls[0]!.max_tokens).toBe(100);
+    expect(calls[1]!.max_tokens).toBe(100 + 2048);
   });
 
   it('uses max_completion_tokens for OpenAI and the Messages API for Claude', async () => {

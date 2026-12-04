@@ -1,6 +1,9 @@
 // The gateway on the device a model runs on: who and what it answers (contract section 3), limits, streaming.
 import { afterEach, describe, expect, it } from 'vitest';
-import { GatewayRefusal, MAX_FETCHES_PER_PEER, ModelGateway, gatewayTarget, type GatewayProvider, type GatewaySource } from './gateway';
+import { PLAN_CHAT_PATH } from '../ai/place';
+import { GatewayRefusal, GENERATE_IDLE_MS, IDLE_MS, MAX_FETCHES_PER_PEER, ModelGateway, gatewayTarget, planTarget, type GatewayProvider, type GatewaySource, type PlanHelperChat } from './gateway';
+import type { LinkManager } from './link/links';
+import { fetchThroughDevice } from './modelFetch';
 import { memoryPair } from './link/memory';
 import type { FetchBody } from './link/protocol';
 import { Link } from './link/session';
@@ -163,12 +166,70 @@ describe('ModelGateway', () => {
     await big.player.ready;
     expect(await call(big.player)).toMatchObject({ status: 200, code: 'too_large' });
     const quiet = setup({
-      idleMs: 50,
+      generateIdleMs: 50,
       fetch: (_url, init) =>
         new Promise<Response>((_, reject) => init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))),
     });
     await quiet.player.ready;
     expect(await call(quiet.player)).toMatchObject({ code: 'timeout' });
+  });
+
+  it('a chat may wait for a model that loads cold (150 s); a model list keeps its shorter limit (60 s)', async () => {
+    expect(GENERATE_IDLE_MS).toBe(150_000);
+    expect(IDLE_MS).toBe(60_000);
+    // scaled down: the list limit 60 ms, the generation limit 400 ms, a model that takes 150 ms to say anything
+    const slow = setup({
+      idleMs: 60,
+      generateIdleMs: 400,
+      fetch: (_url, init) =>
+        new Promise<Response>((resolve, reject) => {
+          const t = setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 150);
+          init.signal?.addEventListener('abort', () => {
+            clearTimeout(t);
+            reject(new DOMException('aborted', 'AbortError'));
+          });
+        }),
+    });
+    await slow.player.ready;
+    expect(await call(slow.player)).toEqual({ status: 200, text: '{"ok":true}' });
+    expect(await call(slow.player, { method: 'GET', path: 'models' })).toMatchObject({ code: 'timeout' });
+  });
+
+  it('the requesting device waits as long as the PC does (no limit of its own); its cancel stops the call on the PC', async () => {
+    let aborted = false;
+    let answerIn = 250;
+    const { player } = setup({
+      fetch: (_url, init) =>
+        new Promise<Response>((resolve, reject) => {
+          let answered = false;
+          const t = setTimeout(() => {
+            answered = true;
+            resolve(new Response('{"late":true}', { status: 200 }));
+          }, answerIn);
+          init.signal?.addEventListener('abort', () => {
+            // the gateway also lets go of a call that answered (its clean-up): only a call still waiting counts
+            if (answered) return;
+            aborted = true;
+            clearTimeout(t);
+            reject(new DOMException('aborted', 'AbortError'));
+          });
+        }),
+    });
+    await player.ready;
+    const links = { ensure: async () => player } as unknown as LinkManager;
+    const linkReq = { method: 'POST' as const, path: 'chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{}') };
+    const res = await fetchThroughDevice(links, ME, { kind: 'brain', id: 'b1' }, linkReq);
+    expect(await res.text()).toBe('{"late":true}');
+    expect(aborted).toBe(false);
+    // the caller gives up while the PC still waits for the model: the PC's call to the model is cancelled too
+    answerIn = 10_000;
+    const ctl = new AbortController();
+    const pending = fetchThroughDevice(links, ME, { kind: 'brain', id: 'b1' }, linkReq, ctl.signal);
+    await new Promise((r) => setTimeout(r, 30));
+    ctl.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(aborted).toBe(true);
   });
 
   it('a cancel stops the call to the model', async () => {
@@ -188,5 +249,60 @@ describe('ModelGateway', () => {
     h.cancel();
     await new Promise((r) => setTimeout(r, 20));
     expect(aborted).toBe(true);
+  });
+});
+
+describe('ChatGPT plan brains through the desktop app', () => {
+  const plan: GatewayProvider = { id: 'cg', kind: 'chatgpt', model: 'gpt-5-on-pc', runsOn: { deviceId: ME } };
+  const enc = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
+  const planReq = (patch: Partial<FetchBody> = {}) => req({ provider: { kind: 'brain', id: 'cg' }, path: PLAN_CHAT_PATH, ...patch });
+  const tools = [{ name: 'lookup', description: 'Look it up', parameters: { type: 'object', properties: { q: { type: 'string' } } } }];
+
+  it('only the chat goes on, with the model of this computer’s record', () => {
+    expect(planTarget(planReq(), plan, ME, enc({ system: 's', messages: [{ role: 'user', content: 'hi' }], tools, json: true, model: 'gpt-evil', force: true, brain: { kind: 'x' } }))).toEqual({
+      brain: { kind: 'chatgpt', model: 'gpt-5-on-pc' },
+      system: 's',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools,
+      json: true,
+    });
+    expect(refusal(() => planTarget(planReq(), { ...plan, runsOn: { deviceId: 'other' } }, ME, enc({ messages: [] })))).toBe('not_found');
+    expect(refusal(() => planTarget(planReq(), { ...plan, kind: 'openai' }, ME, enc({ messages: [] })))).toBe('not_found');
+    expect(refusal(() => planTarget(planReq({ provider: { kind: 'voice', id: 'cg' } }), plan, ME, enc({ messages: [] })))).toBe('not_found');
+    expect(refusal(() => planTarget(planReq({ method: 'GET' }), plan, ME, enc({ messages: [] })))).toBe('bad_request');
+    expect(refusal(() => planTarget(planReq({ path: 'chat/completions' }), plan, ME, enc({ messages: [] })))).toBe('bad_request');
+    expect(refusal(() => planTarget(planReq(), plan, ME, new TextEncoder().encode('not json')))).toBe('bad_request');
+    expect(refusal(() => planTarget(planReq(), plan, ME, enc({ messages: 'hi' })))).toBe('bad_request');
+    expect(refusal(() => planTarget(planReq(), plan, ME, enc({ messages: [], tools: 'all' })))).toBe('bad_request');
+    // a local model's route never reaches a plan brain, nor a plan request a local model
+    expect(refusal(() => gatewayTarget(req({ provider: { kind: 'brain', id: 'cg' } }), plan, ME))).toBe('not_allowed');
+  });
+
+  it('runs it in the helper and sends its answer back (tools and errors as they are); a device without the helper refuses', async () => {
+    const seen: PlanHelperChat[] = [];
+    let answer = () => new Response(JSON.stringify({ text: '', toolCalls: [{ id: 'c1', name: 'lookup', args: { q: 'x' } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const { player } = setup(
+      {
+        fetch: async () => {
+          throw new Error('a plan chat never goes to a model address');
+        },
+        planChat: async (chat) => {
+          seen.push(chat);
+          return answer();
+        },
+      },
+      [ollama, plan],
+    );
+    await player.ready;
+    const r = await call(player, { provider: { kind: 'brain', id: 'cg' }, path: PLAN_CHAT_PATH }, enc({ system: 's', messages: [{ role: 'user', content: 'hi' }], tools }));
+    expect(r.status).toBe(200);
+    expect(JSON.parse(r.text)).toEqual({ text: '', toolCalls: [{ id: 'c1', name: 'lookup', args: { q: 'x' } }] });
+    expect(seen).toEqual([{ brain: { kind: 'chatgpt', model: 'gpt-5-on-pc' }, system: 's', messages: [{ role: 'user', content: 'hi' }], tools }]);
+    answer = () => new Response(JSON.stringify({ error: { code: 'chatgpt_not_connected', message: 'Your ChatGPT account is not connected.' } }), { status: 409 });
+    expect(await call(player, { provider: { kind: 'brain', id: 'cg' }, path: PLAN_CHAT_PATH }, enc({ messages: [] }))).toMatchObject({ status: 409, text: expect.stringContaining('chatgpt_not_connected') });
+
+    const phone = setup({ fetch: async () => new Response('x') }, [plan]);
+    await phone.player.ready;
+    expect(await call(phone.player, { provider: { kind: 'brain', id: 'cg' }, path: PLAN_CHAT_PATH }, enc({ messages: [] }))).toMatchObject({ code: 'not_allowed' });
   });
 });

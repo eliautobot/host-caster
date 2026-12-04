@@ -53,6 +53,21 @@ export const isIncludedCode = (code: string | undefined): boolean => Boolean(cod
 export const isOnline = (): boolean => api.config?.edition === 'online';
 
 const PLAN_CHOSEN = 'online:planChosen';
+
+/** the plan last read from the server for this account (core/ai/usable.ts asks it what Host-Caster AI can do) */
+let plan: { userId?: string; status: BillingStatus } | undefined;
+function notePlan(status: BillingStatus): BillingStatus {
+  plan = { userId: api.session?.user.id, status };
+  return status;
+}
+/** The signed-in account's plan as last read (undefined: not read yet, or another account). */
+export function lastPlan(): BillingStatus | undefined {
+  return plan && plan.userId === api.session?.user.id ? plan.status : undefined;
+}
+/** Tests: as if the plan was read now. */
+export function setLastPlan(status: BillingStatus | undefined): void {
+  plan = status ? { userId: api.session?.user.id, status } : undefined;
+}
 let handedOffAt = 0;
 
 /** The website people buy plans on, as they would type it: the server's host without "app." / "www.". */
@@ -80,9 +95,9 @@ export const online = {
   },
 
   // ---- plans ----
-  status: () => request<BillingStatus>('GET', '/api/billing/status'),
+  status: async () => notePlan(await request<BillingStatus>('GET', '/api/billing/status')),
   /** Re-reads the plan from Stripe (after Checkout or the Portal; webhooks can lag a few seconds). */
-  sync: () => request<BillingStatus>('POST', '/api/billing/sync', {}),
+  sync: async () => notePlan(await request<BillingStatus>('POST', '/api/billing/sync', {})),
 
   /** Opens Stripe Checkout for a new plan (this tab on web, the browser on phones and computers). from = where it returns. */
   async checkout(plan: PlanId, from: 'plans' | 'settings' = 'settings'): Promise<void> {

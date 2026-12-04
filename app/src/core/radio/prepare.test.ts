@@ -75,5 +75,7 @@ describe('warmUpBrains', () => {
     await warmUpBrains(st);
     await warmUpBrains(st);
     expect(vi.mocked(generate).mock.calls.map((c) => (c[0] as Brain).id)).toEqual(['local']);
+    // never a backup for a warm-up (it must not spend money on a cloud brain)
+    expect(vi.mocked(generate).mock.calls[0]![2]).toMatchObject({ noFallback: true });
   });
 });

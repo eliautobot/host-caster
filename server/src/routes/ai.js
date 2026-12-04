@@ -6,6 +6,7 @@ import { requireUser } from '../auth/session.js';
 import { HttpError } from '../errors.js';
 import { jsonOf, userRequest } from '../net/http.js';
 import { fromAnthropicContent, fromOpenAIToolCalls, readMessages, readTools, toAnthropicMessages, toAnthropicTools, toOpenAIMessages, toOpenAITools, TOOLS_REFUSED } from '../ai/wire.js';
+import { isLocal, mayThink, noteThinker, roomierBudget, showsThinking, stripThinking, tokenBudget } from '../ai/thinking.js';
 import { joinUrl, resolveBrain, upstreamError, upstreamMessage } from './providers.js';
 
 /** The model (or its server) does not take tools: the app asks it the JSON way from then on. */
@@ -19,16 +20,6 @@ const textOf = (content) =>
 
 const anthropicBase = (brain) => String(brain.baseUrl || ANTHROPIC_BASE).replace(/\/+$/, '').replace(/\/v1$/, '');
 
-const LOCAL_PRESETS = new Set(['ollama', 'lmstudio', 'llamacpp', 'vllm', 'jan', 'custom']);
-const PRIVATE_URL = /^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.|\[?::1\]?)/;
-
-/** A model server on the user's machine or network (the app's core/ai/openai.ts decides the same way). */
-const isLocal = (brain) => (brain.preset ? LOCAL_PRESETS.has(brain.preset) : PRIVATE_URL.test(String(brain.baseUrl ?? '')));
-const isOllama = (brain) => brain.preset === 'ollama' || /:11434(\/|$)/.test(String(brain.baseUrl ?? ''));
-
-/** Reasoning blocks some local models print before the answer. */
-const stripThinking = (text) => text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*?<\/think>/i, '').trim();
-
 async function openaiChat(ctx, brain, req) {
   const url = joinUrl(brain.baseUrl, 'chat/completions');
   const headers = { 'content-type': 'application/json', accept: 'application/json' };
@@ -36,7 +27,8 @@ async function openaiChat(ctx, brain, req) {
   const body = {
     model: brain.model,
     messages: [{ role: 'system', content: req.system }, ...toOpenAIMessages(req.messages)],
-    max_tokens: req.maxTokens,
+    // a model that may think keeps thinking, with room for its thoughts on top of the reply's length (ai/thinking.js)
+    max_tokens: tokenBudget(req.maxTokens, !req.ping && mayThink(brain)),
     stream: false,
   };
   if (req.tools) {
@@ -48,32 +40,36 @@ async function openaiChat(ctx, brain, req) {
   // JSON mode: cloud APIs handle it; local servers loop on it (Ollama + small models: "token repeat limit") or want a
   // json_schema (LM Studio). The prompt asks for JSON and the app's parser is tolerant, so skip it locally.
   if (req.json && !isLocal(brain) && !req.tools) body.response_format = { type: 'json_object' };
-  // radio lines need no chain of thought (thinking models on Ollama answer at once)
-  if (isOllama(brain)) body.reasoning_effort = 'none';
+  const setBudget = (n) => {
+    if (body.max_completion_tokens !== undefined) body.max_completion_tokens = n;
+    else body.max_tokens = n;
+  };
 
-  // Providers differ: newer OpenAI models want max_completion_tokens, some servers reject response_format,
-  // temperature or reasoning_effort. Adjust and retry on an error that names the field.
+  // Providers differ: newer OpenAI models want max_completion_tokens, some servers reject response_format or
+  // temperature. Adjust and retry on an error that names the field.
   let roomy = false;
   for (let attempt = 0; attempt < 5; attempt++) {
-    const res = await userRequest(ctx, url, { method: 'POST', headers, body: JSON.stringify(body), timeoutMs: 90000 });
+    // the app gave up (whenGone): no more tries, and the one running stops
+    const res = await userRequest(ctx, url, { method: 'POST', headers, body: JSON.stringify(body), timeoutMs: 90000, signal: req.signal });
     if (res.status >= 200 && res.status < 300) {
       const j = jsonOf(res);
       const choice = j?.choices?.[0];
       if (!choice) throw new HttpError(502, 'upstream_error', 'The model returned no choices');
+      if (showsThinking(j)) noteThinker(brain);
       const text = stripThinking(textOf(choice.message?.content));
       const toolCalls = req.tools ? fromOpenAIToolCalls(choice.message) : [];
       if (toolCalls.length) return { text, toolCalls, model: j.model ?? brain.model, usage: j.usage };
       const thought = Boolean(choice.message?.reasoning || choice.message?.reasoning_content);
-      // a thinking model that spent the whole budget thinking: once more with room for the answer
-      if (!text && thought && choice.finish_reason === 'length' && !roomy) {
+      // a thinking model that spent the whole budget thinking (its thoughts are not always sent back): once more with
+      // room for the answer, and the model gets that room from now on
+      if (!text && choice.finish_reason === 'length' && !roomy && !req.ping) {
         roomy = true;
-        const room = Math.min(4096, Math.max(1024, req.maxTokens * 4));
-        if (body.max_completion_tokens !== undefined) body.max_completion_tokens = room;
-        else body.max_tokens = room;
+        noteThinker(brain);
+        setBudget(roomierBudget(req.maxTokens, Number(body.max_completion_tokens ?? body.max_tokens) || req.maxTokens));
         continue;
       }
       if (!text) {
-        throw new HttpError(502, 'upstream_error', thought ? 'The model spent its answer thinking. Pick a model without thinking.' : 'The model returned an empty answer');
+        throw new HttpError(502, 'upstream_error', thought ? 'The model spent its answer thinking and ran out of room. Try again, or pick a faster model.' : 'The model returned an empty answer');
       }
       return { text, model: j.model ?? brain.model, usage: j.usage };
     }
@@ -87,8 +83,6 @@ async function openaiChat(ctx, brain, req) {
       delete body.response_format;
     } else if (named && msg.includes('temperature') && body.temperature !== undefined) {
       delete body.temperature;
-    } else if (named && msg.includes('reasoning') && body.reasoning_effort !== undefined) {
-      delete body.reasoning_effort;
     } else {
       throw upstreamError(res, brain.name || 'The model');
     }
@@ -112,6 +106,7 @@ async function anthropicChat(ctx, brain, req) {
     headers: { 'content-type': 'application/json', 'x-api-key': brain.apiKey, 'anthropic-version': ANTHROPIC_VERSION },
     body: JSON.stringify(body),
     timeoutMs: 90000,
+    signal: req.signal,
   });
   if (res.status < 200 || res.status >= 300) {
     if (req.tools && res.status === 400 && TOOLS_REFUSED.test(upstreamMessage(res, ''))) throw toolsUnsupported(brain.name);
@@ -147,14 +142,18 @@ export async function aiRoutes(app) {
     if (brain.kind === 'chatgpt') {
       // the signed-in user's own ChatGPT plan (never another user's: the session picks the account)
       if (!brain.model) throw new HttpError(400, 'invalid_brain', 'Pick a model first');
-      return app.chatgpt.chat(user.id, {
-        model: brain.model,
-        system: String(req.body?.system ?? ''),
-        messages: readMessages(req.body),
-        tools: readTools(req.body),
-        json: req.body?.json === true,
-        force: req.body?.force === true,
-      });
+      return app.chatgpt.chat(
+        user.id,
+        {
+          model: brain.model,
+          system: String(req.body?.system ?? ''),
+          messages: readMessages(req.body),
+          tools: readTools(req.body),
+          json: req.body?.json === true,
+          force: req.body?.force === true,
+        },
+        { signal: whenGone(reply) },
+      );
     }
     if (brain.kind === 'hostcaster') {
       // online edition: Host-Caster AI, included with the plan (the server picks the model, the platform key pays)
@@ -185,6 +184,10 @@ export async function aiRoutes(app) {
       json: req.body?.json === true,
       maxTokens,
       temperature: typeof req.body?.temperature === 'number' ? req.body.temperature : undefined,
+      // a warm-up: it only checks the model answers, so its budget stays exact (no room for thinking, no second try)
+      ping: req.body?.ping === true,
+      // the app stopped waiting (it gave up, the listener moved on): the provider call stops, no more tries
+      signal: whenGone(reply),
     };
     return brain.kind === 'anthropic' ? anthropicChat(ctx, brain, chatReq) : openaiChat(ctx, brain, chatReq);
   });

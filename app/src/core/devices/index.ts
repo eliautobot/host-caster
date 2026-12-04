@@ -104,6 +104,12 @@ function onWake(cb: () => void): () => void {
   };
 }
 
+/** a line for the console and, in the desktop app, its log file (logs/desktop.log) */
+function devicesLog(line: string): void {
+  console.warn(`[hostcaster] devices: ${line}`);
+  desktop?.log?.('warn', `devices: ${line}`);
+}
+
 /** The app's Your devices. Start it after sign-in (`devices.start()`), stop it at sign-out. */
 export const devices = new DevicesService({
   client: createDevicesClient(),
@@ -115,6 +121,10 @@ export const devices = new DevicesService({
   songPlatform: () => devicePlatform(),
   baseUrl: () => api.baseUrl,
   onWake,
+  // the desktop and phone apps have one window: a replaced hub socket is never another tab of theirs
+  singleWindow: () => isNative || isDesktop,
+  visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+  log: devicesLog,
   onReachable: (cb) => api.on('probe', () => api.available && cb()),
 });
 

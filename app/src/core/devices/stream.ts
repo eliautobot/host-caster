@@ -9,7 +9,7 @@
 import { deviceFetch } from '../ai/http';
 import { setThisDevice } from '../ai/choices';
 import { setModelLinks } from '../ai/route';
-import { desktop, isDesktop } from '../native/desktop';
+import { desktop, helperFetch, isDesktop } from '../native/desktop';
 import { isNative } from '../native/platform';
 import { DeviceOfflineError, PlaybackError } from '../player/errors';
 import type { PlayerState, Track } from '../types';
@@ -28,6 +28,7 @@ import { fetchThroughDevice } from './modelFetch';
 import { localProvider, modelShare } from './modelShare';
 import { Server } from './serve';
 import { setServingSongs } from './serving';
+import { waitForPresence } from './presence';
 import type { DeviceHub, DevicesState } from './types';
 
 export type { LinkContext } from './link/context';
@@ -61,6 +62,9 @@ export function startLinks(ctx: LinkContext): LinkManager {
     me: () => ctx.hub.me ?? undefined,
     deviceName: (id) => ctx.deviceName(id),
     online: (id) => ctx.isOnline(id) || links.hasLink(id),
+    waitOnline: (id, signal) => waitForPresence(ctx.hub, () => ctx.isOnline(id) || links.hasLink(id), { signal }),
+    wake: () => ctx.hub.wake?.(),
+    connected: () => ctx.hub.connected,
     fetch: (deviceId, provider, req, signal) => fetchThroughDevice(links, deviceId, provider, req, signal),
   });
   setRemoteLookup({ name: (id) => ctx.deviceName(id), available: (id) => ctx.isOnline(id) || links.hasLink(id) });
@@ -131,6 +135,11 @@ export function wireLinks(host: LinkHost): () => void {
     approved: (id) => approvedIn(host.state, id),
     provider: localProvider,
     fetch: (url, init) => deviceFetch(url, init),
+    // the desktop app runs ChatGPT plan brains placed on this computer in its local helper (its ChatGPT sign-in)
+    planChat: isDesktop
+      ? (chat, signal) =>
+          helperFetch('/api/ai/chat', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(chat), signal })
+      : undefined,
   });
   gateway.onActive((n) => modelShare.setActive(n));
   let modelsOn = false;
@@ -144,7 +153,8 @@ export function wireLinks(host: LinkHost): () => void {
     const ready = s.phase === 'ready' && Boolean(s.me);
     // this device's per-device choices of brains, voices and ears apply while it is on Your devices
     setThisDevice(ready ? s.me!.id : undefined);
-    if (ready) modelShare.start(s.me!.id, isDesktop || isNative);
+    // the desktop and phone apps answer model requests (a browser only when a test makes it share like the desktop app)
+    if (ready) modelShare.start(s.me!.id, s.canServe || isDesktop || isNative, isDesktop);
     else modelShare.stop();
     // a device came online or went offline: the models that run on it are checked again (their status on the cards)
     const nowOnline = s.devices
@@ -276,8 +286,12 @@ export async function remoteSongUrl(track: Track): Promise<string> {
   const cur = currentLinks();
   if (!cur) throw new PlaybackError(`Connect this device in Settings, Your devices, to play music from ${remoteDeviceName(track.ref)}`, 'failed');
   const { ctx, links } = cur;
-  if (!ctx.isOnline(ref.deviceId) && !links.hasLink(ref.deviceId)) throw new DeviceOfflineError(offlineText(track.ref));
   const opening = Date.now();
+  // presence may be behind (this device's hub reconnecting, that device just back): wake the hub, wait a little
+  if (!(await waitForPresence(ctx.hub, () => ctx.isOnline(ref.deviceId) || links.hasLink(ref.deviceId)))) {
+    logRemote(`remote song ${remoteLogLabel(track.ref)} failed: offline (hub ${ctx.hub.connected ? 'connected' : 'not connected'}, waited ${Date.now() - opening} ms)`);
+    throw new DeviceOfflineError(offlineText(track.ref));
+  }
   try {
     await links.ensure(ref.deviceId);
   } catch (err) {

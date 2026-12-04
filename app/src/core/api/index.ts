@@ -27,6 +27,8 @@ export {
   isIncludedCode,
   hoursText,
   planSiteName,
+  lastPlan,
+  setLastPlan,
   type AdminSummary,
   type BillingStatus,
   type MeterCategory,

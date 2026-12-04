@@ -2,9 +2,9 @@
 // gateway.ts). Its own switch, apart from "Share my music": "Let my other devices use the models on this computer"
 // (kv `models:serve`, this device only; on unless turned off). It serves while the switch is on, this is an app (the
 // desktop or phone app; a browser tab never serves) and at least one brain, voice or speech-to-text provider of the
-// account is placed on this device (runsOn).
+// account is placed on this device (runsOn); a ChatGPT plan brain counts in the desktop app, which runs it.
 import { liveQuery, type Subscription } from 'dexie';
-import { canRunOn, type ModelKind } from '../ai/place';
+import { isPlanBrain, placeable, type ModelKind } from '../ai/place';
 import { db } from '../db/db';
 import { kvGet, kvSet } from '../db/kv';
 import { createEmitter } from '../util/emitter';
@@ -25,8 +25,9 @@ export interface ModelShareState {
 
 type Row = { kind: string; baseUrl?: string; runsOn?: { deviceId: string } | null };
 
-/** providers of a list placed on device `me` */
-export const placedOn = (kind: ModelKind, rows: Row[], me: string): number => rows.filter((r) => r.runsOn?.deviceId === me && canRunOn(kind, r)).length;
+/** providers of a list placed on device `me` (ChatGPT plan brains only where `plans`: the desktop app runs them) */
+export const placedOn = (kind: ModelKind, rows: Row[], me: string, plans = false): number =>
+  rows.filter((r) => r.runsOn?.deviceId === me && placeable(kind, r) && (plans || !isPlanBrain(kind, r))).length;
 
 class ModelShare {
   private s: ModelShareState = { enabled: true, placed: 0, canServe: false, active: 0 };
@@ -55,8 +56,8 @@ class ModelShare {
     return this.s.enabled && this.s.canServe && this.s.placed > 0;
   }
 
-  /** watch this device's placed providers (`me` = its id on Your devices) */
-  start(me: string, canServe: boolean): void {
+  /** watch this device's placed providers (`me` = its id on Your devices; `plans`: it runs ChatGPT plan brains) */
+  start(me: string, canServe: boolean, plans = false): void {
     this.set({ canServe });
     if (!this.loaded) {
       this.loaded = true;
@@ -69,7 +70,7 @@ class ModelShare {
     this.me = me;
     this.sub = liveQuery(async () => {
       const [brains, voices, stt] = await Promise.all([db.brains.toArray(), db.voices.toArray(), sttRows()]);
-      return placedOn('brain', brains, me) + placedOn('voice', voices, me) + placedOn('stt', stt, me);
+      return placedOn('brain', brains, me, plans) + placedOn('voice', voices, me) + placedOn('stt', stt, me);
     }).subscribe({ next: (placed) => this.set({ placed }), error: () => undefined });
   }
 

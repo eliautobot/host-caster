@@ -48,8 +48,13 @@ export interface CallBrain {
   greeting(): HostLine[];
   /** the short words said before code's read-back ("Okay."): voiced ahead so they play at once */
   acks?(): HostLine[];
-  reply(said: string, history: CallLine[], opts: { signal: AbortSignal; onLookup: () => void }): Promise<TurnReply>;
-  holdLine(): HostLine;
+  /**
+   * onWaking: the brain's model may be loading (a local model that has not answered lately): what to show meanwhile.
+   * onThinking: the brain thinks before it answers: shown thinking from `since` until the reply arrives.
+   */
+  reply(said: string, history: CallLine[], opts: { signal: AbortSignal; onLookup: () => void; onWaking?: (text: string) => void; onThinking?: (since: number) => void }): Promise<TurnReply>;
+  /** a line that holds the call while the answer is on its way: a lookup (default), or a brain still thinking */
+  holdLine(why?: 'lookup' | 'thinking'): HostLine;
   stillThere(): HostLine;
   wrapUp(): HostLine;
   signOff(): HostLine;
@@ -128,9 +133,11 @@ export interface CallLimits {
   warnMs: number;
   /** a lookup that is not done this long after it started: the host holds the line */
   holdAfterMs: number;
+  /** a brain still thinking after this long (no lookup): the host says they are thinking it over */
+  thinkHoldAfterMs: number;
 }
 
-export const DEFAULT_LIMITS: CallLimits = { stillThereMs: 12_000, wrapUpMs: 30_000, maxMs: 20 * 60_000, warnMs: 18 * 60_000, holdAfterMs: 2500 };
+export const DEFAULT_LIMITS: CallLimits = { stillThereMs: 12_000, wrapUpMs: 30_000, maxMs: 20 * 60_000, warnMs: 18 * 60_000, holdAfterMs: 2500, thinkHoldAfterMs: 6000 };
 
 export interface CallMetrics {
   /** tap -> the first word of the pickup line */
@@ -158,6 +165,10 @@ export interface CallState {
   endedReason?: EndReason;
   /** a lookup is running for this turn */
   lookingUp?: boolean;
+  /** "Waking up gemma-4-26b on Windows PC…": the brain's model is loading for this turn */
+  waking?: string;
+  /** the brain is thinking about its answer (since this time; a thinking model), until the reply arrives */
+  thinkingSince?: number;
   metrics: CallMetrics;
 }
 
@@ -431,20 +442,31 @@ export class CallSession {
 
   /** The brain's reply to the listener's words; undefined when cut off (barge-in, typed words, hang up). */
   private async think(said: string): Promise<TurnReply | undefined> {
-    this.set({ status: 'thinking', notice: undefined, lookingUp: false });
+    this.set({ status: 'thinking', notice: undefined, lookingUp: false, waking: undefined, thinkingSince: undefined });
     const phase = (this.phase = new AbortController());
     const stop = () => phase.abort();
     this.life.signal.addEventListener('abort', stop, { once: true });
     let done = false;
     let held: Promise<void> | undefined;
+    // a slow answer on its way (a lookup, a model waking up, a model thinking it over): the host holds the line
+    const holdSoon = (why: 'lookup' | 'thinking' = 'lookup', after = this.limits.holdAfterMs) =>
+      setTimeout(() => {
+        if (!done && !held && !aborted(phase.signal) && this._state.status === 'thinking') held = this.holdTheLine(phase.signal, why);
+      }, after);
     try {
       const reply = this.deps.brain.reply(said, this._state.lines, {
         signal: phase.signal,
         onLookup: () => {
           this.set({ lookingUp: true });
-          setTimeout(() => {
-            if (!done && !held && !aborted(phase.signal) && this._state.status === 'thinking') held = this.holdTheLine(phase.signal);
-          }, this.limits.holdAfterMs);
+          holdSoon();
+        },
+        onWaking: (text) => {
+          this.set({ waking: text });
+          holdSoon();
+        },
+        onThinking: (since) => {
+          this.set({ thinkingSince: since });
+          holdSoon('thinking', this.limits.thinkHoldAfterMs);
         },
       });
       const r = await Promise.race([reply, new Promise<undefined>((resolve) => phase.signal.addEventListener('abort', () => resolve(undefined)))]);
@@ -457,13 +479,14 @@ export class CallSession {
       return { lines: [{ hostId: this.deps.brain.lead.id, text: "Sorry, I lost my train of thought there. Can you say that again?" }] };
     } finally {
       this.life.signal.removeEventListener('abort', stop);
-      if (this.live) this.set({ lookingUp: false });
+      if (this.live) this.set({ lookingUp: false, waking: undefined, thinkingSince: undefined });
     }
   }
 
   /** "One sec, let me pull that up" while a lookup runs; the status stays 'thinking' for the screen. */
-  private async holdTheLine(signal: AbortSignal): Promise<void> {
-    const line = this.deps.brain.holdLine();
+  private async holdTheLine(signal: AbortSignal, why: 'lookup' | 'thinking' = 'lookup'): Promise<void> {
+    // a lookup started while the brain was thinking: the lookup's words
+    const line = this.deps.brain.holdLine(this._state.lookingUp ? 'lookup' : why);
     this.add('host', line.text, line.hostId);
     this.set({ speakingHostId: line.hostId, caption: line.text });
     await this.deps.mouth.say([line], { signal, onLine: () => undefined }).catch(() => undefined);

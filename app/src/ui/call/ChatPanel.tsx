@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookHeart, Flag, MessageCircle, Search, Send, X } from 'lucide-react';
+import { BookHeart, Brain, Flag, MessageCircle, Search, Send, X } from 'lucide-react';
 import type { ActionRecord } from '@/core/actions';
 import { hostChat, type ChatMessage } from '@/core/call';
 import { useHostChat } from '@/state/call';
@@ -29,9 +29,28 @@ function NewCard({ action }: { action: ActionRecord }) {
   );
 }
 
+/** "Thinking… 12 s": shown from the moment a thinking brain starts on the answer until its reply arrives. */
+export function ThinkingFor({ since }: { since: number }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const secs = Math.max(0, Math.floor((now - since) / 1000));
+  return (
+    <span className="aw-chat__looking aw-chat__thinking">
+      <Brain aria-hidden /> Thinking…
+      {/* the count is for the eye; a screen reader hears "thinking" once */}
+      {secs >= 1 && <span aria-hidden className="aw-chat__thinking-time">{secs} s</span>}
+    </span>
+  );
+}
+
 function Thread({ messages }: { messages: ChatMessage[] }) {
   const hosts = useHosts((h) => h.hosts);
   const lookingUp = useHostChat((s) => s.lookingUp);
+  const waking = useHostChat((s) => s.waking);
+  const thinkingSince = useHostChat((s) => s.thinkingSince);
   const pending = useTracker((t) => t.pending);
   const refreshPending = useTracker((t) => t.refreshPending);
   const station = useActiveStation();
@@ -70,11 +89,17 @@ function Thread({ messages }: { messages: ChatMessage[] }) {
                 </span>
               )}
               {m.pending && !m.text ? (
-                <span className="aw-chat__bubble aw-chat__typing" aria-label={`${h?.name ?? 'The host'} is typing`}>
+                <span className="aw-chat__bubble aw-chat__typing" aria-label={`${h?.name ?? 'The host'} is ${thinkingSince && !lookingUp && !waking ? 'thinking' : 'typing'}`}>
                   {lookingUp ? (
                     <span className="aw-chat__looking">
                       <Search aria-hidden /> Looking it up...
                     </span>
+                  ) : waking ? (
+                    // a local model loading for this answer (it can take a minute or two)
+                    <span className="aw-chat__looking">{waking}</span>
+                  ) : thinkingSince ? (
+                    // a thinking model working on this answer: shown until the reply arrives
+                    <ThinkingFor since={thinkingSince} />
                   ) : (
                     <span className="aw-chat__dots" aria-hidden>
                       <i />

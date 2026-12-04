@@ -2,12 +2,14 @@
 // LM Studio, llama.cpp, vLLM and any custom server.
 import type { Brain, GenerateRequest } from '../types';
 import { getJson, joinUrl, postJson, ProviderError, type FetchOpts } from './http';
+import { mayThink, noteThinker, ranOutThinking, roomierBudget, showsThinking, tokenBudget } from './thinking';
 
 interface ChatResponse {
   choices?: { message?: { content?: string | null; reasoning_content?: string; reasoning?: string }; finish_reason?: string }[];
+  usage?: { completion_tokens_details?: { reasoning_tokens?: number } };
 }
 
-/** Ollama: thinking models (gemma4, qwen3, deepseek-r1) answer at once with reasoning_effort "none". */
+/** Ollama's server (its default port, or the preset). */
 export function isOllama(brain: Brain): boolean {
   return brain.preset === 'ollama' || /:11434(\/|$)/.test(brain.baseUrl ?? '');
 }
@@ -32,7 +34,8 @@ export function isLocal(brain: Brain): boolean {
 
 /** Removes reasoning blocks some local models print before the answer. */
 export function stripThinking(text: string): string {
-  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*?<\/think>/i, '').trim();
+  // a block cut off at the token limit has no end tag: everything after its start is thinking
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*?<\/think>/i, '').replace(/<think>[\s\S]*$/i, '').trim();
 }
 
 export async function openaiChat(brain: Brain, req: GenerateRequest, opts: FetchOpts): Promise<string> {
@@ -40,50 +43,64 @@ export async function openaiChat(brain: Brain, req: GenerateRequest, opts: Fetch
   const url = joinUrl(brain.baseUrl, 'chat/completions');
   // OpenAI's newer models only take max_completion_tokens; everyone else knows max_tokens.
   const tokenKey = brain.preset === 'openai' ? 'max_completion_tokens' : 'max_tokens';
+  const want = req.maxTokens ?? 400;
+  // a model that may think keeps thinking, with room for its thoughts on top of the reply's length
+  // (a ping only checks the model answers: its budget stays exact, and a cut-off answer is answer enough)
+  const thinks = !req.ping && (await mayThink(brain));
   const body: Record<string, unknown> = {
     model: brain.model,
     messages: [{ role: 'system', content: req.system }, ...req.messages],
-    [tokenKey]: req.maxTokens,
+    [tokenKey]: tokenBudget(want, thinks),
     stream: false,
   };
   if (brain.temperature !== undefined) body.temperature = brain.temperature;
   // JSON mode: cloud APIs handle it well; local servers either loop on it (Ollama + small models) or want a
   // json_schema instead (LM Studio). The prompt asks for JSON and the parser is tolerant, so skip it locally.
   if (req.json && !isLocal(brain)) body.response_format = { type: 'json_object' };
-  // radio lines need no chain of thought: it only adds seconds (and can eat the whole token budget)
-  if (isOllama(brain)) body.reasoning_effort = 'none';
-  // OpenRouter's switch for the same (thinking models answered in half the time, and stopped leaving empty answers)
-  if (brain.preset === 'openrouter' || /^https:\/\/openrouter\.ai\//.test(brain.baseUrl)) body.reasoning = { enabled: false };
-  let res: ChatResponse;
-  try {
-    res = await postJson<ChatResponse>(url, body, headers(brain), opts);
-  } catch (err) {
-    // Some servers reject response_format, temperature or reasoning_effort: retry once without them.
-    const refused =
-      err instanceof ProviderError && ((err.status === 400 && /response_format|json|temperature|reasoning/i.test(err.message)) || /repeat|loop/i.test(err.message));
-    if (refused && err instanceof ProviderError) {
-      delete body.response_format;
-      if (/temperature/i.test(err.message)) delete body.temperature;
-      if (/reasoning/i.test(err.message)) {
-        delete body.reasoning_effort;
-        delete body.reasoning;
-      }
-      res = await postJson<ChatResponse>(url, body, headers(brain), opts);
-    } else throw err;
-  }
+  let res = await postRefused<ChatResponse>(brain, url, body, opts);
   let choice = res.choices?.[0];
+  if (showsThinking(res)) noteThinker(brain);
   // a thinking model that spent the whole budget thinking (its thoughts are not always sent back): once more with room
-  if (!stripThinking(choice?.message?.content ?? '') && choice?.finish_reason === 'length') {
-    body[tokenKey] = Math.min(4096, Math.max(1024, (req.maxTokens ?? 400) * 4));
+  if (!req.ping && ranOutThinking(res, stripThinking(choice?.message?.content ?? ''))) {
+    noteThinker(brain);
+    body[tokenKey] = roomierBudget(want, Number(body[tokenKey]) || want);
     res = await postJson<ChatResponse>(url, body, headers(brain), opts);
     choice = res.choices?.[0];
   }
   const text = stripThinking(choice?.message?.content ?? '');
   if (!text) {
     const thought = Boolean(choice?.message?.reasoning || choice?.message?.reasoning_content);
-    throw new ProviderError(thought ? 'The model spent its answer thinking. Pick a model without thinking, or a faster one.' : 'The model returned an empty answer');
+    throw new ProviderError(thought ? 'The model spent its answer thinking and ran out of room. Try again, or pick a faster model.' : 'The model returned an empty answer');
   }
   return text;
+}
+
+/**
+ * Sends the request; a server that refuses a field it does not know (response_format, temperature) or loops in JSON
+ * mode gets it again without that field, a few times at most. `refusal` sees each error
+ * first (the agent's step turns a refusal of tools into its own error).
+ */
+export async function postRefused<T = ChatResponse>(brain: Brain, url: string, body: Record<string, unknown>, opts: FetchOpts, refusal?: (err: ProviderError) => void): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await postJson<T>(url, body, headers(brain), opts);
+    } catch (err) {
+      if (!(err instanceof ProviderError)) throw err;
+      refusal?.(err);
+      if (attempt >= 3) throw err;
+      const named = err.status === 400 || err.status === 422;
+      let changed = false;
+      if (body.response_format && ((named && /response_format|json/i.test(err.message)) || /repeat|loop/i.test(err.message))) {
+        delete body.response_format;
+        changed = true;
+      }
+      if (named && /temperature/i.test(err.message) && body.temperature !== undefined) {
+        delete body.temperature;
+        changed = true;
+      }
+      if (!changed) throw err;
+    }
+  }
 }
 
 export async function openaiModels(brain: Brain, opts: FetchOpts): Promise<string[]> {

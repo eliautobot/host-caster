@@ -16,14 +16,20 @@ const touch = () => typeof navigator !== 'undefined' && (navigator.maxTouchPoint
 
 /**
  * Known out of reach before anyone talks: it runs on another device that is offline right now, at an address only
- * that device reaches (its localhost), with no fallback. Anything less certain is tried (the route decides).
+ * that device reaches (its localhost), with no fallback. Anything less certain is tried (the route decides). Presence
+ * is known only while this device's hub is connected; otherwise the hub is woken and the route waits for it.
  */
 export function knownUnreachable(p: SttProvider): boolean {
   const at = runsOnOf('stt', p);
   const links = modelLinks();
   if (!at || !links || p.fallbackId) return false;
   const me = links.me();
-  return Boolean(me) && at.deviceId !== me && !links.online(at.deviceId) && isLoopbackAddress(p.baseUrl);
+  if (!me || at.deviceId === me || links.online(at.deviceId) || !isLoopbackAddress(p.baseUrl)) return false;
+  if (links.connected?.() === false) {
+    links.wake?.();
+    return false;
+  }
+  return true;
 }
 
 /** The ears for provider `p`; `backup`: the device's own recognizer (it takes over when `p` is out of reach). */

@@ -53,6 +53,8 @@ export function limitLine(name: string | undefined): string {
 }
 
 export const HOLD_LINES = ['One sec, let me pull that up.', 'Good question. Give me a second to check.', "Hang on, I'm looking that up right now.", 'Let me check that for you, one moment.'] as const;
+/** said on a call while a brain that thinks first is still thinking (nothing is being looked up) */
+export const THINK_HOLD_LINES = ['Good question. Let me think about that for a second.', 'Hmm, give me a moment to think.', 'Let me think on that, one sec.'] as const;
 
 /** A station whose hosts have no AI brain: an honest call that still takes song requests and notes. */
 export function noBrainLine(name: string | undefined): string {
@@ -66,6 +68,10 @@ export function noBrainLine(name: string | undefined): string {
 export const NO_BRAIN_REPLY = "Sorry, I can't help with that one while my AI brain is off. I can play a song for you, or write a note down. Set up an AI brain in Settings for the full call.";
 
 export const LOST_LINE = 'Sorry, I lost my train of thought there. Can you say that again?';
+/** said when a local model was still loading at the end of the turn's time (the warm-up keeps going) */
+export const WAKING_LINE = "Sorry, I'm still waking up. Ask me again in a moment.";
+/** the notice under that reply */
+export const WAKING_NOTICE = 'The model is still loading. It answers in a moment.';
 
 const norm = (s: string) =>
   s

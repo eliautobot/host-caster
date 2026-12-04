@@ -16,7 +16,7 @@ const turn = (s: CallSession, ears: FakeEars) => until(() => s.state.status === 
 
 const L = (text: string, hostId = 'maya'): HostLine => ({ hostId, text });
 
-function brain(replies: (said: string, opts: { signal: AbortSignal; onLookup: () => void }) => Promise<TurnReply> | TurnReply = (s) => ({ lines: [L(`You said ${s}.`)] })): CallBrain & { asked: string[] } {
+function brain(replies: (said: string, opts: { signal: AbortSignal; onLookup: () => void; onThinking?: (since: number) => void }) => Promise<TurnReply> | TurnReply = (s) => ({ lines: [L(`You said ${s}.`)] })): CallBrain & { asked: string[] } {
   const asked: string[] = [];
   return {
     asked,
@@ -26,7 +26,7 @@ function brain(replies: (said: string, opts: { signal: AbortSignal; onLookup: ()
       asked.push(said);
       return replies(said, opts);
     },
-    holdLine: () => L('One sec, let me pull that up.'),
+    holdLine: (why) => L(why === 'thinking' ? 'Let me think on that, one sec.' : 'One sec, let me pull that up.'),
     stillThere: () => L('Sam, you still there?'),
     wrapUp: () => L("Sounds like you stepped away. I'll let you go."),
     signOff: () => L('Thanks for calling, Sam. Back to the music!'),
@@ -210,6 +210,43 @@ describe('live call state machine', () => {
     const hold = m.said.indexOf('One sec, let me pull that up.');
     expect(hold).toBeGreaterThan(0);
     expect(hold).toBeLessThan(m.said.findIndex((t) => /dentist/.test(t)));
+    await s.hangUp();
+  });
+
+  it('a brain that thinks first: shown thinking until the reply arrives; a long think gets a "let me think" hold line', async () => {
+    const thinker = brain(async (said, opts) => {
+      opts.onThinking?.(Date.now());
+      await wait(300);
+      return { lines: [L(`Here is my take on ${said}.`)] };
+    });
+    const { s, ears, m } = setup({ brain: thinker, limits: { thinkHoldAfterMs: 120 } });
+    const seen: (number | undefined)[] = [];
+    s.on((st) => st.status === 'thinking' && seen.push(st.thinkingSince));
+    void s.start();
+    await turn(s, ears);
+    await ears.hear('what do you think of jazz');
+    await until(() => m.said.some((t) => /my take/.test(t)));
+    expect(seen.some((v) => typeof v === 'number')).toBe(true);
+    const hold = m.said.indexOf('Let me think on that, one sec.');
+    expect(hold).toBeGreaterThan(0);
+    expect(hold).toBeLessThan(m.said.findIndex((t) => /my take/.test(t)));
+    expect(m.said).not.toContain('One sec, let me pull that up.');
+    expect(s.state.thinkingSince).toBeUndefined();
+    await s.hangUp();
+  });
+
+  it('a quick thinker answers before the hold line is due: no hold line', async () => {
+    const thinker = brain(async (said, opts) => {
+      opts.onThinking?.(Date.now());
+      await wait(20);
+      return { lines: [L(`Quick take on ${said}.`)] };
+    });
+    const { s, ears, m } = setup({ brain: thinker, limits: { thinkHoldAfterMs: 400 } });
+    void s.start();
+    await turn(s, ears);
+    await ears.hear('hello');
+    await until(() => m.said.some((t) => /Quick take/.test(t)));
+    expect(m.said).not.toContain('Let me think on that, one sec.');
     await s.hangUp();
   });
 

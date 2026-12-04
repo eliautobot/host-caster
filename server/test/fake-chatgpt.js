@@ -220,6 +220,14 @@ export async function startFakeChatGPT(opts = {}) {
       for (const k of FORBIDDEN) if (k in body) return unsupported(k);
       if (!Array.isArray(body.input) || body.input.some((m) => m.role === 'system' || m.type === 'message' && m.role === 'system')) return unsupported('input');
       if (state.rejectReasoning && body.reasoning) return unsupported('reasoning.effort');
+      // responsesDelayMs: a slow answer; responsesClosed = requests the server dropped before the answer
+      if (state.responsesDelayMs) {
+        res.once('close', () => {
+          if (!res.writableFinished) state.responsesClosed = (state.responsesClosed ?? 0) + 1;
+        });
+        await new Promise((r) => setTimeout(r, state.responsesDelayMs));
+        if (res.destroyed) return;
+      }
       const fail = state.failNext;
       state.failNext = undefined;
       if (fail === 'limit') return json(res, 429, { error: { code: 'subscription_sharing_usage_limit_exceeded', message: 'limit' } });

@@ -4,26 +4,15 @@
 // remembered per brain (kv). Hard caps: steps and lookups per task, a deadline per task.
 import { generate } from '../ai/generate';
 import { isLocal } from '../ai/openai';
+import { thinksFirst } from '../ai/thinking';
+import { wakesUp } from '../ai/warmth';
 import { extractJson } from '../ai/json';
-import { kvGet, kvSet } from '../db';
 import type { AgentMessage, Brain, ToolCall, ToolSpec } from '../types';
+import { rememberMode, toolMode, type ToolMode } from './mode';
 import { modelStep, TooManyToolsError, ToolsUnsupportedError } from './step';
 import { runTool, TOOL_SPECS, type ToolContext, type ToolName } from './tools';
 
-export type ToolMode = 'native' | 'json';
-
-const modeKey = (brain: Brain) => `agent:mode:${brain.id}:${brain.model ?? ''}`;
-
-export async function toolMode(brain: Brain): Promise<ToolMode> {
-  const row = await kvGet<{ mode: ToolMode; at: number }>(modeKey(brain));
-  // re-check a JSON verdict after 14 days (servers and models gain tool support)
-  if (row?.value?.mode === 'json' && Date.now() - row.value.at < 14 * 86_400_000) return 'json';
-  return 'native';
-}
-
-export async function rememberMode(brain: Brain, mode: ToolMode): Promise<void> {
-  await kvSet(modeKey(brain), { mode, at: Date.now() });
-}
+export { rememberMode, toolMode, type ToolMode } from './mode';
 
 /** Where a tool call runs: the model step, whether a tool result was already in the context, and a way to load tools. */
 export interface StepInfo {
@@ -106,6 +95,8 @@ const left = (task: AgentTask) => task.deadline - Date.now();
 
 /** A model step that takes longer than this has hung upstream (a normal one is 1-6 s): it is asked once more. */
 export const STEP_MS = 9000;
+/** the same for a brain that thinks before it answers (its thoughts take their time) */
+export const THINKING_STEP_MS = 45_000;
 
 /**
  * One model call with its own time cap, so one request that hangs at the provider does not eat the whole turn: past
@@ -114,8 +105,8 @@ export const STEP_MS = 9000;
  */
 async function capped<T>(task: AgentTask, call: (opts: { signal?: AbortSignal; timeoutMs: number }) => Promise<T>): Promise<T> {
   const all = Math.max(2000, left(task) - 500);
-  const cap = task.stepMs ?? STEP_MS;
-  if (isLocal(task.brain) || all <= cap + 3000) return call({ signal: task.signal, timeoutMs: all });
+  const cap = task.stepMs ?? ((await thinksFirst(task.brain).catch(() => false)) ? THINKING_STEP_MS : STEP_MS);
+  if (isLocal(task.brain) || wakesUp(task.brain) || all <= cap + 3000) return call({ signal: task.signal, timeoutMs: all });
   const ctl = new AbortController();
   let hung = false;
   const timer = setTimeout(() => {
@@ -173,9 +164,11 @@ function finish(task: AgentTask, raw: unknown, calls: AgentCall[], steps: number
     if (json && typeof json === 'object' && 'done' in (json as Record<string, unknown>)) json = (json as Record<string, unknown>).done;
     text = JSON.stringify(json ?? {});
   } else {
-    // a model that wrapped its answer anyway
+    // a model that wrapped its answer anyway; a lookup written the JSON way is never the answer (the listener must
+    // not see {"tool": ...}: a small model that asks for a tool the turn ends on, or on its last step)
     const a = typeof raw === 'string' ? readAction(raw) : { done: raw };
-    if (a.done !== undefined && !a.tool) text = typeof a.done === 'string' ? a.done : JSON.stringify(a.done);
+    if (a.tool) text = '';
+    else if (a.done !== undefined) text = typeof a.done === 'string' ? a.done : JSON.stringify(a.done);
   }
   return { text, json, calls, steps, mode, ms: Date.now() - t0 };
 }
@@ -322,7 +315,8 @@ export async function runAgent(task: AgentTask): Promise<AgentResult> {
   } catch (err) {
     if (err instanceof TooManyToolsError) return runJson(task, t0);
     if (!(err instanceof ToolsUnsupportedError)) throw err;
-    await rememberMode(task.brain, 'json');
+    // the brain that refused: the backup when it stood in for a device that cannot be reached (not task.brain)
+    await rememberMode(err.brain ?? task.brain, 'json');
     return runJson(task, t0);
   }
 }

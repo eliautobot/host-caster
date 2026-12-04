@@ -201,7 +201,8 @@ export async function askBrain(brain: Brain, said: string, cards: MemoryCard[], 
       return call ? readActions(call.args) : readActions(r.text);
     } catch (err) {
       if (!(err instanceof ToolsUnsupportedError)) throw err;
-      await rememberMode(brain, 'json');
+      // the brain that refused (a backup that stood in for a device that cannot be reached, or this one)
+      await rememberMode(err.brain ?? brain, 'json');
     }
   }
   const { system, user } = learnPrompt(said, cards, now, true);

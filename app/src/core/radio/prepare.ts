@@ -1,9 +1,8 @@
 // Prepares a break before it airs: context packet -> plan -> script -> voice clips. All lines are voiced at once and
 // the break is ready as soon as the script and the FIRST clip are: the rest finish while the first lines play (a
 // cloud voice can take many seconds per request, and that wait should not add up line after line).
-import { isFallback, realBrainId, resolveBrain } from '../ai/brains';
-import { generate } from '../ai/generate';
-import { isLocal } from '../ai/openai';
+import { realBrainId, resolveBrain } from '../ai/brains';
+import { warmUp } from '../ai/warm';
 import { buildContext, summarize } from '../context/context';
 import { answerFollowUp, type FollowUp } from '../agent/followup';
 import type { MemoryChange } from '../memory/commands';
@@ -107,22 +106,15 @@ export async function loadBrains(hosts: Host[]): Promise<Map<string, Brain>> {
   return map;
 }
 
-const warmed = new Set<string>();
-
 /**
  * Wakes the station's local models when it goes on air (a cold Ollama/LM Studio load can take 40 s, longer than a
- * short song): one tiny request each, once per session. Cloud brains are never called for this (they cost money
- * and have no cold start worth paying for).
+ * short song): one tiny request each, without a backup. The record is shared with the chat and calls and runs out
+ * after a while without requests (core/ai/warmth.ts), so a model unloaded since is woken again. Cloud brains are never
+ * called for this (they cost money and have no cold start worth paying for).
  */
 export async function warmUpBrains(station: Station): Promise<void> {
   const brains = await loadBrains(await loadLineup(station)).catch(() => new Map<string, Brain>());
-  for (const brain of brains.values()) {
-    if (warmed.has(brain.id) || isFallback(brain) || brain.kind !== 'openai' || brain.transport === 'server' || !isLocal(brain)) continue;
-    warmed.add(brain.id);
-    void generate(brain, { system: 'Answer with one word.', messages: [{ role: 'user', content: 'Ready?' }], maxTokens: 2 }, { timeoutMs: 90_000 }).catch(() => {
-      warmed.delete(brain.id);
-    });
-  }
+  for (const brain of brains.values()) void warmUp(brain);
 }
 
 /**
