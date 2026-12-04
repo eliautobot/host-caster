@@ -3,6 +3,7 @@
 import { extractJson } from '../ai/json';
 import type { BreakLine, Host } from '../types';
 import { refIds, takeTags } from './lineItems';
+import { hasWordChar } from '../util/words';
 
 const ACTIONS = /laugh|chuckle|giggle|sigh|pause|beat|music|sfx|sound|applause|cheer|smil|grin|clears|whisper|excited|upbeat|warmly|softly|intro|outro|jingle/i;
 
@@ -128,7 +129,8 @@ export function parseScript(raw: string, hosts: Host[], maxLines = 10, ids: read
     const tags = takeTags(text, ids);
     const items = [...new Set([...tags.items, ...fields])];
     const clean = cleanLine(tags.text, names);
-    if (!clean || !/[a-z0-9]/i.test(clean)) return;
+    // a line in any script counts (Cyrillic, Greek, Arabic, CJK...): only a line with no letter or digit at all goes
+    if (!clean || !hasWordChar(clean)) return;
     // the same host twice in a row: join into one line
     const prev = out[out.length - 1];
     if (prev && prev.hostId === host.id && hosts.length > 1) {
@@ -169,7 +171,7 @@ export function parseScript(raw: string, hosts: Host[], maxLines = 10, ids: read
   return out.slice(0, maxLines);
 }
 
-const squash = (s: string) => s.toLowerCase().replace(/[’']/g, "'").replace(/[^a-z0-9']+/g, ' ').trim();
+const squash = (s: string) => s.toLowerCase().replace(/[’']/g, "'").replace(/[^\p{L}\p{M}\p{N}']+/gu, ' ').trim();
 
 /** Small models sometimes repeat the line before theirs first: drop an echo of a transcript line at the start. */
 export function dropEcho(text: string, transcript: string[]): string {
@@ -205,6 +207,6 @@ export function parseTurn(raw: string, speaker: Host, hosts: Host[], transcript:
   const others = hosts.filter((h) => h.id !== speaker.id).map((h) => escapeRe(h.name));
   if (others.length) text = text.split(new RegExp(`\\n\\s*\\**(?:${others.join('|')})\\**\\s*:`, 'i'))[0]!;
   const clean = dropEcho(cleanLine(text, hosts.map((h) => h.name)), transcript);
-  if (!clean || !/[a-z0-9]/i.test(clean)) throw new Error(`${speaker.name}'s brain returned nothing to say`);
+  if (!clean || !hasWordChar(clean)) throw new Error(`${speaker.name}'s brain returned nothing to say`);
   return clean;
 }

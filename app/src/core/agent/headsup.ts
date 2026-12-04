@@ -164,7 +164,7 @@ export function onTopic(say: string, h: Pick<HeadsUp, 'kind' | 'title' | 'fact'>
   const s = say.toLowerCase();
   if (/@|\d{4,}|\b(couldn'?t|could not|can'?t|cannot|unable to) (verify|find|confirm|see)\b|\bnot sure\b/i.test(say)) return false;
   const sender = /from ([A-Z][\w'-]+)/.exec(h.fact)?.[1]?.toLowerCase();
-  const words = h.title.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 3 && !['urgent', 'about', 'meeting', 'event', 'with'].includes(w));
+  const words = h.title.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter((w) => w.length > 3 && !['urgent', 'about', 'meeting', 'event', 'with'].includes(w));
   return h.kind === 'urgent' ? Boolean(sender && s.includes(sender)) : words.some((w) => s.includes(w));
 }
 

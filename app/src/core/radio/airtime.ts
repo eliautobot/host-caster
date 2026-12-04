@@ -61,7 +61,7 @@ export interface TimeLine {
   plain: string;
 }
 
-const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
 
 /**
  * One time-teller per break: the {TIME} slot goes in the LAST line only (once), no other line says the clock time.

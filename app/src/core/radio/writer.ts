@@ -42,7 +42,7 @@ export function writeMode(hosts: Host[], brains: Map<string, Brain>): WriteMode 
   return 'turns';
 }
 
-const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
 
 /** Small models sometimes forget to introduce the next song: add a short intro to the last line. */
 export function ensureIntro(lines: BreakLine[], plan: BreakPlan, packet: ContextPacket): BreakLine[] {

@@ -178,7 +178,7 @@ export function isEcho(heard: string, spoken: string): boolean {
   const w = (s: string) =>
     s
       .toLowerCase()
-      .replace(/[^a-z0-9' ]+/g, ' ')
+      .replace(/[^\p{L}\p{M}\p{N}' ]+/gu, ' ')
       .split(/\s+/)
       .filter((x) => x.length > 2);
   const h = w(heard);

@@ -126,6 +126,14 @@ on-air log), then deletes the old one; `index.html` moves the theme key the same
 
 ## Core modules and their public APIs
 
+`core/util/words.ts`: words in any script. Everything that keeps, compares or matches what hosts and listeners say
+(break lines, memory cards and their de-duplication, song requests, Your list lookups, echo and catchphrase checks)
+counts letters of every alphabet with their marks and digits as word characters (`hasWordChar`, `wordsOf`, Latin
+accents folded), compares Chinese, Japanese and Thai by character pairs (`comparablePieces`), and finds whole words with
+Unicode boundaries (`wholeWordRe`: `\b` only knows ASCII). Song requests are recognized in English, Spanish,
+Portuguese, French, German, Italian and Russian (`radio/requests.ts` ASK). The mixer gives a self-fading service song
+(YouTube, Spotify) that starts while a ramp runs (the duck under the hosts' last line) the rest of that ramp.
+
 `core/player/` (owner: player agent). One singleton `player`:
 ```
 player.load(queue: Track[], startIndex?), play(), pause(), toggle(), next(), prev(), seek(ms), setVolume(0..1)

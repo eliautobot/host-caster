@@ -2,6 +2,7 @@
 // guess at a card's kind, and the dates people say ("next weekend", "on Friday", "November 7") turned into real
 // dates, so a card never says "next weekend" a week later.
 import type { MemoryKind } from '../types';
+import { comparablePieces, wordsOf } from '../util/words';
 
 const DAY = 86_400_000;
 
@@ -16,30 +17,46 @@ const STOP = new Set(
     'a an the and or but so of to in on at for with from by about as is are was were be been being am it its this that these those ' +
     'i im me my mine myself you youre your yours yourself we our us they them their he she him her his hers do does did done have has had ' +
     'will would can could should just really very too also not no yes there here what when where who how which than then if into out up ' +
-    'down over again some any all every each more most much many one get got gets going go goes listener listeners'
+    'down over again some any all every each more most much many one get got gets going go goes listener listeners ' +
+    // Spanish (accents folded, like the words they are checked against; not "son" or "la", English words too)
+    'el los las un una unos unas y o de del al en que es por para con sin se su sus lo le les mi mis te tu tus yo ' +
+    'nos ella ellos ellas muy mas pero como cuando donde este esta esto eso esa ese hay fue ser estar si ya tambien ' +
+    // Russian
+    'и в во не что он она оно они на я с со как а то все всё так его её ее но да ты к у же вы за бы по только мне было ' +
+    'вот от меня еще ещё нет о об из ему теперь когда даже ну ли если уже или ни быть был была были до вас там потом ' +
+    'себя ей может тут где есть для мы тебя их чем сам без тоже себе под будет тогда кто этот эта это эти того тот'
   ).split(' '),
 );
 
-/** A rough stem: "skipped", "skips" and "skipping" all give "skip". */
+/** Latin words (English suffixes); the other scripts are only cut to 5 letters, which keeps most word families */
+const LATIN = /^[a-z0-9]+$/;
+
+/** A rough stem: "skipped", "skips" and "skipping" all give "skip"; "корее" and "кореи" both give "корее"'s 5 letters. */
 export function stem(w: string): string {
   let s = w;
-  for (const suf of ['ing', 'ies', 'ied', 'ed', 'es', 's', 'ly']) {
-    if (s.length > suf.length + 3 && s.endsWith(suf)) {
-      s = s.slice(0, -suf.length);
-      break;
+  if (LATIN.test(s)) {
+    for (const suf of ['ing', 'ies', 'ied', 'ed', 'es', 's', 'ly']) {
+      if (s.length > suf.length + 3 && s.endsWith(suf)) {
+        s = s.slice(0, -suf.length);
+        break;
+      }
     }
   }
-  return s.slice(0, 5);
+  return [...s].slice(0, 5).join('');
 }
 
-/** Content words (lower case, stemmed), no small words. */
+/**
+ * Content words (lower case, stemmed), no small words, in any script: a card written in Russian, Greek or Arabic is
+ * found by its topic like one in English. Chinese, Japanese and Thai, written without spaces, compare by character
+ * pairs.
+ */
 export function contentWords(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[’']/g, '')
-    .split(/[^a-z0-9]+/)
-    .filter((w) => w.length > 1 && !STOP.has(w))
-    .map(stem);
+  return wordsOf(text)
+    .filter((w) => [...w].length > 1 && !STOP.has(w))
+    .flatMap((w) => {
+      const pieces = comparablePieces(w);
+      return pieces.length === 1 ? [stem(w)] : pieces;
+    });
 }
 
 /** How alike two texts are, 0..1 (shared content words). */

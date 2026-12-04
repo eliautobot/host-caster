@@ -134,9 +134,17 @@ export class Mixer {
       a.volume(this.deck(a).value);
       return;
     }
-    // service adapters that fade themselves get the end value once
-    if (ms > 0 && a.rampVolume && !(a instanceof AudioDeck)) {
-      a.rampVolume(this.outputLevel(a, 'target'), ms);
+    // service adapters that fade themselves (YouTube, Spotify) get the end value once, never the 30 ms steps
+    if (a.rampVolume && !(a instanceof AudioDeck)) {
+      if (ms > 0) {
+        a.rampVolume(this.outputLevel(a, 'target'), ms);
+        return;
+      }
+      // set now while a ramp is under way (a song that starts under the hosts' last line, the duck still going
+      // down): where the levels are now, then the rest of the ramp, or it stayed at the level of that moment (loud)
+      a.volume(this.outputLevel(a));
+      const left = Math.max(this.master.remainingMs, this.duck.remainingMs, this.deck(a).remainingMs);
+      if (left > 0) a.rampVolume(this.outputLevel(a, 'target'), left);
       return;
     }
     a.volume(this.outputLevel(a));

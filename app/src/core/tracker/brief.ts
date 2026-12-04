@@ -189,7 +189,7 @@ export async function markListAired(ids: string[], now = Date.now(), asks: strin
 
 /** The my_list lookup (read only): open (or done) items matching words, soonest first. Careful items say so. */
 export async function listSearch(query: string, status: 'open' | 'done' = 'open', now = Date.now()): Promise<{ items: Record<string, unknown>[] }> {
-  const words = query.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2 && w !== 'all')
+  const words = query.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter((w) => w.length > 2 && w !== 'all')
   const rows = (await allItems())
     .filter((i) => (status === 'done' ? i.status === 'done' : isOpen(i, now)))
     .filter((i) => !words.length || words.some((w) => `${i.what} ${i.who ?? ''} ${i.kind}`.toLowerCase().includes(w)))

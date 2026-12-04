@@ -215,7 +215,7 @@ export function factsSheet(plan: BreakPlan, packet: ContextPacket, station: Stat
   return lines.filter(Boolean).join('\n');
 }
 
-const plain = (s: string) => s.toLowerCase().replace(/[’']/g, "'").replace(/[^a-z0-9' ]+/g, ' ').replace(/\s+/g, ' ').trim();
+const plain = (s: string) => s.toLowerCase().replace(/[’']/g, "'").replace(/[^\p{L}\p{M}\p{N}' ]+/gu, ' ').replace(/\s+/g, ' ').trim();
 
 /**
  * Catchphrases already heard in the last few breaks are left out of the host card, so a small model cannot say the

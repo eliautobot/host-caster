@@ -44,7 +44,7 @@ const STOP = new Set(
 const stem = (w: string) => (w.length > 4 ? w.replace(/(?:ing|ed|es|s)$/, '') : w);
 
 export function words(text: string): string[] {
-  return (text.toLowerCase().replace(/[’']/g, '').match(/[a-z0-9]+/g) ?? []).filter((w) => !STOP.has(w)).map(stem);
+  return (text.toLowerCase().replace(/[’']/g, '').match(/[\p{L}\p{M}\p{N}]+/gu) ?? []).filter((w) => !STOP.has(w)).map(stem);
 }
 
 type Doc = { tool: OfferedTool['tool']; terms: Map<string, number> };

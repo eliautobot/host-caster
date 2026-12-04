@@ -3,6 +3,7 @@
 // the yes says something that has not happened. Both are dropped here, sentence by sentence, whatever the prompt did.
 import { contentWords } from '../memory/text'
 import type { ActionTurn } from './callin'
+import { hasWordChar } from '../util/words'
 
 /** Lowercase words only: quotes, punctuation and spacing never hide a copy. */
 export function plainWords(text: string): string[] {
@@ -10,7 +11,7 @@ export function plainWords(text: string): string[] {
     .toLowerCase()
     .replace(/[’‘]/g, "'")
     .replace(/[“”"«»]/g, ' ')
-    .split(/[^a-z0-9']+/)
+    .split(/[^\p{L}\p{M}\p{N}']+/u)
     .map((w) => w.replace(/^'+|'+$/g, ''))
     .filter(Boolean)
 }
@@ -123,7 +124,7 @@ export function linesAroundAction<L extends { text: string }>(lines: L[], t: Act
     if (l.text.trim() === t.line.trim()) continue
     const kept = sentences(l.text).filter((s) => !dropReason(s, t))
     const text = kept.join(' ').trim()
-    if (text && /[a-z0-9]/i.test(text)) out.push(text === l.text ? l : { ...l, text })
+    if (text && hasWordChar(text)) out.push(text === l.text ? l : { ...l, text })
   }
   return out
 }

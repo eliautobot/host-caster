@@ -11,6 +11,7 @@ import { collapseCopies, playableCopy } from '../library/copies';
 import { player } from '../player';
 import type { Track, TrackSummary } from '../types';
 import type { FocusTurn } from './focusLines';
+import { wholeWordRe } from '../util/words';
 
 export interface SongRequest {
   /** what the listener asked for, cleaned up */
@@ -23,18 +24,132 @@ export interface SongRequest {
 
 export { offlineAnswer } from '../devices/remoteInfo';
 
-const INTENT = /\b(play|put on|spin|queue( up)?|request|hear|blast|throw on)\b/i;
-const FILLER =
-  /\b(can|could|would|will|you|please|pls|me|us|some|something|a little|little|bit|of|the song|song|track|tune|by the|next|now|for me|for us|right|after this|i want to|i'd like to|i would like to|love to|let's|lets|hear|play|put on|spin|queue up|queue|request|blast|throw on|again|one more time|maybe|just)\b/gi;
+/**
+ * Asking for a song, in the languages listeners speak most (whole words in any script: JavaScript's \b only knows
+ * Latin letters). English first; then Spanish, Portuguese, French, German, Italian and Russian.
+ */
+const ASK = [
+  'throw on',
+  'put on',
+  'queue up',
+  'play',
+  'spin',
+  'queue',
+  'request',
+  'hear',
+  'blast',
+  // Spanish
+  'quiero escuchar',
+  'ponme',
+  'ponnos',
+  'pon',
+  'reproduce',
+  'tócame',
+  // Portuguese
+  'quero ouvir',
+  'coloca',
+  'põe',
+  'bota',
+  // French
+  'je veux écouter',
+  'mets',
+  'joue',
+  // German
+  'ich will hören',
+  'spiel',
+  'spiele',
+  // Italian
+  'voglio ascoltare',
+  'metti',
+  'suona',
+  // Russian
+  'хочу послушать',
+  'включи',
+  'включите',
+  'поставь',
+  'поставьте',
+  'сыграй',
+  'сыграйте',
+  'запусти',
+  'запустите',
+];
+const INTENT = wholeWordRe(ASK);
+const FILLER = wholeWordRe(
+  [
+    // English (as before)
+    'can',
+    'could',
+    'would',
+    'will',
+    'you',
+    'please',
+    'pls',
+    'me',
+    'us',
+    'some',
+    'something',
+    'a little',
+    'little',
+    'bit',
+    'of',
+    'the song',
+    'song',
+    'track',
+    'tune',
+    'by the',
+    'next',
+    'now',
+    'for me',
+    'for us',
+    'right',
+    'after this',
+    'i want to',
+    "i'd like to",
+    'i would like to',
+    'love to',
+    "let's",
+    'lets',
+    'again',
+    'one more time',
+    'maybe',
+    'just',
+    ...ASK,
+    // the same politeness in the other languages (never words that could be part of a title)
+    'por favor',
+    'puedes',
+    'podrías',
+    'la canción',
+    'canción',
+    "s'il te plaît",
+    "s'il vous plaît",
+    'la chanson',
+    'chanson',
+    'bitte',
+    'das lied',
+    'per favore',
+    'la canzone',
+    'пожалуйста',
+    'можешь',
+    'можно',
+    'песню',
+    'песня',
+    'трек',
+    'мне',
+    'нам',
+  ],
+  'g',
+);
 
+/** Lower case, accents off, brackets ("(Live)") out, every run of non-letters one space; letters of any script stay. */
 export const norm = (s: string) =>
   s
     .toLowerCase()
     .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
+    .replace(/[\u0300-\u036f]/g, '')
     .replace(/[’']/g, '')
     .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
-    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ')
+    .normalize('NFC')
     .trim();
 
 const MOOD = /^(?:(?:more|an?|something|some|really|very|super|kinda|bit)\s+)*(upbeat|chill|chilled|calm|relaxing|relaxed|happy|sad|slow|fast|energetic|mellow|party|dance|dancey|loud|quiet|soft|groovy|funky|romantic|moody|fun|different|else|new|good|nice|old|older|classic|random|anything|whatever|music|songs?|tunes?)(\s+(music|songs?|tunes?|stuff|one|ones|vibes?))?$/;

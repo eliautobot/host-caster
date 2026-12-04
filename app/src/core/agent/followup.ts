@@ -52,7 +52,7 @@ export interface FollowItem {
   headsUp?: HeadsUp;
 }
 
-const words = (s: string) => s.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter((w) => w.length > 2);
+const words = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{M}\p{N} ]+/gu, ' ').split(/\s+/).filter((w) => w.length > 2);
 
 /** The items of the last few breaks (newest first), then the rest of the listener's day. */
 export async function followItems(packet: Pick<ContextPacket, 'calendar' | 'email' | 'news' | 'recentBreaks'>, recent: Break[] = packet.recentBreaks): Promise<FollowItem[]> {

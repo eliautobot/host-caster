@@ -34,7 +34,7 @@ export function lemmas(text: string): string[] {
   return text
     .toLowerCase()
     .replace(/[’']/g, '')
-    .split(/[^a-z0-9]+/)
+    .split(/[^\p{L}\p{M}\p{N}]+/u)
     .map((w) => IRREGULAR[w] ?? w)
     .flatMap((w) => contentWords(w))
 }
