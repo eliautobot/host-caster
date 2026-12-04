@@ -120,6 +120,39 @@ describe('checkForUpdate', () => {
     expect((await checkForUpdate({ installedCode: 10000, now: t0, fetchJson: offline })).kind).toBe('none');
   });
 
+  it('a failed check does not count as one: the next launch or return asks the site again', async () => {
+    const t0 = 6_200_000_000;
+    let asked = 0;
+    const flaky = async () => {
+      asked++;
+      if (asked === 1) throw new Error('offline');
+      return manifest();
+    };
+    expect((await checkForUpdate({ installedCode: 10000, now: t0, fetchJson: flaky })).kind).toBe('none');
+    // a minute later (not an hour): asked again, and the update shows
+    expect((await checkForUpdate({ installedCode: 10000, now: t0 + 60_000, fetchJson: flaky })).kind).toBe('available');
+    expect(asked).toBe(2);
+  });
+
+  it('Check for updates (by hand) asks now and says when the check failed', async () => {
+    const t0 = 6_300_000_000;
+    await checkForUpdate({ installedCode: 10000, now: t0, fetchJson: async () => manifest({ version: '0.1.0', versionCode: 10000 }) });
+    // asked by hand a minute later: the site is asked again (not the hour's saved answer)
+    const fresh = await checkForUpdate({ installedCode: 10000, now: t0 + 60_000, force: true, throwOnFail: true, fetchJson: async () => manifest() });
+    expect(fresh.kind).toBe('available');
+    await expect(
+      checkForUpdate({
+        installedCode: 10000,
+        now: t0 + 120_000,
+        force: true,
+        throwOnFail: true,
+        fetchJson: async () => {
+          throw new Error('offline');
+        },
+      }),
+    ).rejects.toThrow('offline');
+  });
+
   it('no manifest on the site (404) or a broken one clears the saved release', async () => {
     const t0 = 6_500_000_000;
     await checkForUpdate({ installedCode: 10000, now: t0, fetchJson: async () => manifest() });

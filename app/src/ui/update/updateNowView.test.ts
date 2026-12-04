@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DesktopUpdate, DesktopUpdateInstall } from '@/core/native';
-import { CALL_FIRST, DOWNLOAD_HINT, updateNowView } from './updateNowView';
+import { CALL_FIRST, DOWNLOAD_HINT, QUIET_HINT, readyHint, updateNowView } from './updateNowView';
 
 const MB = 1024 * 1024;
 const update = (over: Partial<DesktopUpdate> = {}): DesktopUpdate => ({
@@ -70,6 +70,37 @@ describe('updateNowView (the desktop update card)', () => {
     expect(failed.line).toBe(`The download stopped before the end. Check your connection. ${CALL_FIRST}`);
     // Download only: nothing to wait for
     expect(updateNowView({ update: update({ install: undefined }), callLive: true }).line).toBeUndefined();
+  });
+
+  it('the background download stays calm: its progress, Update now and Later stay (Update now waits for it)', () => {
+    const v = updateNowView({ update: update(), install: state({ phase: 'downloading', background: true, received: 30 * MB, total: 150 * MB }) });
+    expect(v).toMatchObject({ quiet: true, busy: false, canStart: true, later: true, percent: 20, startLabel: 'Update now', hint: QUIET_HINT });
+    expect(v.line).toBe('Downloading in the background: 20% (30.0 MB of 150 MB)');
+    expect(updateNowView({ update: update(), install: state({ phase: 'verifying', background: true }) })).toMatchObject({ quiet: true, busy: false, line: 'Checking the file…' });
+    // a call: the download goes on, its progress stays on the card; installing waits
+    const call = updateNowView({ update: update(), callLive: true, install: state({ phase: 'downloading', background: true, received: 30 * MB, total: 150 * MB }) });
+    expect(call).toMatchObject({ canStart: false, line: 'Downloading in the background: 20% (30.0 MB of 150 MB)' });
+    // after the click it is the person's update: busy as before
+    expect(updateNowView({ update: update(), install: state({ phase: 'downloading', received: 30 * MB, total: 150 * MB }) })).toMatchObject({ quiet: false, busy: true, canStart: false });
+  });
+
+  it('downloaded and checked: Restart to update (Install for the .deb), what it does, that things stay', () => {
+    const v = updateNowView({ update: update(), install: state({ phase: 'ready' }) });
+    expect(v).toMatchObject({ ready: true, busy: false, canStart: true, later: true, startLabel: 'Restart to update', tone: 'success', line: 'Downloaded and checked: ready to install.' });
+    expect(v.hint).toBe(readyHint('windows'));
+    expect(v.hint).toContain('Your stations, hosts, library and sign-in stay.');
+    const deb = updateNowView({ update: update({ install: 'deb', file: 'linux-x64-deb' }), install: state({ phase: 'ready', method: 'deb' }) });
+    expect(deb).toMatchObject({ startLabel: 'Install' });
+    expect(deb.hint).toContain("system's installer");
+    expect(updateNowView({ update: update(), callLive: true, install: state({ phase: 'ready' }) })).toMatchObject({ canStart: false, line: CALL_FIRST });
+    // the ready file of another version does not count
+    expect(updateNowView({ update: update({ version: '0.1.14' }), install: state({ phase: 'ready' }) })).toMatchObject({ ready: false, startLabel: 'Update now' });
+  });
+
+  it('a background download that failed says so and that it tries again; Try again and Download instead', () => {
+    const v = updateNowView({ update: update(), install: state({ phase: 'failed', background: true, code: 'interrupted', message: 'The download stopped before the end. Check your connection.' }) });
+    expect(v).toMatchObject({ failed: true, startLabel: 'Try again', downloadLabel: 'Download instead', canStart: true, later: true });
+    expect(v.line).toBe('The download stopped before the end. Check your connection. Host-Caster tries again by itself later.');
   });
 
   it('ignores the state of another version', () => {

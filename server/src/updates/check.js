@@ -166,7 +166,9 @@ export function createUpdateChecker(app) {
     clearTimeout(timer);
     timer = setTimeout(async () => {
       await check();
-      if (!stopped) schedule(cfg.everyMs);
+      // GitHub did not answer (or the network was down): again sooner than the usual pace
+      const failed = Boolean(readUpdateState(app.db, cfg.repo).error);
+      if (!stopped) schedule(failed ? Math.min(cfg.retryMs, cfg.everyMs) : cfg.everyMs);
     }, ms);
     timer.unref?.();
   };
@@ -174,7 +176,7 @@ export function createUpdateChecker(app) {
   return {
     status,
     check,
-    /** 60 s after the server listens, then every 24 h (nothing when UPDATE_CHECK=off) */
+    /** 60 s after the server listens, then every 6 h, 30 min after a failed check (nothing when UPDATE_CHECK=off) */
     start() {
       if (cfg.enabled && !stopped) schedule(cfg.firstDelayMs);
     },

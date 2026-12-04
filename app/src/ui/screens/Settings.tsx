@@ -1,8 +1,10 @@
-import { Suspense } from 'react';
+import { Suspense, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
 import { useProfile } from '@/state/profile';
 import { useSession } from '@/state/session';
 import { navigate } from '@/state/router';
-import { Button, Card, List, ListRow, SkeletonText } from '../components';
+import { Button, Card, List, ListRow, SkeletonText, toast } from '../components';
+import { checkUpdatesNow, checksForUpdates } from '../update/UpdateNotice';
 import { useIsDesktop } from '../hooks/useMediaQuery';
 import { Page } from '../layout/Page';
 import { LegalLinks } from '../online/legal';
@@ -64,6 +66,26 @@ function SettingsNav({ current }: { current?: string }) {
       ))}
       <LegalLinks className="aw-settings__version aw-settings__legal" />
       <p className="aw-settings__version">Host-Caster {__APP_VERSION__}</p>
+      {checksForUpdates && <CheckForUpdates />}
+    </div>
+  );
+}
+
+/** Android, downloaded from the website: ask for a new version now (the notice shows it when there is one). */
+function CheckForUpdates() {
+  const [busy, setBusy] = useState(false);
+  const check = async () => {
+    setBusy(true);
+    const d = await checkUpdatesNow();
+    setBusy(false);
+    if (d === 'failed') toast({ title: "Couldn't check for updates right now", description: 'Check your connection and try again.' });
+    else if (d.kind === 'none') toast({ tone: 'success', title: 'You have the latest version', description: `Host-Caster ${__APP_VERSION__}` });
+  };
+  return (
+    <div className="aw-settings__version">
+      <Button size="sm" variant="ghost" icon={RefreshCw} loading={busy} onClick={() => void check()}>
+        Check for updates
+      </Button>
     </div>
   );
 }

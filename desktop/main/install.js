@@ -1,6 +1,8 @@
-// "Update now" (Windows installer, Linux AppImage and .deb): after the person's click, the file for this computer from
-// the release manifest (updates.js) is downloaded into <temp>/host-caster-update/<version>/, its size and SHA-256 are
-// checked against the manifest (download.js), and only then is it installed:
+// "Update now" (Windows installer, Linux AppImage and .deb): the file for this computer from the release manifest
+// (updates.js) is downloaded into <temp>/host-caster-update/<version>/ and its size and SHA-256 are checked against the
+// manifest (download.js). That happens in the background as soon as an update is found ("Download updates by
+// themselves", prepare) or at the person's click; either way the file is checked again right before it is installed,
+// and it installs only when the person chooses Restart to update (Update now):
 //   Windows (installed with the Setup): the installer runs silently over this install and starts the new version
 //            (electron-builder NSIS: --updated /S --force-run), then this app quits, also out of the tray.
 //   AppImage: the new AppImage replaces this one (written next to it under a temp name, synced, renamed over it: never a
@@ -48,6 +50,14 @@ const pathOf = (url) => {
     return '';
   }
 };
+
+/** This copy can update itself (installed with the Windows Setup, an AppImage, the .deb), whatever the release. */
+export function updatesItself({ platform = process.platform, env = process.env, execPath = process.execPath, isPackaged = true, exists = existsSync } = {}) {
+  if (!isPackaged) return false;
+  if (platform === 'win32') return exists(join(dirname(execPath), UNINSTALLER));
+  if (platform === 'linux') return Boolean(env.APPIMAGE) || env.HOSTCASTER_INSTALLED_FROM === 'deb' || (execPath.startsWith('/opt/') && exists(DPKG_LIST));
+  return false;
+}
 
 /**
  * How this copy updates itself: 'windows' (installed with the Setup), 'appimage' (runs as an AppImage), 'deb'
@@ -286,19 +296,23 @@ export async function takeMarker(userData, current, now = Date.now()) {
 }
 
 /**
- * At start (and later, for files a running installer still held): every download folder, and an AppImage temp file
- * that a crash left next to the AppImage. `keep` = the folder of an update that is on its way.
+ * At start (and later, for files a running installer still held): the download folders, and an AppImage temp file
+ * that a crash left next to the AppImage. `keep` = the folder of an update that is on its way; `current` (a
+ * versionCode) keeps the folders of newer versions too: a download made before this start (complete or not) is used
+ * again instead of starting over. Folders of this version or older go.
  */
-export async function cleanup({ tempDir, appImage, keep, platform = process.platform } = {}) {
+export async function cleanup({ tempDir, appImage, keep, current, platform = process.platform } = {}) {
   const root = join(tempDir, UPDATE_DIR);
   // never through a link or into someone else's folder
   const ours = await ownFolder(root, platform).catch(() => false);
   const entries = ours ? await readdir(root).catch(() => []) : [];
+  let kept = 0;
   for (const e of entries) {
     const path = join(root, e);
-    if (path !== keep) await rm(path, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
+    if (path === keep || (current && versionCode(e) > current)) kept++;
+    else await rm(path, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
   }
-  if (!keep && ours) await rm(root, { recursive: true, force: true }).catch(() => {});
+  if (!kept && ours) await rm(root, { recursive: true, force: true }).catch(() => {});
   if (appImage) {
     const dir = dirname(appImage);
     for (const e of await readdir(dir).catch(() => [])) {
@@ -310,9 +324,10 @@ export async function cleanup({ tempDir, appImage, keep, platform = process.plat
 // ---- the whole "Update now" ----------------------------------------------------------------------------------------
 
 /**
- * The state the page shows: idle, downloading (received/total bytes), verifying ("Checking the file"), restarting
- * (the new version starts by itself), saved (path: an AppImage in Downloads to open), opened (path: the .deb in the
- * system's installer), failed (code, message; the page offers Try again and Download instead).
+ * The state the page shows: idle, downloading (received/total bytes), verifying ("Checking the file"), ready (downloaded
+ * and checked in the background: Restart to update), restarting (the new version starts by itself), saved (path: an
+ * AppImage in Downloads to open), opened (path: the .deb in the system's installer), failed (code, message; the page
+ * offers Try again and Download instead). `background: true` = the download nobody clicked for (prepare).
  */
 export function createInstaller(opts) {
   const {
@@ -334,8 +349,12 @@ export function createInstaller(opts) {
     progressEveryMs = 250,
   } = opts;
   let state = { phase: 'idle' };
-  let busy = false;
-  let active;
+  /** Update now (Restart to update) is running */
+  let installing = false;
+  /** the background download: { version, promise, abort } */
+  let preparing;
+  /** the file the background download got ready */
+  let readyFile;
   let lastSent = 0;
   const set = (next, { force = true } = {}) => {
     state = next;
@@ -346,32 +365,114 @@ export function createInstaller(opts) {
   };
   const method = (update) => installMethod(update, { platform, env, execPath, isPackaged, exists });
 
+  /**
+   * The update's file in its download folder, checked (size and SHA-256): one already there (the background download,
+   * or one from before this start) is checked again and used; else it is downloaded, going on from what an earlier try
+   * left. Its progress is `background` until the person chose Update now.
+   */
+  async function fetchFile(update, how, { background = false, signal } = {}) {
+    const base = { version: update.version, method: how };
+    const tag = () => (background && !installing ? { background: true } : {});
+    await privateUpdateRoot(tempDir, platform);
+    const dir = downloadDir(tempDir, update.version);
+    const file = join(dir, updateFileName(update, how));
+    if ((await stat(file).catch(() => undefined))?.size === update.size) {
+      set({ ...base, ...tag(), phase: 'verifying' });
+      if ((await sha256File(file).catch(() => '')) === update.sha256) return file;
+      await rm(file, { force: true }).catch(() => {});
+    }
+    set({ ...base, ...tag(), phase: 'downloading', received: 0, total: update.size });
+    return downloadUpdate({
+      url: update.url,
+      sha256: update.sha256,
+      size: update.size,
+      dir,
+      name: updateFileName(update, how),
+      fetch: opts.fetch,
+      followRedirects: opts.followRedirects,
+      keepPart: true,
+      signal,
+      retryDelaysMs: opts.retryDelaysMs,
+      onRetry: (attempt, received) => {
+        log?.warn(`update: the connection dropped at ${received} bytes, trying again (${attempt})`);
+        set({ ...base, ...tag(), phase: 'downloading', received, total: update.size, retry: attempt }, { force: true });
+      },
+      onProgress: (received, total) => set({ ...base, ...tag(), phase: 'downloading', received, total }, { force: received === total }),
+      onVerify: () => set({ ...base, ...tag(), phase: 'verifying' }),
+    });
+  }
+
+  /** the other versions' download folders (a newer release replaced the one downloaded before) */
+  async function dropOtherDownloads(keep) {
+    const root = join(tempDir, UPDATE_DIR);
+    for (const e of await readdir(root).catch(() => [])) {
+      if (join(root, e) !== keep) await rm(join(root, e), { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
+    }
+  }
+
+  /**
+   * Downloads and checks the update in the background, without installing it ("Download updates by themselves"): the
+   * page then says it is ready and Restart to update installs it at once. Quiet when this computer can't update itself
+   * or Update now already runs; one at a time. Resolves the state once it is done (ready, failed or idle when stopped).
+   */
+  function prepare(update) {
+    const how = method(update);
+    if (!how || installing) return Promise.resolve(state);
+    if (preparing) return preparing.version === update.version ? preparing.promise : Promise.resolve(state);
+    // already done for this version: ready (checked once; Update now checks it again), or handed over (the .deb opened
+    // in the system's installer, the AppImage saved to Downloads)
+    if (state.version === update.version && ['ready', 'saved', 'opened', 'restarting'].includes(state.phase)) {
+      if (state.phase !== 'ready' || readyFile === join(downloadDir(tempDir, update.version), updateFileName(update, how))) return Promise.resolve(state);
+    }
+    const base = { version: update.version, method: how };
+    const ctrl = new AbortController();
+    const promise = (async () => {
+      try {
+        log?.info(`update: downloading ${update.version} in the background (${how})`);
+        const file = await fetchFile(update, how, { background: true, signal: ctrl.signal });
+        readyFile = file;
+        await dropOtherDownloads(dirname(file));
+        log?.info(`update: ${update.version} downloaded and checked, ready to install`);
+        if (!installing) set({ ...base, phase: 'ready' });
+      } catch (err) {
+        const e = err instanceof UpdateError ? err : new UpdateError('start', err?.message);
+        if (ctrl.signal.aborted) {
+          log?.info('update: the background download was stopped');
+          if (!installing) set({ phase: 'idle' });
+        } else {
+          log?.warn(`update: the background download failed: ${e.code}${e.detail ? ` (${e.detail})` : ''}`);
+          if (!installing) set({ ...base, background: true, phase: 'failed', code: e.code, message: e.message });
+        }
+      } finally {
+        preparing = undefined;
+      }
+      return state;
+    })();
+    preparing = { version: update.version, promise, abort: () => ctrl.abort() };
+    return promise;
+  }
+
   async function install(update) {
-    if (busy) return state;
+    if (installing) return state;
     const how = method(update);
     if (!how) {
       set({ phase: 'failed', version: update?.version, code: 'no_method', message: REASONS.no_method });
       return state;
     }
-    busy = true;
-    const dir = downloadDir(tempDir, update.version);
-    active = dir;
+    installing = true;
     let marked = false;
     const base = { version: update.version, method: how };
     try {
-      log?.info(`update: downloading ${update.version} (${how})`);
-      set({ ...base, phase: 'downloading', received: 0, total: update.size });
-      await privateUpdateRoot(tempDir, platform);
-      const file = await downloadUpdate({
-        url: update.url,
-        sha256: update.sha256,
-        size: update.size,
-        dir,
-        name: updateFileName(update, how),
-        fetch: opts.fetch,
-        onProgress: (received, total) => set({ ...base, phase: 'downloading', received, total }, { force: received === total }),
-        onVerify: () => set({ ...base, phase: 'verifying' }),
-      });
+      if (preparing) {
+        // the background download is on its way: Update now waits for it (its progress shows) instead of starting over
+        if (state.background) {
+          const { background: _bg, ...rest } = state;
+          set(rest);
+        }
+        await preparing.promise;
+      }
+      log?.info(`update: installing ${update.version} (${how})`);
+      const file = await fetchFile(update, how);
       log?.info(`update: ${update.version} checked (size and SHA-256)`);
       // before the install: the new version reads it at its start
       await writeMarker(userData, { from: version, to: update.version, method: how });
@@ -406,22 +507,33 @@ export function createInstaller(opts) {
       if (marked) await removeMarker(userData);
       set({ ...base, phase: 'failed', code: e.code, message: e.message });
     } finally {
-      busy = false;
-      active = undefined;
+      installing = false;
     }
     return state;
   }
 
   return {
     method,
+    /** Update now works on this computer (Settings shows "Download updates by themselves") */
+    updatesItself: updatesItself({ platform, env, execPath, isPackaged, exists }),
+    prepare,
     install,
+    /** stops the background download (its bytes stay for the next try); Update now is not stopped */
+    stopPreparing: () => preparing?.abort(),
     get state() {
       return state;
     },
     get busy() {
-      return busy;
+      return installing || Boolean(preparing);
     },
-    /** download folders left over (an update on its way keeps its own) */
-    cleanup: () => cleanup({ tempDir, appImage: platform === 'linux' ? env.APPIMAGE : undefined, keep: active, platform }),
+    /** download folders left over: this version's and older ones (newer ones and the one on its way stay) */
+    cleanup: () =>
+      cleanup({
+        tempDir,
+        appImage: platform === 'linux' ? env.APPIMAGE : undefined,
+        keep: preparing ? downloadDir(tempDir, preparing.version) : undefined,
+        current: versionCode(version),
+        platform,
+      }),
   };
 }

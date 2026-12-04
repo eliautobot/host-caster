@@ -159,13 +159,20 @@ and there they work only if that device can reach the same address.
 
 ## Updates
 
-Host-Caster looks for a new version at start and every 6 hours (Settings, Desktop app can turn that off or check now).
-When there is one it says "A new version is ready", on Home and in Settings, Desktop app. Nothing installs until you
-click.
+Host-Caster looks for a new version a few seconds after it starts and every 3 hours, again soon after a check that
+failed (no network yet) and after the computer wakes up (Settings, Desktop app can turn that off or check now). When
+there is one it says "A new version is ready", on Home and in Settings, Desktop app. Nothing installs until you click.
 
-**Update now** (Windows installed with the Setup, the Linux AppImage and the .deb): Host-Caster downloads the file for
-your computer, shows how far it is (percent and MB), checks the file (its size and SHA-256 must match what the release
-published; otherwise it refuses and says why), and then:
+**Downloads by itself** (Windows installed with the Setup, the Linux AppImage and the .deb; Settings, Desktop app:
+"Download updates by themselves", on unless you turn it off): as soon as a new version is found, Host-Caster downloads
+it in the background and checks it, shows how far it is, then says "Downloaded and checked: ready to install" with
+**Restart to update** (**Install** for the .deb). A connection that drops is tried again by itself and the download goes
+on from where it stopped, also after Host-Caster was closed; a download that still fails is tried again later. Clicking
+before it is done waits for that same download.
+
+**Update now / Restart to update**: Host-Caster uses the file it downloaded (or downloads it now, with how far it is in
+percent and MB), checks it again (its size and SHA-256 must match what the release published; otherwise it refuses and
+says why), and then:
 
 - **Windows**: runs the installer silently over your install, in the folder you chose, without an admin prompt, quits
   (also out of the tray) and the new version starts by itself.
@@ -188,7 +195,7 @@ keychain asks before a new one opens the key an older one saved. Choose **Always
 
 **Your data stays.** Updating never touches the data folder (your library, stations, hosts, music folders, settings,
 sign-in; see below): Update now writes only into a temporary folder that only you can open
-(`<temp>/host-caster-update/<version>`, removed at the next start), the AppImage file itself (or Downloads), and one small marker file in the data folder
+(`<temp>/host-caster-update/<version>`, removed once that version runs), the AppImage file itself (or Downloads), and one small marker file in the data folder
 (`update-installed.json`, for the "Updated to" message, removed at the next start). Uninstalling is not needed and not
 advised: the Windows installer and the .deb update in place, and even an uninstall keeps the data folder.
 
@@ -238,9 +245,10 @@ data survives an update: `seed` starts the older version and writes a station (w
 three library songs and a changed theme with the plain IndexedDB API in the page, plus a marker in localStorage and
 "Keep running in the tray" off (desktop-settings.json); `verify` starts the newer version on the same data folder,
 waits for its own database upgrade and checks the version, every seeded thing and the desktop setting; `update`
-clicks **Update now** in Settings, Desktop app of version N against a manifest it serves on 127.0.0.1 for a package
-of version N+1, follows the states, checks that N quits, N+1 starts by itself (its `desktop.log`), says "Updated to"
-once and has the data, then runs `verify` on a fresh start. Each run fails with the list of what is missing.
+has version N find N+1 in a manifest it serves on 127.0.0.1, waits for N to download and check it by itself
+(**Restart to update**), clicks it, follows the states, checks that the package was downloaded once, that N quits, N+1
+starts by itself (its `desktop.log`), says "Updated to" once and has the data, then runs `verify` on a fresh start.
+Each run fails with the list of what is missing.
 
 ```bash
 # from the previous release: its AppImage, then this build's in the same place (Linux: under xvfb-run, or a free

@@ -212,7 +212,8 @@ describe('DevicesService', () => {
     const aId = a.svc.state.me!.id;
     await until(() => Boolean(server.rows.find((r) => r.id === aId)?.catalog), 'A published');
     expect(server.rows.find((r) => r.id === aId)!.catalog!.count).toBe(2);
-    expect(a.svc.state.sharedSongs).toBe(2);
+    // the count on A follows the publish a moment later (a busy machine showed 0 here)
+    await until(() => a.svc.state.sharedSongs === 2, 'A counts what it shares');
     // the sealed catalog says nothing readable
     // (only base64 characters, so no title, artist or file name can show; plain 3-letter words like 'Ada' turn up in
     // random base64 now and then, so the check looks for what base64 never holds: spaces, quotes, dots)

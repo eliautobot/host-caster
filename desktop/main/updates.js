@@ -8,7 +8,9 @@
 //                "linux-x64-deb": {...} } }
 // Later, signed builds can switch to electron-updater with GitHub Releases (autoUpdaterHook below).
 
-export const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
+export const CHECK_EVERY_MS = 3 * 60 * 60 * 1000;
+/** after a check that failed (the network not ready at start, a slow answer): again sooner, then the usual pace */
+export const RETRY_AFTER_MS = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
 export const SNOOZE_MS = 3 * 24 * 60 * 60 * 1000;
 const MAX_NOTES = 5;
 
@@ -104,7 +106,7 @@ export function createUpdates(opts) {
   async function check({ manual = false } = {}) {
     if (!manual && !opts.settings.get().checkUpdates) return undefined;
     try {
-      const res = await opts.fetch(opts.manifestUrl, { signal: AbortSignal.timeout(10_000), cache: 'no-store' });
+      const res = await opts.fetch(opts.manifestUrl, { signal: AbortSignal.timeout(20_000), cache: 'no-store' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const manifest = parseManifest(await res.json());
       if (!manifest) throw new Error('not a release manifest');
@@ -130,11 +132,14 @@ export function createUpdates(opts) {
       last = undefined;
       opts.onUpdate(undefined);
     },
-    start(firstDelayMs = 8000) {
+    /** checks now-ish and then every CHECK_EVERY_MS; a failed check is tried again after RETRY_AFTER_MS */
+    start(firstDelayMs = 8000, { every = CHECK_EVERY_MS, retries = RETRY_AFTER_MS } = {}) {
       clearTimeout(timer);
+      let failed = 0;
       const loop = async () => {
-        await check();
-        timer = setTimeout(loop, CHECK_EVERY_MS);
+        const r = await check();
+        failed = r && !r.checked ? failed + 1 : 0;
+        timer = setTimeout(loop, failed ? retries[Math.min(failed - 1, retries.length - 1)] : every);
         timer.unref?.();
       };
       timer = setTimeout(loop, firstDelayMs);

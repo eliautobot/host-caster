@@ -254,7 +254,7 @@ own computer (Speaches, LocalAI) keeps it all in your home.
 | YouTube | You connect it | Your server reads your playlists with Google's permission; songs play in YouTube's own player, so YouTube sees what you play. |
 | Speech recognition | You call in by voice | Your words go to the browser's or phone's speech service (Chrome uses Google's servers; Android and iOS may work on the device). |
 | Web search | Hosts look things up and **Search the web** is on (section 10) | Only the search words. Which service depends on the server: its owner picks SearXNG, Brave Search or Tavily, or none. |
-| [GitHub](https://github.com) | A server you run yourself, once a day (`UPDATE_CHECK=off` turns it off) | A normal request from the server for the latest Host-Caster release (the address of `UPDATE_REPO`'s latest release, the server's version in the user agent). Nothing about your accounts. The online edition never makes it. |
+| [GitHub](https://github.com) | A server you run yourself, every 6 hours (`UPDATE_CHECK=off` turns it off) | A normal request from the server for the latest Host-Caster release (the address of `UPDATE_REPO`'s latest release, the server's version in the user agent). Nothing about your accounts. The online edition never makes it. |
 | A web page linked from your day | Hosts look things up and read a page linked from an event, an email or a headline | A normal request from your Host-Caster server, without your cookies or sign-ins. |
 
 The app's font and icons are bundled, so no font or icon services are contacted.

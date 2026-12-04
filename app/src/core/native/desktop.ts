@@ -16,6 +16,10 @@ export interface DesktopWindowState {
 export interface DesktopSettings {
   chatgptPlan: boolean;
   checkUpdates: boolean;
+  /** "Download updates by themselves" (desktop 0.1.21+): a new version downloads in the background, installs on a click */
+  downloadUpdates?: boolean;
+  /** this copy can update itself (installed with the Windows Setup, an AppImage, the .deb; desktop 0.1.21+) */
+  updatesItself?: boolean;
   updateSnooze: { versionCode: number; until: number } | null;
   /** what keeps the ChatGPT sign-in safe on this computer; weak = Linux without a keyring */
   keychain: { available: boolean; backend: string; weak: boolean };
@@ -42,16 +46,21 @@ export interface DesktopUpdate {
 }
 
 /**
- * Update now, as it goes (main/install.js): downloading (received/total bytes), verifying (size and SHA-256),
- * restarting (the new version starts by itself), saved (an AppImage in Downloads to open: `path`), opened (the .deb in
- * the system's installer: `path`), failed (`message` in plain words; Try again or Download instead).
+ * Update now, as it goes (main/install.js): downloading (received/total bytes), verifying (size and SHA-256), ready
+ * (downloaded and checked in the background: Restart to update), restarting (the new version starts by itself), saved
+ * (an AppImage in Downloads to open: `path`), opened (the .deb in the system's installer: `path`), failed (`message` in
+ * plain words; Try again or Download instead).
  */
 export interface DesktopUpdateInstall {
-  phase: 'idle' | 'downloading' | 'verifying' | 'restarting' | 'saved' | 'opened' | 'failed';
+  phase: 'idle' | 'downloading' | 'verifying' | 'ready' | 'restarting' | 'saved' | 'opened' | 'failed';
+  /** the background download, nobody clicked (desktop 0.1.21+) */
+  background?: boolean;
   version?: string;
   method?: 'windows' | 'appimage' | 'deb';
   received?: number;
   total?: number;
+  /** the connection dropped and the download tries again by itself (the try number; desktop 0.1.21+) */
+  retry?: number;
   path?: string;
   code?: string;
   message?: string;

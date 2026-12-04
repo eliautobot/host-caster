@@ -13,7 +13,8 @@ const SITE = (import.meta.env.VITE_HOSTCASTER_SITE ?? 'https://host-caster.com')
 export const UPDATE_MANIFEST_URL = (import.meta.env.VITE_HOSTCASTER_UPDATE_URL ?? `${SITE}/download/android/latest.json`).trim();
 
 /** How often the app asks (at launch and when it comes back to the screen). */
-export const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
+/** how often the website is asked (the manifest is a few hundred bytes; new versions came every few hours) */
+export const CHECK_EVERY_MS = 60 * 60 * 1000;
 /** "Later" hides an optional update for this long. */
 export const SNOOZE_MS = 3 * 24 * 60 * 60 * 1000;
 const STATE_KEY = 'update:direct';
@@ -134,6 +135,8 @@ export async function checkForUpdate(opts: {
   now?: number;
   url?: string;
   fetchJson?: (url: string) => Promise<unknown>;
+  /** Check for updates (by hand): a failed check throws instead of answering from the last good manifest */
+  throwOnFail?: boolean;
 }): Promise<UpdateDecision> {
   const now = opts.now ?? Date.now();
   const url = opts.url ?? UPDATE_MANIFEST_URL;
@@ -142,9 +145,12 @@ export async function checkForUpdate(opts: {
   if (!opts.force && !isDue(state, now) && state.source === url) return decide(cached, opts.installedCode, state, now);
   let release: ReleaseManifest | null;
   try {
-    release = parseManifest(await (opts.fetchJson ?? ((u) => fetchManifest(u, 10_000)))(url));
-  } catch {
-    release = cached;
+    release = parseManifest(await (opts.fetchJson ?? ((u) => fetchManifest(u, 15_000)))(url));
+  } catch (err) {
+    if (opts.throwOnFail) throw err;
+    // offline or slow for a moment: the last good answer, and the next launch or return to the app asks again (a
+    // failed check used to count as a check and kept the notice away for hours)
+    return decide(cached, opts.installedCode, state, now);
   }
   const next: UpdateState = { ...state, lastCheck: now, source: url, release: release ?? undefined };
   await kvSet<UpdateState>(STATE_KEY, next).catch(() => undefined);

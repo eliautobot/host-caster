@@ -146,6 +146,10 @@ const installer = createInstaller({
   relaunchArgs: () => process.argv.slice(1).filter((a) => a !== HIDDEN_ARG && !linksIn([a]).length),
   quit: () => quitForUpdate(),
   onState: (s) => win?.webContents.send('desktop:update-install', s),
+  // the browser's network stack (system proxy, IPv4/IPv6 fallback): Node's own fetch timed out connecting to the
+  // download server on some networks while everything else worked
+  fetch: (url, init) => net.fetch(url, init),
+  followRedirects: true,
   log,
 });
 /** the update as the page sees it: with `install` when Update now works on this computer */
@@ -159,8 +163,28 @@ const updates = createUpdates({
   fetch: (url, init) => net.fetch(url, init),
   settings,
   log,
-  onUpdate: (u) => win?.webContents.send('desktop:update', forPage(u) ?? null),
+  onUpdate: (u) => {
+    win?.webContents.send('desktop:update', forPage(u) ?? null);
+    void downloadInBackground(u);
+  },
 });
+/** a background download that failed is tried again after these waits (and at every check) */
+const PREPARE_RETRY_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000];
+let prepareTimer;
+let prepareFails = 0;
+/**
+ * "Download updates by themselves" (on unless the person turned it off): a new version is downloaded and checked as
+ * soon as it is found, so Restart to update installs it at once. Installing still waits for the person's click.
+ */
+async function downloadInBackground(u) {
+  clearTimeout(prepareTimer);
+  if (!u || !settings.get().downloadUpdates || !installer.method(u)) return;
+  const s = await installer.prepare(u);
+  if (s.phase === 'failed' && s.background && updates.last?.versionCode === u.versionCode) {
+    prepareTimer = setTimeout(() => void downloadInBackground(updates.last), PREPARE_RETRY_MS[Math.min(prepareFails++, PREPARE_RETRY_MS.length - 1)]);
+    prepareTimer.unref?.();
+  } else if (s.phase === 'ready') prepareFails = 0;
+}
 /** the version this start was updated to (once, for the page's "Updated to x.y.z") */
 let justUpdated;
 
@@ -235,7 +259,7 @@ function closedToTray() {
 }
 /** desktop settings as the page sees them (the tray ones go through hostcasterDesktop.tray) */
 const pageSettings = (s) => {
-  const out = { ...s, keychain: keychain.info() };
+  const out = { ...s, keychain: keychain.info(), updatesItself: installer.updatesItself };
   for (const k of TRAY_KEYS) delete out[k];
   return out;
 };
@@ -388,7 +412,17 @@ function bridge() {
   handle('desktop:settings-set', (patch) => {
     const p = { ...(patch && typeof patch === 'object' ? patch : {}) };
     for (const k of TRAY_KEYS) delete p[k];
-    return pageSettings(settings.set(p));
+    const before = settings.get().downloadUpdates;
+    const next = settings.set(p);
+    // "Download updates by themselves" turned on: the update shown starts downloading; turned off: it stops
+    if (next.downloadUpdates !== before) {
+      if (next.downloadUpdates) void downloadInBackground(updates.last);
+      else {
+        clearTimeout(prepareTimer);
+        installer.stopPreparing();
+      }
+    }
+    return pageSettings(next);
   });
   // "Keep running in the tray" and "Open Host-Caster when I sign in" (Settings, Desktop app)
   handle('desktop:tray', async () => {
@@ -416,7 +450,8 @@ function bridge() {
     return res.update ? { ...res, update: forPage(res.update) } : res;
   });
   handle('desktop:update-last', () => forPage(updates.last) ?? null);
-  // Update now: starts the download, check and install of the update shown (nothing installs without this click)
+  // Update now (Restart to update): installs the update shown, with the file the background download got ready or
+  // downloaded now; nothing installs without this click
   handle('desktop:update-install', () => {
     const u = updates.last;
     if (!u) return { phase: 'failed', code: 'no_update', message: 'There is no update to install right now.' };
@@ -527,7 +562,11 @@ app.whenReady().then(async () => {
     quitting = true;
     app.quit();
   });
-  if (!(await autoUpdaterHook(log))) updates.start();
+  if (!(await autoUpdaterHook(log))) {
+    updates.start();
+    // back from sleep: a fresh check once the network is up again
+    powerMonitor.on('resume', () => updates.start(30_000));
+  }
   log.info(`started ${app.getVersion()} server=${SERVER} tray=${trayUsable ? 'yes' : 'no'}${process.argv.includes(HIDDEN_ARG) ? ' hidden' : ''}`);
 });
 

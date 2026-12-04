@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { after, test } from 'node:test';
 import {
+  updatesItself,
   cleanAppImageEnv,
   cleanup,
   createInstaller,
@@ -45,6 +46,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** A file server on 127.0.0.1: /good, /redirect (to /good), /to-http, /cut (stops half way), /more, /stall, /missing. */
 const hits = [];
+const ranges = [];
+let flaky = 0;
+let busy = 0;
 const server = createServer((req, res) => {
   hits.push(req.url);
   if (['/good', '/Host-Caster-0.2.0-linux-x86_64.AppImage', '/Host-Caster-0.2.0-linux-amd64.deb', '/Host-Caster-Setup-0.2.0-x64.exe'].includes(req.url)) {
@@ -63,6 +67,59 @@ const server = createServer((req, res) => {
     res.writeHead(200); // no length: chunked
     res.write(BODY);
     res.end(Buffer.alloc(10));
+  } else if (req.url === '/resumable') {
+    // the first answer stops a third of the way; a range request gets the rest (206)
+    const m = /^bytes=(\d+)-$/.exec(req.headers.range ?? '');
+    if (m) {
+      const from = Number(m[1]);
+      ranges.push(from);
+      res.writeHead(206, { 'content-length': BODY.length - from, 'content-range': `bytes ${from}-${BODY.length - 1}/${BODY.length}` });
+      res.end(BODY.subarray(from));
+    } else {
+      res.writeHead(200, { 'content-length': BODY.length, 'accept-ranges': 'bytes' });
+      res.write(BODY.subarray(0, 100_000), () => setTimeout(() => res.destroy(), 20));
+    }
+  } else if (req.url === '/flaky') {
+    // the first two connections are dropped at once, the third one gets the file
+    flaky++;
+    if (flaky <= 2) req.socket.destroy();
+    else {
+      res.writeHead(200, { 'content-length': BODY.length });
+      res.end(BODY);
+    }
+  } else if (req.url === '/busy') {
+    busy++;
+    if (busy === 1) {
+      res.writeHead(503);
+      res.end();
+    } else {
+      res.writeHead(200, { 'content-length': BODY.length });
+      res.end(BODY);
+    }
+  } else if (req.url.startsWith('/gate/')) {
+    // the first answer stops after 100 kB and waits (until the client goes); a range request gets the rest
+    const m = /^bytes=(\d+)-$/.exec(req.headers.range ?? '');
+    if (m) {
+      const from = Number(m[1]);
+      ranges.push(from);
+      res.writeHead(206, { 'content-length': BODY.length - from, 'content-range': `bytes ${from}-${BODY.length - 1}/${BODY.length}` });
+      res.end(BODY.subarray(from));
+    } else {
+      res.writeHead(200, { 'content-length': BODY.length, 'accept-ranges': 'bytes' });
+      res.write(BODY.subarray(0, 100_000));
+    }
+  } else if (req.url.startsWith('/slow/')) {
+    // the whole file, 30 kB every 20 ms
+    res.writeHead(200, { 'content-length': BODY.length });
+    let at = 0;
+    const next = () => {
+      if (res.destroyed) return;
+      res.write(BODY.subarray(at, at + 30_000));
+      at += 30_000;
+      if (at >= BODY.length) res.end();
+      else setTimeout(next, 20);
+    };
+    next();
   } else if (req.url === '/stall') {
     res.writeHead(200, { 'content-length': BODY.length });
     res.write(BODY.subarray(0, 10));
@@ -128,11 +185,43 @@ test('download: too large, no checksum and not found are refused (too large befo
   await rejectsWith(downloadUpdate({ url: 'http://host-caster.invalid/a', sha256: sha(BODY), size: 3, dir: fresh(), name: 'a' }), 'insecure');
 });
 
-test('download: an interrupted or stalled download fails cleanly', async () => {
-  const cut = dl('/cut');
+test('download: a dropped connection goes on by itself from the bytes it has (a range request)', async () => {
+  const tries = [];
+  const progress = [];
+  const { run } = dl('/resumable', { retryDelaysMs: [5, 5, 5], onRetry: (n, got) => tries.push([n, got]), onProgress: (r) => progress.push(r) });
+  assert.deepEqual(readFileSync(await run()), BODY);
+  assert.deepEqual(tries, [[1, 100_000]]);
+  assert.deepEqual(ranges, [100_000]);
+  assert.equal(progress.at(-1), BODY.length);
+});
+
+test('download: connections dropped at once and a busy server are tried again; a missing file is not', async () => {
+  assert.deepEqual(readFileSync(await dl('/flaky', { retryDelaysMs: [5, 5, 5] }).run()), BODY);
+  assert.equal(flaky, 3);
+  assert.deepEqual(readFileSync(await dl('/busy', { retryDelaysMs: [5] }).run()), BODY);
+  const before = hits.filter((h) => h === '/missing').length;
+  await rejectsWith(dl('/missing', { retryDelaysMs: [5, 5] }).run(), 'http');
+  assert.equal(hits.filter((h) => h === '/missing').length, before + 1);
+});
+
+test('download: with the browser\'s fetch (redirects followed by it) the final address is still checked', async () => {
+  const follow = (to) => async (url, init) => {
+    const res = await fetch(url, { ...init, redirect: 'follow' });
+    return Object.defineProperty(res, 'url', { value: to ?? res.url });
+  };
+  assert.deepEqual(readFileSync(await dl('/redirect', { fetch: follow(), followRedirects: true }).run()), BODY);
+  await rejectsWith(dl('/good', { fetch: follow('http://host-caster.invalid/good'), followRedirects: true }).run(), 'insecure');
+});
+
+test('download: an interrupted or stalled download that never comes through fails cleanly (after its tries)', async () => {
+  const tries = [];
+  const cut = dl('/cut', { retryDelaysMs: [5, 5], onRetry: (n, got) => tries.push([n, got]) });
   await rejectsWith(cut.run(), 'interrupted');
   assert.deepEqual(readdirSync(cut.dir), []);
-  const stall = dl('/stall', { idleMs: 300 });
+  // it tried twice more, each time from the bytes it had (this server ignores the range: from the start)
+  assert.equal(tries.length, 2);
+  assert.ok(tries.every(([, got]) => got === 100_000));
+  const stall = dl('/stall', { idleMs: 300, retryDelaysMs: [] });
   await rejectsWith(stall.run(), 'interrupted');
   assert.deepEqual(readdirSync(stall.dir), []);
 });
@@ -173,6 +262,13 @@ test('plan: the Setup on Windows, AppImage and .deb on Linux; the zip, macOS and
   assert.equal(updateFileName(update({ url: 'https://h.example/a%2F..%2FSetup.exe' }), 'windows'), 'Setup.exe');
   assert.equal(updateFileName(update({ url: 'https://h.example/Host%20Caster%3B.exe' }), 'windows'), 'Host-Caster-0.2.0.exe');
   assert.equal(downloadDir('/tmp', '../../etc'), join('/tmp', UPDATE_DIR, 'next'));
+  // whether Settings offers "Download updates by themselves"
+  assert.equal(updatesItself({ ...win, exists: installed }), true);
+  assert.equal(updatesItself({ ...win, exists: () => false }), false);
+  assert.equal(updatesItself(asAppImage), true);
+  assert.equal(updatesItself(asDeb), true);
+  assert.equal(updatesItself({ ...asAppImage, isPackaged: false }), false);
+  assert.equal(updatesItself({ platform: 'darwin', execPath: '/Applications/Host-Caster.app/Contents/MacOS/Host-Caster', env: {}, exists: () => true }), false);
 });
 
 /** A stand-in for child_process.spawn: records the call, starts (and exits with `code`) on the next ticks. */
@@ -316,6 +412,15 @@ test('marker: "Updated to" once for the version it names; a pending .deb waits, 
   assert.equal(existsSync(join(data, MARKER)), false);
 });
 
+test('cleanup at start: this version\'s and older download folders go; a newer one (downloaded before) stays', async () => {
+  const temp = fresh('temp');
+  for (const v of ['0.1.11', '0.1.12', '0.2.0', 'next']) mkdirSync(join(temp, UPDATE_DIR, v), { recursive: true });
+  await createInstaller({ version: '0.1.12', platform: 'linux', env: {}, tempDir: temp, userData: fresh('data') }).cleanup();
+  assert.deepEqual(readdirSync(join(temp, UPDATE_DIR)), ['0.2.0']);
+  await createInstaller({ version: '0.2.0', platform: 'linux', env: {}, tempDir: temp, userData: fresh('data') }).cleanup();
+  assert.equal(existsSync(join(temp, UPDATE_DIR)), false);
+});
+
 test('cleanup: download folders and an AppImage temp file go; an update on its way and other files stay', async () => {
   const temp = fresh('temp');
   const apps = fresh('apps');
@@ -415,8 +520,8 @@ test('Update now (AppImage): downloads, checks, replaces, relaunches; only temp,
   assert.deepEqual(changed.filter((p) => !allowed(p)), []);
   assert.ok(changed.includes(join('data', MARKER)));
   assert.equal(JSON.parse(readFileSync(join(L.data, MARKER), 'utf8')).to, '0.2.0');
-  // the next start: the download folder goes, the toast once
-  await installer.cleanup();
+  // the next start (now 0.2.0): the download folder goes, the toast once
+  await createInstaller({ version: '0.2.0', platform: 'linux', env: {}, tempDir: L.temp, userData: L.data }).cleanup();
   assert.equal(existsSync(join(L.temp, UPDATE_DIR)), false);
   assert.deepEqual(await takeMarker(L.data, '0.2.0'), { version: '0.2.0', from: '0.1.12' });
   assert.deepEqual(changes(before, snapshot(L.root)), [join('apps', 'Host-Caster.AppImage')]);
@@ -466,4 +571,139 @@ test('Update now (Windows, .deb, failures): installer + quit, installer opened, 
   assert.equal(r3.code, 'hash');
   assert.equal(existsSync(join(L.data, MARKER)), false);
   assert.equal(existsSync(join(L.temp, UPDATE_DIR, '0.2.0', 'Host-Caster-0.2.0-linux-amd64.deb.part')), false);
+});
+
+/** Windows (installed with the Setup) in a lab: the installer, its states and the spawned programs */
+function windowsLab(L = lab()) {
+  const exe = join(L.opt, 'Host-Caster.exe');
+  writeFileSync(join(L.opt, UNINSTALLER), '');
+  const calls = [];
+  const states = [];
+  let quits = 0;
+  const make = () =>
+    createInstaller({
+      version: '0.1.12',
+      platform: 'win32',
+      execPath: exe,
+      env: {},
+      tempDir: L.temp,
+      userData: L.data,
+      downloadsDir: L.downloads,
+      spawn: fakeSpawn(calls),
+      quit: () => quits++,
+      onState: (s) => states.push(s),
+      progressEveryMs: 0,
+      retryDelaysMs: [],
+    });
+  return { L, calls, states, make, quits: () => quits };
+}
+const setupAt = (path) => update({ url: `${base}${path}`, sha256: sha(BODY), size: BODY.length });
+const hitsOf = (path) => hits.filter((h) => h === path).length;
+
+test('download by itself: ready in the background without installing; Update now installs that file, not a second download', async () => {
+  const W = windowsLab();
+  const installer = W.make();
+  const path = '/Host-Caster-Setup-0.2.0-x64.exe';
+  const u = setupAt(path);
+  const hits0 = hitsOf(path);
+  const ready = await installer.prepare(u);
+  assert.equal(ready.phase, 'ready', ready.message);
+  assert.equal(ready.version, '0.2.0');
+  // nobody clicked: every step on the way is marked background, nothing ran, no marker
+  assert.ok(W.states.slice(0, -1).length > 0 && W.states.slice(0, -1).every((s) => s.background), JSON.stringify(W.states));
+  assert.deepEqual([...new Set(W.states.map((s) => s.phase))], ['downloading', 'verifying', 'ready']);
+  assert.equal(W.calls.length, 0);
+  assert.equal(existsSync(join(W.L.data, MARKER)), false);
+  assert.equal(hitsOf(path), hits0 + 1);
+  // the next check finds the same version: nothing again
+  const n = W.states.length;
+  assert.equal((await installer.prepare(u)).phase, 'ready');
+  assert.equal(W.states.length, n);
+  // Update now (Restart to update): the file is checked again and installed, not downloaded again
+  const end = await installer.install(u);
+  assert.equal(end.phase, 'restarting', end.message);
+  assert.deepEqual(W.states.slice(n).map((s) => s.phase), ['verifying', 'restarting']);
+  assert.equal(hitsOf(path), hits0 + 1);
+  assert.equal(W.calls.at(-1).cmd, join(W.L.temp, UPDATE_DIR, '0.2.0', 'Host-Caster-Setup-0.2.0-x64.exe'));
+  assert.equal(W.quits(), 1);
+});
+
+test('download by itself: a ready file that changed on disk is downloaded again before it installs', async () => {
+  const W = windowsLab();
+  const installer = W.make();
+  const path = '/Host-Caster-Setup-0.2.0-x64.exe';
+  const u = setupAt(path);
+  assert.equal((await installer.prepare(u)).phase, 'ready');
+  const file = join(W.L.temp, UPDATE_DIR, '0.2.0', 'Host-Caster-Setup-0.2.0-x64.exe');
+  const bad = Buffer.from(BODY);
+  bad[5] ^= 1;
+  writeFileSync(file, bad);
+  const hits0 = hitsOf(path);
+  const end = await installer.install(u);
+  assert.equal(end.phase, 'restarting', end.message);
+  assert.equal(hitsOf(path), hits0 + 1);
+  assert.deepEqual(readFileSync(file), BODY);
+});
+
+test('download by itself: Update now during the background download waits for it (one download), then installs', async () => {
+  const W = windowsLab();
+  const installer = W.make();
+  const path = '/slow/Host-Caster-Setup-0.2.0-x64.exe';
+  const u = setupAt(path);
+  const hits0 = hitsOf(path);
+  const prep = installer.prepare(u);
+  while (!(installer.state.phase === 'downloading' && installer.state.received > 0)) await wait(5);
+  assert.equal(installer.state.background, true);
+  assert.equal(installer.busy, true);
+  const end = installer.install(u);
+  // from the click on, it is the person's update: no longer marked background
+  assert.equal(installer.state.background, undefined);
+  assert.equal((await end).phase, 'restarting');
+  await prep;
+  assert.equal(installer.state.phase, 'restarting');
+  assert.equal(hitsOf(path), hits0 + 1);
+  assert.ok(W.states.filter((s) => s.phase === 'downloading' && !s.background).length > 0);
+  assert.equal(W.states.some((s) => s.phase === 'ready'), false);
+});
+
+test('download by itself: stopped, it keeps its bytes; the next start goes on from there (a range request)', async () => {
+  const W = windowsLab();
+  const path = '/gate/Host-Caster-Setup-0.2.0-x64.exe';
+  const u = setupAt(path);
+  const first = W.make();
+  const prep = first.prepare(u);
+  while (!(first.state.phase === 'downloading' && first.state.received >= 100_000)) await wait(5);
+  first.stopPreparing();
+  assert.equal((await prep).phase, 'idle');
+  const part = join(W.L.temp, UPDATE_DIR, '0.2.0', 'Host-Caster-Setup-0.2.0-x64.exe.part');
+  assert.equal(statSync(part).size, 100_000);
+  // the next start: cleanup keeps the newer version's folder, the download goes on from 100 kB
+  const second = W.make();
+  await second.cleanup();
+  ranges.length = 0;
+  const ready = await second.prepare(u);
+  assert.equal(ready.phase, 'ready', ready.message);
+  assert.deepEqual(ranges, [100_000]);
+  assert.equal(existsSync(part), false);
+  assert.deepEqual(readFileSync(join(W.L.temp, UPDATE_DIR, '0.2.0', 'Host-Caster-Setup-0.2.0-x64.exe')), BODY);
+});
+
+test('download by itself: a failure says so quietly (background), installs nothing; another version replaces the old download', async () => {
+  const W = windowsLab();
+  const installer = W.make();
+  const failed = await installer.prepare(setupAt('/missing/Host-Caster-Setup-0.2.0-x64.exe'));
+  assert.equal(failed.phase, 'failed');
+  assert.equal(failed.background, true);
+  assert.equal(failed.code, 'http');
+  assert.equal(W.calls.length, 0);
+  assert.equal(existsSync(join(W.L.data, MARKER)), false);
+  // 0.2.0 ready, then 0.3.0 comes out: its download replaces 0.2.0's
+  assert.equal((await installer.prepare(setupAt('/Host-Caster-Setup-0.2.0-x64.exe'))).phase, 'ready');
+  // (the same bytes stand in for 0.3.0's file)
+  const next = { ...setupAt('/Host-Caster-Setup-0.2.0-x64.exe'), version: '0.3.0', versionCode: 30000 };
+  assert.equal((await installer.prepare(next)).phase, 'ready');
+  assert.deepEqual(readdirSync(join(W.L.temp, UPDATE_DIR)), ['0.3.0']);
+  // a computer that can't update itself: nothing happens
+  const mac = createInstaller({ version: '0.1.12', platform: 'darwin', env: {}, tempDir: W.L.temp, userData: W.L.data });
+  assert.equal((await mac.prepare(setupAt('/Host-Caster-Setup-0.2.0-x64.exe'))).phase, 'idle');
 });

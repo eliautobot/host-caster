@@ -95,3 +95,27 @@ test('createUpdates: checks, tells, snoozes, stays quiet when turned off', async
   const bad = await updates.check({ manual: true });
   assert.equal(bad.checked, false);
 });
+
+test('createUpdates: a check that failed (network not ready at start) is tried again soon, then the usual pace', async () => {
+  const settings = { get: () => ({ checkUpdates: true, updateSnooze: null }), set: () => {} };
+  let calls = 0;
+  const told = [];
+  const updates = createUpdates({
+    manifestUrl: 'https://host-caster.com/download/desktop/latest.json',
+    version: '0.1.0',
+    // the first two checks time out, the third answers
+    fetch: async () => {
+      calls++;
+      if (calls <= 2) throw new Error('The operation was aborted due to timeout');
+      return { ok: true, json: async () => manifest() };
+    },
+    settings,
+    onUpdate: (u) => told.push(u),
+  });
+  updates.start(0, { every: 60_000, retries: [20, 20] });
+  await new Promise((r) => setTimeout(r, 200));
+  updates.stop();
+  // failed, tried again after 20 ms, failed, again, answered; the next one waits the usual minute here
+  assert.equal(calls, 3);
+  assert.equal(told.at(-1).version, '0.2.0');
+});

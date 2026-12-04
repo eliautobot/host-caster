@@ -190,7 +190,8 @@ export function updatesFrom(env, online) {
     /** test knobs: GitHub's answer time, the wait after start and between checks, the pause between Check now */
     timeoutMs: Math.floor(num(env.UPDATE_TIMEOUT_MS, 10_000, 50)),
     firstDelayMs: Math.floor(num(env.UPDATE_FIRST_DELAY_MS, 60_000, 0)),
-    everyMs: Math.floor(num(env.UPDATE_EVERY_MS, 24 * 3600_000, 1000)),
+    everyMs: Math.floor(num(env.UPDATE_EVERY_MS, 6 * 3600_000, 1000)),
+    retryMs: Math.floor(num(env.UPDATE_RETRY_MS, 30 * 60_000, 1000)),
     checkNowMs: Math.floor(num(env.UPDATE_CHECK_NOW_MS, 60_000, 0)),
   });
 }

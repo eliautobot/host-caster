@@ -47,7 +47,7 @@ export function UpdateNowControls({
     onDownload?.();
   };
   return (
-    <div className="aw-update-now" data-update-phase={view.busy ? 'busy' : view.failed ? 'failed' : 'ready'}>
+    <div className="aw-update-now" data-update-phase={view.busy ? 'busy' : view.failed ? 'failed' : view.quiet ? 'background' : view.ready ? 'downloaded' : 'ready'}>
       {view.line && (
         <p className={`aw-update-now__line aw-update-now__line--${view.tone}`} role={view.tone === 'error' ? 'alert' : 'status'}>
           {view.line}
@@ -70,11 +70,12 @@ export function UpdateNowControls({
             size={size}
             icon={view.failed ? RotateCw : RefreshCw}
             loading={starting || view.busy}
+            data-update-ready={view.ready || undefined}
             disabled={!view.canStart}
             onClick={() => void start()}
             data-update-now
           >
-            {view.failed ? 'Try again' : 'Update now'}
+            {view.startLabel}
           </Button>
         )}
         {!view.busy && (

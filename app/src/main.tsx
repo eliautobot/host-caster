@@ -7,6 +7,7 @@ import { captureSpotifyRedirect } from '@/core/services/spotify/redirect';
 import { startStores } from '@/state';
 import { App, BootError } from './App';
 import { handleNativeBack } from './ui/nativeBack';
+import { reloadOnStaleFiles } from './ui/update/webUpdate';
 import { defaultServerUrl } from './ui/screens/settings/account/server';
 import './ui/tokens.css';
 import './ui/theme.css';
@@ -39,6 +40,9 @@ async function boot() {
 }
 
 void boot();
+
+// a browser tab whose screens' files a newer version replaced (the server was updated): reload once, not a dead screen
+if (import.meta.env.PROD && !isNative && !isDesktop) reloadOnStaleFiles();
 
 // the desktop app has its files inside; no service worker there
 if (import.meta.env.PROD && !isNative && !isDesktop && 'serviceWorker' in navigator) {

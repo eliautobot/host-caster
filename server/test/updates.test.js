@@ -177,6 +177,18 @@ test('the schedule: a check soon after the server listens, then again', async (t
   assert.equal(gh.requests.length, 2);
 });
 
+test('the schedule: a check that failed is tried again sooner than the usual pace', async (t) => {
+  const { app, gh } = await updatesApp(t, { UPDATE_FIRST_DELAY_MS: '0', UPDATE_EVERY_MS: '600000', UPDATE_RETRY_MS: '1000' });
+  gh.set({ status: 500 });
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  for (let i = 0; i < 50 && gh.requests.length < 1; i++) await sleep(20);
+  assert.equal(gh.requests.length, 1);
+  // GitHub answers again: the retry (1 s here) gets it, not the next round (10 min here)
+  gh.set({ release: release('0.1.99') });
+  for (let i = 0; i < 100 && gh.requests.length < 2; i++) await sleep(20);
+  assert.equal(gh.requests.length, 2);
+});
+
 test('owner only: the first account sees it, everyone else gets 404', async (t) => {
   const { app, gh } = await updatesApp(t);
   gh.set({ release: release('0.1.99') });
@@ -246,7 +258,8 @@ test('config: UPDATE_REPO and UPDATE_API are checked; the online edition never c
     assert.match(DEFAULT_UPDATE_REPO, /^[\w.-]+\/host-caster$/);
     assert.equal(c.updates.api, 'https://api.github.com');
     assert.equal(c.updates.firstDelayMs, 60_000);
-    assert.equal(c.updates.everyMs, 24 * 3600_000);
+    assert.equal(c.updates.everyMs, 6 * 3600_000);
+    assert.equal(c.updates.retryMs, 30 * 60_000);
     assert.equal(c.updates.timeoutMs, 10_000);
     assert.equal(c.migrationBackup, true);
     assert.equal(loadConfig({ DATA_DIR: dir, SKIP_MIGRATION_BACKUP: '1' }).migrationBackup, false);

@@ -143,7 +143,8 @@ export default function DesktopSettings() {
         {update ? (
           <>
             <p className="aw-acct-card__status">
-              Host-Caster {update.version} is ready{update.size && !updateView.offered ? ` (${formatBytes(update.size)})` : ''}. {updateView.hint}
+              Host-Caster {update.version} is {updateView.quiet ? 'out' : 'ready'}
+              {update.size && !updateView.offered ? ` (${formatBytes(update.size)})` : ''}. {updateView.hint}
             </p>
             {update.notes.length > 0 && (
               <ul className="aw-desktop-settings__notes">
@@ -164,10 +165,18 @@ export default function DesktopSettings() {
         {note && <Hint>{note}</Hint>}
         <Toggle
           label="Look for updates by itself"
-          description="At start and every few hours. Host-Caster tells you; it installs only when you choose Update now."
+          description="At start and every few hours. Host-Caster tells you; it installs only when you choose to."
           checked={settings?.checkUpdates ?? true}
           onChange={(checkUpdates) => void setDesktopSettings({ checkUpdates })}
         />
+        {settings?.updatesItself && (
+          <Toggle
+            label="Download updates by themselves"
+            description="A new version downloads in the background and is checked, so Restart to update installs it right away. It never installs without you."
+            checked={settings.downloadUpdates ?? true}
+            onChange={(downloadUpdates) => void setDesktopSettings({ downloadUpdates })}
+          />
+        )}
       </SectionCard>
 
       <TrayCard />

@@ -9,8 +9,13 @@ export const DEFAULT_SETTINGS = Object.freeze({
    * company that also sells a hosted service may offer it without OpenAI's approval (docs/DESKTOP.md).
    */
   chatgptPlan: false,
-  /** look for a newer version on host-caster.com (at launch and every 6 hours) */
+  /** look for a newer version on host-caster.com (at launch and every 3 hours) */
   checkUpdates: true,
+  /**
+   * "Download updates by themselves": a new version found is downloaded and checked in the background, so Restart to
+   * update installs it at once. It never installs without the person's click.
+   */
+  downloadUpdates: true,
   /** "Later" on an update: { versionCode, until } */
   updateSnooze: null,
   /**
@@ -28,6 +33,7 @@ export const TRAY_KEYS = Object.freeze(['keepInTray', 'trayNoticeShown']);
 const VALID = {
   chatgptPlan: (v) => typeof v === 'boolean',
   checkUpdates: (v) => typeof v === 'boolean',
+  downloadUpdates: (v) => typeof v === 'boolean',
   updateSnooze: (v) => v === null || (typeof v === 'object' && Number.isInteger(v.versionCode) && Number.isFinite(v.until)),
   keepInTray: (v) => typeof v === 'boolean',
   trayNoticeShown: (v) => typeof v === 'boolean',

@@ -5,9 +5,9 @@
 //   HC_EXE=<app binary> node e2e/upgrade.mjs verify   the new version on the same data: its own database upgrade ran,
 //                                                     the version is the new one, every seeded thing is there
 //   HC_EXE=<installed version N> HC_UPDATE_FILE=<version N+1: the Setup .exe or the AppImage> node e2e/upgrade.mjs update
-//     Update now as people click it (Windows installed with the Setup, the Linux AppImage): N reads a manifest served
-//     here on 127.0.0.1, downloads and checks N+1, installs it and quits; N+1 starts by itself; then the verify checks
-//     on a fresh start. Run seed with N on the same data first.
+//     Update as people get it (Windows installed with the Setup, the Linux AppImage): N reads a manifest served here
+//     on 127.0.0.1, downloads and checks N+1 by itself (Download updates by themselves), Restart to update installs it
+//     and quits; N+1 starts by itself; then the verify checks on a fresh start. Run seed with N on the same data first.
 // env: HC_STATE           what seed wrote, for verify and update (default <tmp>/hc-upgrade/state.json)
 //      HC_USER_DATA       the data folder (default: the app's own place, as people have it; keep the default for update
 //                         on Windows: the installer starts the new version without this test's environment)
@@ -523,34 +523,48 @@ async function update() {
     const from = await page.evaluate(() => window.hostcasterDesktop?.version);
     check(`update: N is ${from}, older than ${next}`, versionCode(from) < versionCode(next), from);
 
-    // Settings > Desktop app: Check for updates, then Update now (DOM clicks: animations never settle under Xvfb)
+    // Settings > Desktop app: Check for updates (unless the check at start found it already), then the update
+    // (DOM clicks: animations never settle under Xvfb)
     await page.goto('app://host-caster/#/settings/desktop');
     const checkNow = page.getByRole('button', { name: 'Check for updates' });
-    await checkNow.waitFor({ timeout: 30000 });
-    await checkNow.evaluate((el) => el.click());
-    const updateNow = page.getByRole('button', { name: 'Update now' }).first();
-    const offered = await updateNow.waitFor({ timeout: 30000 }).then(() => true, () => false);
+    const offeredButton = page.getByRole('button', { name: /^(Update now|Restart to update)$/ }).first();
+    const shown = (l) => l.isVisible().catch(() => false);
+    await until(async () => (await shown(checkNow)) || (await shown(offeredButton)), 30000);
+    if (await shown(checkNow)) await checkNow.evaluate((el) => el.click());
+    const offered = await offeredButton.waitFor({ timeout: 30000 }).then(() => true, () => false);
     await shot(page, 'offered');
-    if (!check(`update: Settings, Desktop app offers Update now to ${next}`, offered, `manifest read ${upd.served.manifest}x`)) return;
+    if (!check(`update: Settings, Desktop app offers ${next}`, offered, `manifest read ${upd.served.manifest}x`)) return;
+    // "Download updates by themselves" (on unless turned off): it downloads and checks in the background, then says
+    // it is ready; nothing installs before the click
+    const restart = page.getByRole('button', { name: 'Restart to update' }).first();
+    const ready = await restart.waitFor({ timeout: 180000 }).then(() => true, () => false);
+    await shot(page, 'ready');
+    const readyText = await page.locator('body').innerText({ timeout: 1000 }).catch(() => '');
+    check(
+      'update: it downloaded and checked the update by itself, then offered Restart to update',
+      ready && readyText.includes('Downloaded and checked') && !exited,
+      `${upd.served.file} download(s)${exited ? '; it quit without a click' : ''}`,
+    );
+    if (!ready) return;
     const clickedAt = new Date(Date.now() - 1000).toISOString();
-    await updateNow.evaluate((el) => el.click());
-    // its states until it quits: downloading, checking the file, restarting (or a failure in plain words)
+    await restart.evaluate((el) => el.click());
+    // its states until it quits: the file checked again, installing / restarting (or a failure in plain words)
     const seen = new Set();
     let failure = '';
     const quit = await until(async () => {
       if (exited) return true;
       const text = await page.locator('body').innerText({ timeout: 1000 }).catch(() => '');
-      for (const s of ['Downloading', 'Checking the file', 'Restarting']) if (text.includes(s)) seen.add(s);
+      for (const s of ['Downloading', 'Checking the file', 'Installing', 'Restarting']) if (text.includes(s)) seen.add(s);
       if (/Try again/.test(text)) failure = text.split('\n').find((l) => /couldn|didn|not|wrong|fail/i.test(l)) ?? 'Try again shown';
       return failure ? true : undefined;
     }, 300000, 200);
-    check('update: Update now downloaded, checked and installed the file', !failure && Boolean(quit), failure || [...seen].join(' > ') || 'no state seen');
+    check('update: Restart to update checked and installed the file', !failure && Boolean(quit), failure || [...seen].join(' > ') || 'no state seen');
     if (failure || !quit) return;
     const gone = await until(() => exited, 30000);
     check('update: version N quit for the update', Boolean(gone), `${JSON.stringify(exited)}; states seen: ${[...seen].join(' > ')}`);
     await browser.close().catch(() => undefined);
     browser = undefined;
-    check('update: the package was downloaded from the manifest', upd.served.file >= 1, `${upd.served.file} download(s)`);
+    check('update: the package was downloaded once (Restart to update used the background download)', upd.served.file === 1, `${upd.served.file} download(s)`);
 
     // N+1 starts by itself (Windows: the installer starts it; AppImage: the new file, with the same arguments)
     const lines = () => logLines(st.userData).filter((l) => l >= clickedAt);

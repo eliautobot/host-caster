@@ -133,7 +133,7 @@ All settings are environment variables (or lines in `.env`). Only `PUBLIC_URL` m
 | `DEVICE_RELAY_MB_PER_DAY` | `0` (no limit) | Relayed MB per account and day (UTC). Past it the devices are told the relay is full until tomorrow. |
 | `DEVICES_MAX` | `20` | Devices per account. |
 | `ADMIN_EMAILS` | empty | The server owner's email(s), comma separated: they see server updates in the app (section 11). Empty = the first account created on this server. |
-| `UPDATE_CHECK` | `on` | Asks GitHub once a day whether a newer Host-Caster is out and tells the server owner (section 11). `off` = no call at all. |
+| `UPDATE_CHECK` | `on` | Asks GitHub every 6 hours (30 minutes after a check that failed) whether a newer Host-Caster is out and tells the server owner (section 11). `off` = no call at all. |
 | `UPDATE_REPO` | this project's repository | The GitHub repository whose latest release is checked (`owner/name`), if you run a fork. |
 | `SKIP_MIGRATION_BACKUP` | off | `1` = update the database without the automatic backup first (section 11). Only when the backup cannot be made and you have your own. |
 | `SPOTIFY_CLIENT_ID` | empty | A Spotify app id offered to the apps (PKCE, no secret), so people skip that step. See [PROVIDERS.md](PROVIDERS.md#7-spotify-step-by-step). |
