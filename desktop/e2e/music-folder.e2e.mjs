@@ -129,6 +129,34 @@ try {
   await wait(9000);
   check('back again: the same songs, nothing added twice', (await rows(page)) === before, `${await rows(page)} of ${before} rows`);
 
+  // many songs at once (BULK=<dir of songs>): the songs go by as they are read, Stop keeps what was added, the rest
+  // is added when the person goes on
+  if (process.env.BULK) {
+    cpSync(process.env.BULK, join(music, 'Bulk'), { recursive: true });
+    await page.getByRole('button', { name: 'Add music' }).click();
+    await page.getByRole('menuitem', { name: 'Add a music folder' }).click();
+    await until(page, () => /Found \d+ songs?/.test(document.body.innerText) && !/Checking your folders/.test(document.body.innerText), null, 60000);
+    await page.getByRole('button', { name: 'Update library' }).click();
+    const live = await until(page, () => document.querySelectorAll('.aw-adding__row.is-ok').length >= 2, null, 30000);
+    await page.screenshot({ path: join(shots, 'desktop-music-adding.png') });
+    const feed = await page.locator('.aw-adding__list').innerText().catch(() => '');
+    check('adding shows each song as it is read, with its title, artist and what became of it', live && /Bulk Song \d+/.test(feed) && /Bulk Band/.test(feed) && /Added/.test(feed), feed.replace(/\s+/g, ' ').slice(0, 160));
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    const stopped = await until(page, () => /Stopped\. [\d,]+ songs? added, [\d,]+ left/.test(document.body.innerText), null, 30000);
+    const note = (await page.locator('.aw-devmusic__note').first().innerText().catch(() => '')).replace(/\s+/g, ' ');
+    await page.screenshot({ path: join(shots, 'desktop-music-stopped.png') });
+    const [added, left] = (note.match(/([\d,]+) songs? added, ([\d,]+) left/) ?? []).slice(1).map((x) => Number(String(x).replace(/,/g, '')));
+    check('Stop keeps what was added and says how many are left', stopped && added > 0 && left > 0, note.slice(0, 120));
+    await page.getByRole('button', { name: /^Add the other [\d,]+ songs?$/ }).click();
+    const rest = await until(page, () => !document.querySelector('.aw-devmusic'), null, 120000);
+    await page.getByRole('button', { name: 'Add music' }).click();
+    await page.getByRole('menuitem', { name: 'Add a music folder' }).click();
+    const done = await until(page, () => /Found \d+ songs?/.test(document.body.innerText) && !/Checking your folders/.test(document.body.innerText) && Boolean([...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Done')), null, 60000);
+    check('going on adds the rest (nothing left to add)', rest && done);
+    await page.keyboard.press('Escape');
+    await wait(500);
+  }
+
   await page.getByRole('button', { name: 'Add music' }).click();
   await page.getByRole('menuitem', { name: 'Add a music folder' }).click();
   await until(page, () => /Found \d+ songs?/.test(document.body.innerText));

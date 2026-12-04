@@ -21,6 +21,9 @@ type Dialog =
 
 const useDialogs = create<{ dialog?: Dialog }>(() => ({}));
 
+/** the dialog open right now ('device', 'playlist', ...), as a hook */
+export const useOpenDialog = () => useDialogs((s) => s.dialog?.kind);
+
 export const dialogs = {
   /** the "Add to a playlist" picker (PlaylistPicker.tsx): check marks, tap to add or take out, New playlist */
   addToPlaylist: (tracks: Track[]) => useDialogs.setState({ dialog: { kind: 'addToPlaylist', tracks } }),
@@ -31,6 +34,8 @@ export const dialogs = {
   deviceMusic: () => useDialogs.setState({ dialog: { kind: 'device' } }),
   confirm: (d: Omit<Extract<Dialog, { kind: 'confirm' }>, 'kind'>) => useDialogs.setState({ dialog: { kind: 'confirm', ...d } }),
   close: () => useDialogs.setState({ dialog: undefined }),
+  /** the dialog open right now ('device', 'playlist', ...) */
+  current: () => useDialogs.getState().dialog?.kind,
 };
 
 /**

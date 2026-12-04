@@ -2,11 +2,12 @@
 // what was found per folder with switches, add the songs where they are, keep them up to date. Opt-in; the core is
 // core/library/device.
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { Folder, FolderPlus, FolderSync, Music2, RefreshCw, Settings2, Smartphone, TriangleAlert, X } from 'lucide-react';
+import { CircleStop, Folder, FolderPlus, FolderSync, Music2, RefreshCw, Settings2, Smartphone, TriangleAlert, X } from 'lucide-react';
 import { deviceMusic, type DeviceMusicState } from '@/core/library/device';
 import { onForeground } from '@/core/native/links';
 import { Button, IconButton, Sheet, Toggle, toast } from '../components';
 import { useDevices } from '@/state/devices';
+import { AddingView, stoppedWords } from './AddingView';
 import { dialogs } from './dialogs';
 import './deviceMusic.css';
 
@@ -63,7 +64,13 @@ export function DeviceMusicSheet({ open }: { open: boolean }) {
   const add = async () => {
     const r = await deviceMusic.sync();
     if (!r) return;
-    dialogs.close();
+    if (r.stopped) {
+      // the sheet says it when it is open; a toast only when adding went on in the background
+      if (dialogs.current() !== 'device') toast({ title: 'Stopped adding', description: `${stoppedWords(r)} Open Music folders to add the rest whenever you like.` });
+      return;
+    }
+    // the sheet may have been closed while adding went on (or another dialog opened since): leave that as it is
+    if (dialogs.current() === 'device') dialogs.close();
     const bits = [
       r.skipped && `${r.skipped} skipped (already in your library or too short)`,
       r.removed && `${r.removed} removed`,
@@ -98,14 +105,22 @@ export function DeviceMusicSheet({ open }: { open: boolean }) {
   let footer: ReactNode;
   if (s.phase === 'adding') {
     const p = s.progress;
-    const pct = p?.total ? Math.round((p.done / p.total) * 100) : 0;
-    body = (
+    body = s.activity ? (
+      <AddingView activity={s.activity} />
+    ) : (
       <div className="aw-devmusic__busy" role="status" aria-live="polite">
         <p className="aw-devmusic__busy-title">{p?.total ? `Adding ${Math.min(p.done + 1, p.total)} of ${p.total}` : 'Updating your library'}</p>
-        <div className="aw-import__bar" aria-hidden>
-          <span style={{ width: `${pct}%` }} />
-        </div>
       </div>
+    );
+    footer = (
+      <>
+        <Button variant="ghost" onClick={dialogs.close}>
+          Keep adding in the background
+        </Button>
+        <Button variant="secondary" icon={CircleStop} disabled={Boolean(s.activity?.stopping)} onClick={() => deviceMusic.stop()}>
+          {s.activity?.stopping ? 'Stopping…' : 'Stop'}
+        </Button>
+      </>
     );
   } else if (s.phase === 'scanning') {
     body = (
@@ -174,6 +189,11 @@ export function DeviceMusicSheet({ open }: { open: boolean }) {
     body = (
       <>
         {s.held && <HeldNote count={s.held.count} />}
+        {s.result?.stopped && (
+          <p className="aw-devmusic__note" role="status">
+            Stopped. {stoppedWords(s.result)} {s.result.left ? 'Add the rest whenever you like: they are below.' : ''}
+          </p>
+        )}
         {folders && <Roots roots={s.roots} onAdd={() => void addFolder()} missing={s.gaps?.missing} canMove={s.platform === 'desktop'} />}
         {s.checking && (
           <p className="aw-devmusic__checking" role="status">
@@ -196,7 +216,15 @@ export function DeviceMusicSheet({ open }: { open: boolean }) {
           </Button>
         )}
         <Button variant="primary" disabled={!s.settings.enabled && !toAdd} onClick={() => (changes || !s.settings.enabled ? void add() : dialogs.close())}>
-          {s.settings.enabled ? (changes ? 'Update library' : 'Done') : toAdd ? `Add ${plural(toAdd, 'song')}` : 'Nothing to add'}
+          {s.result?.stopped && toAdd
+            ? `Add the other ${plural(toAdd, 'song')}`
+            : s.settings.enabled
+              ? changes
+                ? 'Update library'
+                : 'Done'
+              : toAdd
+                ? `Add ${plural(toAdd, 'song')}`
+                : 'Nothing to add'}
         </Button>
       </>
     ) : undefined;

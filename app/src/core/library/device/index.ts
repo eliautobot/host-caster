@@ -8,6 +8,7 @@ import { defaultSongId, freshSongId } from '../../devices/remoteTracks';
 import { onForeground } from '../../native/links';
 import type { Draft, Track } from '../../types';
 import { createEmitter } from '../../util/emitter';
+import { AddingTracker, type AddingActivity } from '../activity';
 import { DuplicateIndex, hereTracks } from '../dedupe';
 import { hash53, titleFromFileName } from '../text';
 import { deleteTracks } from '../tracks';
@@ -47,8 +48,10 @@ export interface DeviceMusicState {
   plan?: DevicePlan;
   /** adding: songs done / to do */
   progress?: { done: number; total: number };
-  /** the last change to the library */
-  result?: { added: number; removed: number; updated: number; skipped: number };
+  /** the last change to the library; `stopped`: the person pressed Stop, `left` songs were not added yet */
+  result?: { added: number; removed: number; updated: number; skipped: number; stopped?: boolean; left?: number };
+  /** adding: each song as it is read and what became of it, the totals (core/library/activity) */
+  activity?: AddingActivity;
   error?: string;
   /** desktop/web: the folders picked */
   roots: DeviceRoot[];
@@ -72,17 +75,18 @@ function logLine(level: 'info' | 'warn', message: string): void {
 }
 
 /** `fn` on every item, `limit` at a time, the results in order as they are ready */
-async function* ahead<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): AsyncGenerator<[T, R]> {
+async function* ahead<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>, stopped: () => boolean = () => false): AsyncGenerator<[T, R]> {
   const running: Promise<[T, R]>[] = [];
   let i = 0;
   const start = () => {
     const item = items[i++]!;
     running.push(fn(item).then((r) => [item, r] as [T, R]));
   };
-  while (i < items.length && running.length < limit) start();
+  while (i < items.length && running.length < limit && !stopped()) start();
   while (running.length) {
     const done = await running.shift()!;
-    if (i < items.length) start();
+    // after Stop nothing new starts (the ones already being read come in)
+    if (i < items.length && !stopped()) start();
     yield done;
   }
 }
@@ -95,6 +99,8 @@ class DeviceMusic {
   /** when `scanned` was listed (0 = not this session) */
   private scannedAt = 0;
   private busy?: Promise<unknown>;
+  /** Stop was pressed while adding */
+  private stopAsked = false;
   private lastAuto = 0;
   private loaded?: Promise<void>;
   /** files left out after reading their tags (not offered again until they change) */
@@ -248,7 +254,10 @@ class DeviceMusic {
         const library = await db.tracks.toArray();
         const plan = this.plan(library, scanner.platform);
         const total = plan.add.length + plan.update.length;
-        this.set({ phase: 'adding', plan, gaps: this.gaps, checking: false, progress: { done: 0, total }, error: undefined });
+        // a fresh live view (and a Stop pressed from now on counts) before the sheet switches to adding
+        this.stopAsked = false;
+        const tracker = new AddingTracker(total);
+        this.set({ phase: 'adding', plan, gaps: this.gaps, checking: false, progress: { done: 0, total }, activity: tracker.snapshot(), result: undefined, error: undefined });
         // an add the app is closed or updated in the middle of goes on at the next start (autoSync)
         await this.saveSettings({ enabled: true, pending: true });
         const result = { added: 0, removed: 0, updated: 0, skipped: 0 };
@@ -268,22 +277,28 @@ class DeviceMusic {
         const taken = new Set(library.map((t) => t.shareId).filter((x): x is string => Boolean(x)));
         const covers = new Map<string, string | undefined>();
         let drafts: Draft<Track>[] = [];
-        let done = 0;
+        // what the person sees: each song as it is read and what became of it, a few times a second
         let shown = 0;
-        const step = () => {
-          done++;
-          const now = Date.now();
-          if (done === total || now - shown >= PROGRESS_EVERY_MS) {
-            shown = now;
-            this.set({ progress: { done, total } });
-          }
+        const show = (now = Date.now()) => {
+          if (now - shown < PROGRESS_EVERY_MS) return;
+          shown = now;
+          const a = tracker.snapshot();
+          this.set({ progress: { done: a.done, total }, activity: a });
         };
+        const read = (x: DeviceSong) => {
+          tracker.start(x.ref, x.name, x.folder);
+          show();
+          return this.withTags(x).catch(() => undefined);
+        };
+        const stopped = () => this.stopAsked;
         // tags of several files read at once (the waiting is the disk's or the network's); handled in order
-        for await (const [s, song] of ahead(plan.add, TAGS_AT_ONCE, (x) => this.withTags(x).catch(() => undefined))) {
-          step();
-          // tags read just now: a short file, or a song the library already has
+        for await (const [s, song] of ahead(plan.add, TAGS_AT_ONCE, read, stopped)) {
+          // tags could not be read (a file that is busy or not reachable)
           if (!song) {
+            tracker.finish(s.ref, 'failed');
             result.skipped++;
+            show();
+            if (stopped()) break;
             continue;
           }
           // a renamed file: its tags, size and length are those of a file that is gone
@@ -293,12 +308,18 @@ class DeviceMusic {
             await db.tracks.update(was.id, movedTrack(was, song, await this.cover(song, covers)));
             index.add(was);
             result.updated++;
+            tracker.finish(s.ref, 'updated', song);
+            show();
+            if (stopped()) break;
             continue;
           }
           const why = notMusic(song) ? 'short' : s.needsTags && isDuplicateSong(index, songMeta(song)) ? 'duplicate' : undefined;
           if (why) {
             this.skipped[s.ref] = { sig: fileSig(s), why, v: 2 };
             result.skipped++;
+            tracker.finish(s.ref, why, song);
+            show();
+            if (stopped()) break;
             continue;
           }
           if (s.needsTags) rememberSong(index, songMeta(song));
@@ -306,41 +327,76 @@ class DeviceMusic {
           // a new file where a moved one was: an id of its own on the other devices
           if (taken.has(defaultSongId(draft))) taken.add((draft.shareId = freshSongId({ id: '', ...draft }, taken)));
           drafts.push(draft);
+          tracker.finish(s.ref, 'added', song);
+          show();
           if (drafts.length >= BATCH) {
             result.added += (await saveTracks(drafts)).length;
             drafts = [];
           }
+          if (stopped()) break;
         }
         if (drafts.length) result.added += (await saveTracks(drafts)).length;
-        const held = hold ? leaving.size : 0;
-        if (leaving.size && !hold) {
+        // stopped: what was added stays; nothing is taken out and changed files wait for the next look
+        const stop = stopped();
+        if (stop) tracker.dropReading();
+        const held = hold && !stop ? leaving.size : 0;
+        if (leaving.size && !hold && !stop) {
           await deleteTracks([...leaving.keys()]);
           result.removed = leaving.size;
         }
-        for await (const [{ track }, song] of ahead(plan.update, TAGS_AT_ONCE, (u) => this.withTags(u.song).catch(() => undefined))) {
-          step();
-          if (!song) continue;
-          const d = toDraft(song, (await this.cover(song, covers)) ?? track.artworkId);
-          await db.tracks.update(track.id, { ...d, liked: track.liked, playCount: track.playCount, addedAt: track.addedAt, updatedAt: Date.now() });
-          result.updated++;
+        if (!stop) {
+          const reread = (u: (typeof plan.update)[number]) => {
+            tracker.start(u.song.ref, u.song.name, u.song.folder);
+            show();
+            return this.withTags(u.song).catch(() => undefined);
+          };
+          for await (const [{ track, song: was }, song] of ahead(plan.update, TAGS_AT_ONCE, reread, stopped)) {
+            if (!song) {
+              tracker.finish(was.ref, 'failed');
+              show();
+              if (stopped()) break;
+              continue;
+            }
+            const d = toDraft(song, (await this.cover(song, covers)) ?? track.artworkId);
+            await db.tracks.update(track.id, { ...d, liked: track.liked, playCount: track.playCount, addedAt: track.addedAt, updatedAt: Date.now() });
+            result.updated++;
+            tracker.finish(was.ref, 'updated', song);
+            show();
+            if (stopped()) break;
+          }
         }
+        const last = tracker.snapshot();
+        const left = Math.max(0, total - last.done);
+        const finalResult: NonNullable<DeviceMusicState['result']> = stopped() ? { ...result, stopped: true, left } : result;
         // forget skipped files that are gone (not the ones in a place that could not be read)
         const present = new Set(this.scanned.map((x) => x.ref));
         for (const ref of Object.keys(this.skipped)) if (!present.has(ref) && !inGap(ref, this.gaps.unreachable)) delete this.skipped[ref];
         await kvSet(SKIPPED_KEY, this.skipped);
+        // stopped by the person: not picked up again by itself (the sheet offers to continue)
         await this.saveSettings({ enabled: true, pending: false, lastScanAt: Date.now() });
         const after = this.plan(await db.tracks.toArray(), scanner.platform);
-        this.set({ phase: 'idle', progress: undefined, result, plan: after, held: held ? { count: held } : undefined });
+        this.stopAsked = false;
+        this.set({ phase: 'idle', progress: undefined, result: finalResult, plan: after, activity: last, held: held ? { count: held } : undefined });
         const kept = plan.unreachable ? `, ${plan.unreachable} kept (could not read ${this.gaps.missing.length ? this.gaps.missing.join(', ') : 'part of a folder'} right now)` : '';
-        logLine('info', `music folders ${opts.quiet ? '(automatic)' : ''}: ${result.added} added, ${result.updated} updated, ${result.removed} removed, ${result.skipped} skipped${kept}`);
+        const stopNote = finalResult.stopped ? `, stopped by the person with ${left} left` : '';
+        logLine('info', `music folders ${opts.quiet ? '(automatic)' : ''}: ${result.added} added, ${result.updated} updated, ${result.removed} removed, ${result.skipped} skipped${kept}${stopNote}`);
         if (held) logLine('warn', `music folders: ${held} songs were not found and were kept until the person confirms (an automatic look never removes that many)`);
-        return result;
+        return finalResult;
       } catch (err) {
         logLine('warn', `music folders: stopped: ${message(err)}`);
+        this.stopAsked = false;
         this.set({ phase: opts.quiet ? 'idle' : 'error', progress: undefined, error: message(err) });
         return undefined;
       }
     });
+  }
+
+  /** Stop adding: the songs being read finish, nothing new starts; what was added stays (sync returns `stopped`). */
+  stop(): void {
+    if (this._state.phase !== 'adding' || this.stopAsked) return;
+    this.stopAsked = true;
+    const a = this._state.activity;
+    if (a) this.set({ activity: { ...a, stopping: true } });
   }
 
   /** The person says the songs an automatic look did not find can go (or keeps them: `false`). */

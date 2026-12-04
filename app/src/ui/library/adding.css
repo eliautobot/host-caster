@@ -1,0 +1,181 @@
+/* Adding songs, live (AddingView): the count, a bar, the totals, then the songs as they are read. Prefix aw-adding. */
+.aw-adding {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: 100%;
+  min-width: 0;
+}
+
+.aw-adding__head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aw-adding__title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+}
+
+.aw-adding__pct {
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium, 500);
+}
+
+.aw-adding__bar {
+  position: relative;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.aw-adding__bar > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 300ms var(--ease);
+}
+
+/* a soft moving sheen while it works */
+.aw-adding[aria-busy='true'] .aw-adding__bar > span::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.28), transparent);
+  animation: aw-adding-sheen 1.4s linear infinite;
+}
+
+@keyframes aw-adding-sheen {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+.aw-adding__meta {
+  color: var(--text-2);
+  font-size: var(--text-xs);
+}
+
+.aw-adding__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: var(--space-1);
+  list-style: none;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface-3, var(--surface-2)) 60%, transparent);
+  box-shadow: var(--inner-line);
+}
+
+.aw-adding__row {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 40px;
+  padding: 4px var(--space-2);
+  border-radius: var(--radius-sm);
+  animation: aw-adding-in 260ms var(--ease) both;
+}
+
+@keyframes aw-adding-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
+.aw-adding__icon {
+  width: 16px;
+  height: 16px;
+}
+
+.aw-adding__row.is-reading .aw-adding__icon {
+  color: var(--text-2);
+  animation: aw-spin 900ms linear infinite;
+}
+
+.aw-adding__row.is-ok .aw-adding__icon {
+  color: var(--success, #3fb950);
+}
+
+.aw-adding__row.is-skip .aw-adding__icon {
+  color: var(--text-3, var(--text-2));
+}
+
+.aw-adding__row.is-fail .aw-adding__icon {
+  color: var(--warning, #e0a030);
+}
+
+.aw-adding__text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.aw-adding__song {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium, 500);
+}
+
+.aw-adding__row.is-reading .aw-adding__song {
+  color: var(--text-2);
+}
+
+.aw-adding__sub {
+  color: var(--text-2);
+  font-size: var(--text-xs);
+}
+
+.aw-adding__state {
+  color: var(--text-2);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.aw-adding__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+/* the Library card: three rows, smaller */
+.aw-adding--compact .aw-adding__row {
+  min-height: 32px;
+}
+
+.aw-adding--compact .aw-adding__state {
+  display: none;
+}
+
+@media (max-width: 420px) {
+  .aw-adding__state {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aw-adding__row,
+  .aw-adding__row.is-reading .aw-adding__icon,
+  .aw-adding[aria-busy='true'] .aw-adding__bar > span::after {
+    animation: none;
+  }
+}
+
+/* the Library card holding the live view */
+.aw-import--live {
+  display: block;
+}

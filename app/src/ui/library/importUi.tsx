@@ -1,7 +1,7 @@
 // Getting music in: file/folder/playlist pickers, the "Add music" menu, import progress and drag and drop.
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { CloudDownload, FileMusic, FolderOpen, FolderSearch, ListMusic, Plug, Plus, Radio, Server, Upload } from 'lucide-react';
+import { CircleStop, CloudDownload, FileMusic, FolderOpen, FolderSearch, ListMusic, Plug, Plus, Radio, Server, Upload } from 'lucide-react';
 import {
   AUDIO_ACCEPT,
   PLAYLIST_ACCEPT,
@@ -15,13 +15,14 @@ import {
   type ImportProgress,
   type PickedFile,
 } from '@/core/library';
-import { devicePlatform } from '@/core/library/device';
+import { deviceMusic, devicePlatform } from '@/core/library/device';
 import { navigate } from '@/state/router';
 import { runAction } from '../actions';
 import { Button, toast } from '../components';
 import { ActionMenu, type MenuItem } from './ActionMenu';
-import { deviceMusicLabel } from './DeviceMusicSheet';
-import { dialogs } from './dialogs';
+import { AddingView } from './AddingView';
+import { deviceMusicLabel, useDeviceMusic } from './DeviceMusicSheet';
+import { dialogs, useOpenDialog } from './dialogs';
 
 export function useImportProgress(): ImportProgress {
   return useSyncExternalStore(
@@ -164,8 +165,43 @@ export function AddMusicButton({ pickers, compact }: { pickers: ReturnType<typeo
   );
 }
 
-/** Progress while importing, then a short "done" state. */
+/** Adding from music folders, while the Music folders sheet is closed: the songs go by here, with Open and Stop. */
+function DeviceAddingCard() {
+  const s = useDeviceMusic();
+  const open = useOpenDialog();
+  // the Music folders sheet shows it itself while it is open
+  if (s.phase !== 'adding' || !s.activity || open === 'device') return null;
+  return (
+    <div className="aw-import aw-import--live">
+      <AddingView
+        compact
+        activity={s.activity}
+        actions={
+          <>
+            <Button size="sm" variant="ghost" onClick={() => dialogs.deviceMusic()}>
+              Open
+            </Button>
+            <Button size="sm" variant="secondary" icon={CircleStop} disabled={Boolean(s.activity.stopping)} onClick={() => deviceMusic.stop()}>
+              {s.activity.stopping ? 'Stopping…' : 'Stop'}
+            </Button>
+          </>
+        }
+      />
+    </div>
+  );
+}
+
+/** Progress while importing (each song as it is read, Stop), then a short "done" state; music folders too. */
 export function ImportProgressCard() {
+  return (
+    <>
+      <DeviceAddingCard />
+      <FilesProgressCard />
+    </>
+  );
+}
+
+function FilesProgressCard() {
   const p = useImportProgress();
   const [shown, setShown] = useState(false);
   useEffect(() => {
@@ -177,6 +213,21 @@ export function ImportProgressCard() {
   }, [p.running, shown]);
   if (!shown) return null;
   const pct = p.total ? Math.round((p.done / p.total) * 100) : 100;
+  if (p.running && p.activity) {
+    return (
+      <div className="aw-import aw-import--live">
+        <AddingView
+          compact
+          activity={p.activity}
+          actions={
+            <Button size="sm" variant="secondary" icon={CircleStop} disabled={Boolean(p.activity.stopping)} onClick={() => importer.stop()}>
+              {p.activity.stopping ? 'Stopping…' : 'Stop'}
+            </Button>
+          }
+        />
+      </div>
+    );
+  }
   return (
     <div className="aw-import" role="status" aria-live="polite">
       <div className="aw-import__icon" aria-hidden>
@@ -184,7 +235,7 @@ export function ImportProgressCard() {
       </div>
       <div className="aw-import__body">
         <p className="aw-import__title">
-          {p.running ? `Adding ${Math.min(p.done + 1, p.total)} of ${p.total}` : `Added ${p.added} song${p.added === 1 ? '' : 's'}`}
+          {p.running ? `Adding ${Math.min(p.done + 1, p.total)} of ${p.total}` : `${p.stopped ? 'Stopped: added' : 'Added'} ${p.added} song${p.added === 1 ? '' : 's'}`}
         </p>
         <p className="aw-import__meta aw-truncate">
           {p.running
