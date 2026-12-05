@@ -1,7 +1,7 @@
-// One model step with tools against a fake OpenAI-compatible server: thinking models get room for their thoughts, a
-// refusal of tools is told apart from other errors.
+// One model step with tools against a fake OpenAI-compatible server: streamed, never capped (no token limit, no time
+// limit for a local model), what the model does reported as it happens, a refusal of tools told apart from other errors.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { REASONING_ALLOWANCE, knownThinker, resetThinkingMemory } from '../ai/thinking';
+import type { ModelActivity } from '../ai/stream';
 import type { Brain, ToolSpec } from '../types';
 import { api } from '../api';
 import { runAgent, toolMode, type KitTool } from './loop';
@@ -12,6 +12,9 @@ const brain = (patch: Partial<Brain> = {}): Brain => ({
   id: 'lm', name: 'LM Studio', kind: 'openai', preset: 'lmstudio', baseUrl: 'http://192.168.1.20:1234/v1', model: 'qwen3-8b', transport: 'device', createdAt: 0, updatedAt: 0, ...patch,
 });
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+/** a server-sent event stream of chat completion chunks */
+const sse = (chunks: unknown[]) =>
+  new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
 const tool: ToolSpec = { name: 'web_search', description: 'Search the web', parameters: { type: 'object', properties: { query: { type: 'string' } } } };
 const req = { system: 'S', messages: [{ role: 'user' as const, content: 'U' }], tools: [tool], maxTokens: 50 };
 
@@ -25,47 +28,61 @@ function fakeServer(answer: (body: Record<string, unknown>, n: number) => Respon
   return bodies;
 }
 
-afterEach(async () => {
+afterEach(() => {
   vi.unstubAllGlobals();
-  await resetThinkingMemory();
 });
 
-describe('model step: thinking models', () => {
-  it('never asks a model not to think; a local model gets room for its thoughts on top of the reply', async () => {
-    const bodies = fakeServer(() => json({ choices: [{ message: { content: 'Sure.' }, finish_reason: 'stop' }] }));
-    expect((await modelStep(brain(), req)).text).toBe('Sure.');
-    expect(bodies[0]).toMatchObject({ max_tokens: 50 + REASONING_ALLOWANCE, tool_choice: 'auto' });
-    expect(bodies[0]!.reasoning_effort).toBeUndefined();
-  });
-
-  it('a cloud model not known to think that runs out thinking is asked again with room, remembered, and its next step gets the allowance', async () => {
-    const cloud = brain({ preset: 'groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-4-maverick', apiKey: 'k' });
-    const bodies = fakeServer((b) =>
-      Number(b.max_tokens) <= 50
-        ? json({ choices: [{ message: { content: '', reasoning_content: 'thinking...' }, finish_reason: 'length' }] })
-        : json({ choices: [{ message: { content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'web_search', arguments: '{"query":"rain"}' } }] }, finish_reason: 'tool_calls' }] }),
-    );
-    const r = await modelStep(cloud, req);
-    expect(r.toolCalls).toEqual([{ id: 'c1', name: 'web_search', args: { query: 'rain' } }]);
-    expect(bodies.map((b) => b.max_tokens)).toEqual([50, 50 + REASONING_ALLOWANCE]);
-    expect(await knownThinker(cloud)).toBe(true);
-    await modelStep(cloud, req);
-    expect(bodies[2]!.max_tokens).toBe(50 + REASONING_ALLOWANCE);
-  });
-
-  it('tool calls cut at the budget are used as they are (no second request)', async () => {
+describe('model step: streamed, never capped', () => {
+  it('streams with no token limit and no reasoning switch; the reasoning, the tool and the reply are reported as they come', async () => {
     const bodies = fakeServer(() =>
-      json({ choices: [{ message: { content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'web_search', arguments: '{}' } }] }, finish_reason: 'length' }] }),
+      sse([
+        { choices: [{ delta: { reasoning_content: 'The listener wants ' } }] },
+        { choices: [{ delta: { reasoning_content: 'the weather.' } }] },
+        { choices: [{ delta: { content: 'Let me check.' } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'web_search', arguments: '{"que' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'ry":"rain"}' } }] }, finish_reason: 'tool_calls' }] },
+      ]),
     );
-    expect((await modelStep(brain(), req)).toolCalls).toHaveLength(1);
-    expect(bodies).toHaveLength(1);
+    const seen: ModelActivity[] = [];
+    const r = await modelStep(brain(), req, { activity: (a) => seen.push(a) });
+    expect(bodies[0]).toMatchObject({ stream: true, tool_choice: 'auto' });
+    for (const k of ['max_tokens', 'max_completion_tokens', 'reasoning_effort', 'reasoning']) expect(bodies[0]![k]).toBeUndefined();
+    expect(r.toolCalls).toEqual([{ id: 'c1', name: 'web_search', args: { query: 'rain' } }]);
+    expect(r.text).toBe('Let me check.');
+    expect(r.thought?.text).toBe('The listener wants the weather.');
+    expect(seen.map((a) => a.kind)).toEqual(['reasoning', 'reasoning', 'text', 'tool']);
   });
 
-  it('OpenAI reasoning models keep reasoning and get max_completion_tokens with the allowance from the first step', async () => {
+  it('a server that does not stream answers whole: read the same way', async () => {
+    fakeServer(() => json({ choices: [{ message: { content: 'Sure.', reasoning_content: 'Easy one.' }, finish_reason: 'stop' }] }));
+    const r = await modelStep(brain(), req);
+    expect(r.text).toBe('Sure.');
+    expect(r.thought?.text).toBe('Easy one.');
+  });
+
+  it('a server that refuses streaming is asked again without it', async () => {
+    const bodies = fakeServer((b) => (b.stream ? json({ error: { message: 'stream is not supported' } }, 400) : json({ choices: [{ message: { content: 'Fine.' } }] })));
+    expect((await modelStep(brain(), req)).text).toBe('Fine.');
+    expect(bodies.map((b) => b.stream)).toEqual([true, false]);
+  });
+
+  it("the reply is held to its length at a sentence end (the stream is stopped); the reasoning never counts", async () => {
+    const long = 'This is a sentence about the show. '.repeat(30);
+    fakeServer(() => sse([{ choices: [{ delta: { reasoning_content: 'x'.repeat(5000) } }] }, ...long.match(/.{1,20}/g)!.map((p) => ({ choices: [{ delta: { content: p } }] }))]));
+    const r = await modelStep(brain(), { ...req, tools: undefined });
+    expect(r.text.length).toBeLessThanOrEqual(Math.round(50 * 4.5));
+    expect(r.text.endsWith('.')).toBe(true);
+    expect(r.thought?.text.length).toBe(5000);
+  });
+
+  it('OpenAI reasoning models: no token limit, usage asked for; hidden reasoning shows as reasoned time, not words', async () => {
     const gpt = brain({ preset: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5-mini', apiKey: 'k' });
-    const bodies = fakeServer(() => json({ choices: [{ message: { content: 'Done.' }, finish_reason: 'stop' }], usage: { completion_tokens_details: { reasoning_tokens: 64 } } }));
-    await modelStep(gpt, req);
-    expect(bodies.map((b) => [b.reasoning_effort, b.max_completion_tokens])).toEqual([[undefined, 50 + REASONING_ALLOWANCE]]);
+    const bodies = fakeServer(() => sse([{ choices: [{ delta: { content: 'Done.' } }] }, { choices: [], usage: { completion_tokens_details: { reasoning_tokens: 64 } } }]));
+    const r = await modelStep(gpt, req);
+    expect(bodies[0]).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+    expect(bodies[0]!.max_completion_tokens).toBeUndefined();
+    expect(r.thought).toMatchObject({ text: '' });
+    expect(typeof r.thought?.ms).toBe('number');
   });
 
   it('a refusal of tools is its own error', async () => {

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookHeart, Brain, Flag, MessageCircle, Search, Send, X } from 'lucide-react';
+import { BookHeart, Brain, Flag, LoaderCircle, MessageCircle, Search, Send, Square, X } from 'lucide-react';
 import type { ActionRecord } from '@/core/actions';
 import { hostChat, type ChatMessage } from '@/core/call';
+import { reasonedMs, type LiveTurn } from '@/core/call/liveTurn';
 import { useHostChat } from '@/state/call';
 import { useHosts } from '@/state/hosts';
 import { useActiveStation } from '@/state/stations';
@@ -29,28 +30,85 @@ function NewCard({ action }: { action: ActionRecord }) {
   );
 }
 
-/** "Thinking… 12 s": shown from the moment a thinking brain starts on the answer until its reply arrives. */
-export function ThinkingFor({ since }: { since: number }) {
+/** Re-renders every second while `on` (a running count). */
+function useTick(on: boolean): number {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
+    if (!on) return;
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
-  }, []);
-  const secs = Math.max(0, Math.floor((now - since) / 1000));
+  }, [on]);
+  return now;
+}
+
+const secs = (ms: number | undefined) => Math.max(1, Math.round((ms ?? 0) / 1000));
+
+/**
+ * The model's reasoning, only when it really reasoned: "Thinking… 12 s" while it streams its thoughts (open it to read
+ * them as they come), "Thought for 12 s" after. A model that reasoned without showing its thoughts: the time only.
+ */
+export function ThoughtBlock({ text, ms, live }: { text: string; ms?: number; live?: boolean }) {
+  // (an answer handed over whole, as Android's native HTTP does, has no timing worth showing)
+  const label = live ? `Thinking… ${secs(ms)} s` : ms && ms >= 1000 ? `Thought for ${secs(ms)} s` : 'Thought';
+  if (!text.trim()) {
+    return (
+      <span className={cx('aw-chat__thought aw-chat__thought--plain', live && 'aw-chat__thought--live')}>
+        <Brain aria-hidden /> {label}
+      </span>
+    );
+  }
   return (
-    <span className="aw-chat__looking aw-chat__thinking">
-      <Brain aria-hidden /> Thinking…
-      {/* the count is for the eye; a screen reader hears "thinking" once */}
-      {secs >= 1 && <span aria-hidden className="aw-chat__thinking-time">{secs} s</span>}
-    </span>
+    <details className={cx('aw-chat__thought', live && 'aw-chat__thought--live')}>
+      <summary>
+        <Brain aria-hidden /> <span aria-live={live ? 'off' : undefined}>{label}</span>
+      </summary>
+      <div className="aw-chat__thought-text">{text}</div>
+    </details>
+  );
+}
+
+/** The answer being written, as it happens: the model's own reasoning, the tool it uses, its reply as it comes. */
+function LiveAnswer({ live, name }: { live: LiveTurn | undefined; name: string }) {
+  const now = useTick(Boolean(live?.reasoningNow));
+  if (!live) return null;
+  const nothingYet = !live.reasoning && !live.text && !live.tool && !live.loading;
+  return (
+    <>
+      {live.reasoning && <ThoughtBlock text={live.reasoning} ms={reasonedMs(live, now)} live={live.reasoningNow} />}
+      {live.loading && (
+        <span className="aw-chat__looking">
+          <LoaderCircle aria-hidden className="aw-spin" /> {live.loading}
+        </span>
+      )}
+      {live.tool && (
+        <span className="aw-chat__looking">
+          <Search aria-hidden /> {live.tool}…
+        </span>
+      )}
+      {live.text.trim() ? (
+        <span className="aw-chat__bubble aw-chat__bubble--live">
+          {live.text}
+          <span className="aw-chat__caret" aria-hidden />
+        </span>
+      ) : (
+        nothingYet && (
+          // waiting for the model's first word: nothing is claimed about what it is doing
+          <span className="aw-chat__bubble aw-chat__typing" aria-label={`Waiting for ${name}`}>
+            <span className="aw-chat__dots" aria-hidden>
+              <i />
+              <i />
+              <i />
+            </span>
+          </span>
+        )
+      )}
+    </>
   );
 }
 
 function Thread({ messages }: { messages: ChatMessage[] }) {
   const hosts = useHosts((h) => h.hosts);
-  const lookingUp = useHostChat((s) => s.lookingUp);
-  const waking = useHostChat((s) => s.waking);
-  const thinkingSince = useHostChat((s) => s.thinkingSince);
+  const live = useHostChat((s) => s.live);
   const pending = useTracker((t) => t.pending);
   const refreshPending = useTracker((t) => t.refreshPending);
   const station = useActiveStation();
@@ -88,28 +146,13 @@ function Thread({ messages }: { messages: ChatMessage[] }) {
                   )}
                 </span>
               )}
-              {m.pending && !m.text ? (
-                <span className="aw-chat__bubble aw-chat__typing" aria-label={`${h?.name ?? 'The host'} is ${thinkingSince && !lookingUp && !waking ? 'thinking' : 'typing'}`}>
-                  {lookingUp ? (
-                    <span className="aw-chat__looking">
-                      <Search aria-hidden /> Looking it up...
-                    </span>
-                  ) : waking ? (
-                    // a local model loading for this answer (it can take a minute or two)
-                    <span className="aw-chat__looking">{waking}</span>
-                  ) : thinkingSince ? (
-                    // a thinking model working on this answer: shown until the reply arrives
-                    <ThinkingFor since={thinkingSince} />
-                  ) : (
-                    <span className="aw-chat__dots" aria-hidden>
-                      <i />
-                      <i />
-                      <i />
-                    </span>
-                  )}
-                </span>
+              {m.pending ? (
+                <LiveAnswer live={live} name={h?.name ?? 'the host'} />
               ) : (
-                <span className="aw-chat__bubble">{m.text}</span>
+                <>
+                  {m.thought && <ThoughtBlock text={m.thought.text} ms={m.thought.ms} />}
+                  {m.text.trim() && <span className="aw-chat__bubble">{m.text}</span>}
+                </>
               )}
               {m.notice && <span className="aw-chat__notice">{m.notice}</span>}
               {m.remembered && (
@@ -145,7 +188,7 @@ function ChatBody({ onClose, side }: { onClose: () => void; side: boolean }) {
   const last = s.messages.at(-1);
   useEffect(() => {
     log.current?.scrollTo({ top: log.current.scrollHeight, behavior: 'smooth' });
-  }, [s.messages.length, last?.text.length]);
+  }, [s.messages.length, last?.text.length, s.live?.text.length, s.live?.reasoning.length, s.live?.tool]);
   const send = (msg = text) => {
     if (!msg.trim()) return;
     void hostChat.send(msg);
@@ -205,6 +248,7 @@ function ChatBody({ onClose, side }: { onClose: () => void; side: boolean }) {
             }
           }}
         />
+        {s.busy && <IconButton icon={Square} label="Stop the answer" onClick={() => hostChat.stop()} />}
         <IconButton icon={Send} label="Send" variant="primary" type="submit" disabled={!text.trim()} />
       </form>
       <div className="aw-chat__foot">

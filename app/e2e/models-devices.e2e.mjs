@@ -96,17 +96,27 @@ try {
   });
   const chat = async (text, ms = 60000) => {
     const n = await B.evaluate(() => window.__hostcaster.call.chat.state.messages.length);
+    // the model's reasoning as it streams from A, through the link
+    await B.evaluate(() => {
+      window.__liveReasoning = '';
+      window.__liveOff?.();
+      window.__liveOff = window.__hostcaster.call.chat.on((st) => {
+        if (st.live?.reasoning) window.__liveReasoning = st.live.reasoning;
+      });
+    });
     const t0 = Date.now();
     void B.evaluate((t) => window.__hostcaster.call.chat.send(t), text);
     await until(B, (k) => window.__hostcaster.call.chat.state.messages.slice(k).some((x) => x.who === 'host' && (x.text || x.notice)) && !window.__hostcaster.call.chat.state.busy, ms, n);
     const r = await B.evaluate((k) => window.__hostcaster.call.chat.state.messages.slice(k).filter((x) => x.who === 'host'), n);
-    return { secs: (Date.now() - t0) / 1000, text: r.map((x) => x.text).join(' '), notice: r.map((x) => x.notice).filter(Boolean).join(' ') };
+    const reasoning = await B.evaluate(() => window.__liveReasoning);
+    return { secs: (Date.now() - t0) / 1000, text: r.map((x) => x.text).join(' '), notice: r.map((x) => x.notice).filter(Boolean).join(' '), reasoning };
   };
   const llmCalls = () => llm.log.length;
 
   let c0 = llmCalls();
   let r = await chat('Hi Maya, are you there?');
   check('B: the hosts answer with the brain on A (through the link)', !r.notice && /tuning in/i.test(r.text) && llmCalls() > c0, `${r.secs}s ${r.notice || r.text}`);
+  check("B: the model's reasoning streamed live from A through the link", /think about what a radio host would say/i.test(r.reasoning), r.reasoning.slice(0, 80));
 
   // ---- A goes away --------------------------------------------------------------------------------------------------
   await A.close();
@@ -123,9 +133,9 @@ try {
   c0 = llmCalls();
   r = await chat('Are you back?');
   check('B: the hosts answer through A again', !r.notice && Boolean(r.text) && llmCalls() > c0, `${r.secs}s ${r.notice || r.text}`);
-  // the thinking model kept thinking through A: no reasoning switch, and room for its thoughts on top of the reply
-  const asked = llm.log.filter((e) => e.model === 'thinker');
-  check('the model on A kept thinking, with room for its thoughts', asked.length > 0 && asked.every((e) => !e.switched) && asked.some((e) => e.budget > 2048 && e.reasoning > 0), JSON.stringify(llm.log.slice(-2)));
+  // the thinking model kept thinking through A: no reasoning switch, no token limit, streamed through the link
+  const asked = llm.log.filter((e) => e.model === 'thinker' && e.budget !== 8);
+  check('the model on A kept thinking, never capped, streamed', asked.length > 0 && asked.every((e) => !e.switched && e.noLimit && e.stream) && asked.some((e) => e.reasoning > 0), JSON.stringify(llm.log.slice(-2)));
 } catch (err) {
   check('run', false, String(err?.stack ?? err).slice(0, 400));
 } finally {

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { FakeEars } from './fakeEars';
+import type { ModelActivity } from '../ai/stream';
+import { AI_DOWN_LINE } from './phrases';
 import { CallSession, isEcho, MicBlocked, NoSpeech, type CallBrain, type CallDeps, type Ears, type HostLine, type Mouth, type TurnReply } from './session';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -16,7 +18,8 @@ const turn = (s: CallSession, ears: FakeEars) => until(() => s.state.status === 
 
 const L = (text: string, hostId = 'maya'): HostLine => ({ hostId, text });
 
-function brain(replies: (said: string, opts: { signal: AbortSignal; onLookup: () => void; onThinking?: (since: number) => void }) => Promise<TurnReply> | TurnReply = (s) => ({ lines: [L(`You said ${s}.`)] })): CallBrain & { asked: string[] } {
+function brain(
+  replies: (said: string, opts: { signal: AbortSignal; onLookup: () => void; activity?: (a: ModelActivity) => void; onInterim?: (text: string) => void }) => Promise<TurnReply> | TurnReply = (s) => ({ lines: [L(`You said ${s}.`)] })): CallBrain & { asked: string[] } {
   const asked: string[] = [];
   return {
     asked,
@@ -26,7 +29,6 @@ function brain(replies: (said: string, opts: { signal: AbortSignal; onLookup: ()
       asked.push(said);
       return replies(said, opts);
     },
-    holdLine: (why) => L(why === 'thinking' ? 'Let me think on that, one sec.' : 'One sec, let me pull that up.'),
     stillThere: () => L('Sam, you still there?'),
     wrapUp: () => L("Sounds like you stepped away. I'll let you go."),
     signOff: () => L('Thanks for calling, Sam. Back to the music!'),
@@ -82,7 +84,7 @@ function setup(over: Partial<CallDeps> & { ears?: Ears } = {}) {
       rang.push(Date.now());
       await wait(20);
     },
-    limits: { stillThereMs: 400, wrapUpMs: 400, holdAfterMs: 60, ...over.limits },
+    limits: { stillThereMs: 400, wrapUpMs: 400, ...over.limits },
     ...(over.onEnd ? { onEnd: over.onEnd } : {}),
   });
   return { s, ears, b, m, music, rang };
@@ -196,57 +198,51 @@ describe('live call state machine', () => {
     await s.hangUp();
   });
 
-  it('a slow lookup: the host holds the line, then answers', async () => {
+  it("a lookup: the model's own words with its tool call are said while the tool runs (never a scripted line), and not again after", async () => {
     const slow = brain(async (said, opts) => {
-      opts.onLookup();
+      opts.activity?.({ kind: 'text', text: 'Let me check your calendar.' });
+      opts.activity?.({ kind: 'tool', name: 'calendar_day' });
+      opts.onInterim?.('Let me check your calendar.');
       await wait(250);
-      return { lines: [L(`Tomorrow you have the dentist at 3 (${said}).`)] };
+      return { lines: [L('Let me check your calendar.'), L(`Tomorrow you have the dentist at 3 (${said}).`)] };
     });
     const { s, ears, m } = setup({ brain: slow });
+    const tools: (string | undefined)[] = [];
+    s.on((st) => st.live?.tool && tools.push(st.live.tool));
     void s.start();
     await turn(s, ears);
     await ears.hear("what's on my calendar tomorrow");
     await until(() => m.said.some((t) => /dentist/.test(t)));
-    const hold = m.said.indexOf('One sec, let me pull that up.');
-    expect(hold).toBeGreaterThan(0);
-    expect(hold).toBeLessThan(m.said.findIndex((t) => /dentist/.test(t)));
+    expect(m.said.filter((t) => t === 'Let me check your calendar.')).toHaveLength(1);
+    expect(m.said.indexOf('Let me check your calendar.')).toBeLessThan(m.said.findIndex((t) => /dentist/.test(t)));
+    expect(tools).toContain('Checking your calendar');
+    expect(m.said.some((t) => /one sec|pull that up|let me think/i.test(t))).toBe(false);
     await s.hangUp();
   });
 
-  it('a brain that thinks first: shown thinking until the reply arrives; a long think gets a "let me think" hold line', async () => {
+  it('the screen follows what the model really does: thinking only while it streams reasoning; nothing is said for it', async () => {
     const thinker = brain(async (said, opts) => {
-      opts.onThinking?.(Date.now());
-      await wait(300);
+      opts.activity?.({ kind: 'reasoning', text: 'They asked about jazz. ' });
+      await wait(120);
+      opts.activity?.({ kind: 'reasoning', text: 'Keep it short.' });
+      await wait(60);
+      opts.activity?.({ kind: 'text', text: 'Here is my take' });
+      await wait(60);
       return { lines: [L(`Here is my take on ${said}.`)] };
     });
-    const { s, ears, m } = setup({ brain: thinker, limits: { thinkHoldAfterMs: 120 } });
-    const seen: (number | undefined)[] = [];
-    s.on((st) => st.status === 'thinking' && seen.push(st.thinkingSince));
+    const { s, ears, m } = setup({ brain: thinker });
+    const seen: { reasoningNow: boolean; text: string }[] = [];
+    s.on((st) => st.live && seen.push({ reasoningNow: st.live.reasoningNow, text: st.live.text }));
     void s.start();
     await turn(s, ears);
     await ears.hear('what do you think of jazz');
     await until(() => m.said.some((t) => /my take/.test(t)));
-    expect(seen.some((v) => typeof v === 'number')).toBe(true);
-    const hold = m.said.indexOf('Let me think on that, one sec.');
-    expect(hold).toBeGreaterThan(0);
-    expect(hold).toBeLessThan(m.said.findIndex((t) => /my take/.test(t)));
-    expect(m.said).not.toContain('One sec, let me pull that up.');
-    expect(s.state.thinkingSince).toBeUndefined();
-    await s.hangUp();
-  });
-
-  it('a quick thinker answers before the hold line is due: no hold line', async () => {
-    const thinker = brain(async (said, opts) => {
-      opts.onThinking?.(Date.now());
-      await wait(20);
-      return { lines: [L(`Quick take on ${said}.`)] };
-    });
-    const { s, ears, m } = setup({ brain: thinker, limits: { thinkHoldAfterMs: 400 } });
-    void s.start();
-    await turn(s, ears);
-    await ears.hear('hello');
-    await until(() => m.said.some((t) => /Quick take/.test(t)));
-    expect(m.said).not.toContain('Let me think on that, one sec.');
+    // before the model streamed anything: no claim; then reasoning; then its words (reasoning over)
+    expect(seen[0]).toEqual({ reasoningNow: false, text: '' });
+    expect(seen.some((x) => x.reasoningNow)).toBe(true);
+    expect(seen.at(-1)).toEqual({ reasoningNow: false, text: 'Here is my take' });
+    expect(m.said.filter((t) => !/you're on Test FM/.test(t))).toEqual(['Here is my take on what do you think of jazz.']);
+    expect(s.state.live).toBeUndefined();
     await s.hangUp();
   });
 
@@ -313,7 +309,7 @@ describe('live call state machine', () => {
     expect(typed.state.notice).toMatch(/type your side/);
   });
 
-  it('a failed brain: an honest "say that again", and the call goes on', async () => {
+  it('a failed brain: said plainly, what really happened on the screen, and the call goes on', async () => {
     const broken = brain(() => {
       throw new Error('boom');
     });
@@ -321,7 +317,8 @@ describe('live call state machine', () => {
     void s.start();
     await turn(s, ears);
     await ears.hear('hello');
-    await until(() => m.said.some((t) => /train of thought/.test(t)));
+    await until(() => m.said.includes(AI_DOWN_LINE));
+    expect(s.state.notice).toMatch(/did not answer \(boom\)/);
     await until(() => s.state.status === 'listening');
     await s.hangUp();
   });

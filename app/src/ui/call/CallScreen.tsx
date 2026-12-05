@@ -9,16 +9,27 @@ import { ActionCard } from '../actions/ActionCard';
 import { ReportBreakSheet, type ReportTarget } from '../radio/ReportBreakSheet';
 import { onNativeBack } from '../nativeBack';
 import { Avatar, Button, IconButton, cx } from '../components';
+import { reasonedMs, type LiveTurn } from '@/core/call/liveTurn';
 import './call.css';
 
 const STATUS: Record<string, string> = {
   ringing: 'Calling...',
   listening: 'Listening',
-  thinking: 'Thinking...',
+  // waiting for the brain: nothing is claimed about what it is doing until it shows it (s.live)
+  thinking: 'Waiting for the answer…',
   speaking: 'Talking',
   ending: 'Hanging up...',
   ended: 'Call ended',
 };
+
+/** What the brain is doing right now, from its own stream (core/call/liveTurn.ts); undefined: nothing yet. */
+function liveStatus(live: LiveTurn, name: string, now: number): string | undefined {
+  if (live.loading) return live.loading;
+  if (live.tool) return `${live.tool}…`;
+  if (live.reasoningNow) return `${name} is thinking… ${Math.max(1, Math.round(reasonedMs(live, now) / 1000))} s`;
+  if (live.text.trim()) return `${name} is answering…`;
+  return undefined;
+}
 
 function useNow(on: boolean) {
   const [now, setNow] = useState(Date.now());
@@ -94,12 +105,8 @@ export function CallScreen() {
     ? 'Could not call'
     : s.status === 'speaking' && speaking
       ? `${speaking.name} is talking`
-      : s.status === 'thinking' && s.lookingUp
-        ? 'Looking it up...'
-        : s.status === 'thinking' && s.waking
-          ? s.waking
-          : s.status === 'thinking' && s.thinkingSince
-            ? `${lead?.name ?? 'Your host'} is thinking… ${Math.max(0, Math.floor((now - s.thinkingSince) / 1000))} s`
+      : s.status === 'thinking' && s.live
+        ? liveStatus(s.live, lead?.name ?? 'Your host', now) ?? STATUS.thinking
         : s.status === 'listening' && s.mic === 'muted'
           ? 'Muted'
           : s.status === 'listening' && s.mic !== 'on'

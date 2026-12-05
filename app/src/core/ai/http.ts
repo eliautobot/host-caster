@@ -3,6 +3,7 @@
 // desktop app they go through its local helper (desktopFetch), which gives the same.
 import { desktopFetch, isDesktop, isNative, nativeFetch, PROXY_ERROR_HEADER } from '../native';
 import { untilAborted } from '../util/abort';
+import type { OnActivity } from './stream';
 
 export class ProviderError extends Error {
   override name = 'ProviderError';
@@ -26,12 +27,31 @@ export interface FetchOpts {
   signal?: AbortSignal;
   /** route.ts: how this provider is reached (default: this device's fetch) */
   via?: Via;
+  /** the answer streams: a transport that hands it over as it comes, where this device has one */
+  stream?: boolean;
+  /** what the model is doing as it does it (stream.ts): its reasoning, its reply, the tools it calls */
+  activity?: OnActivity;
 }
 
 /** This device's own fetch for providers: native HTTP on Android/iOS, the desktop helper, else fetch. */
 export function deviceFetch(url: string, init: RequestInit & { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<Response> {
   const { timeoutMs, ...rest } = init;
   return isNative ? nativeFetch(url, { ...rest, timeoutMs }) : isDesktop ? desktopFetch(url, rest) : fetch(url, rest);
+}
+
+/**
+ * A fetch that hands a streamed answer over as it comes. On Android/iOS the app's fetch is native HTTP, which gives an
+ * answer only whole: an https address is asked through the WebView's own fetch instead (cloud providers allow it), and
+ * one that refuses it (CORS) or a plain http address on the home network goes the native way, whole.
+ */
+function streamingFetch(url: string, init: RequestInit & { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<Response> {
+  const web = isNative ? (globalThis as { CapacitorWebFetch?: typeof fetch }).CapacitorWebFetch : undefined;
+  if (!web || !/^https:/i.test(url)) return deviceFetch(url, init);
+  const { timeoutMs: _t, ...rest } = init;
+  return web(url, rest).catch((err: unknown) => {
+    if (init.signal?.aborted) throw err;
+    return deviceFetch(url, init);
+  });
 }
 
 /** The caller's signal and the timeout as one signal. */
@@ -75,12 +95,14 @@ async function send(url: string, init: RequestInit, opts: FetchOpts): Promise<Re
   try {
     const signal = mergeSignal(opts);
     // native: CapacitorHttp gets its own connect/read timeouts (it cannot be aborted); every transport ends at the limit
-    const go = (opts.via ?? deviceFetch)(url, { ...init, signal, timeoutMs: opts.timeoutMs });
+    const go = (opts.via ?? (opts.stream ? streamingFetch : deviceFetch))(url, { ...init, signal, timeoutMs: opts.timeoutMs });
     res = await untilAborted(go, signal);
   } catch (err) {
     const e = err as Error;
     if (e.name === 'TimeoutError') throw new ProviderError('The provider took too long to answer');
     if (e.name === 'AbortError') throw e;
+    // the idle watchdog's own reason (stream.ts StallError)
+    if (e.name === 'StallError') throw e;
     // the route's own words (the device the model runs on is offline ...)
     if (e instanceof ProviderError) throw e;
     // the phone app has no CORS (native HTTP): there it is the address, the server, or no network

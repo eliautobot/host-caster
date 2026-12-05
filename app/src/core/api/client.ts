@@ -109,7 +109,10 @@ export const api: ApiClientState & {
 };
 
 export interface RequestOptions {
+  /** 0: no limit of its own (the caller's signal ends it) */
   timeoutMs?: number;
+  /** the answer streams (core/ai/stream.ts): on Android/iOS it goes through the WebView's fetch, which hands it over as it comes */
+  stream?: boolean;
   signal?: AbortSignal;
   /** return the raw Response (audio bytes, streams) */
   raw?: boolean;
@@ -146,31 +149,43 @@ export async function request<T>(method: string, path: string, body?: unknown, o
   const token = api.session?.token;
   if (token) headers.Authorization = `Bearer ${token}`;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT;
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const signal = opts.signal ? anySignal([opts.signal, timeout]) : timeout;
+  const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+  const signal = opts.signal && timeout ? anySignal([opts.signal, timeout]) : (opts.signal ?? timeout);
+  // a streamed answer on Android/iOS: the WebView's own fetch (native HTTP hands an answer over only whole)
+  const web = opts.stream ? (globalThis as { CapacitorWebFetch?: typeof fetch }).CapacitorWebFetch : undefined;
   let res: Response;
   try {
-    // On native, writes go straight to CapacitorHttp (nativeFetch): the app's patched fetch hands them to the native
-    // HTTP stack without the AbortSignal and without timeouts, so a POST on a connection that died while the phone
-    // slept never ended (the hosts' next break waited for it forever). nativeFetch sets the native connect/read
-    // timeouts and keeps binary answers (TTS audio) intact; GETs and the web use plain fetch. The race makes every
-    // request end at its own limit whatever the transport does.
-    res = await untilAborted(
-      nativeFetch(api.url(path), {
+    if (web) {
+      res = await web(api.url(path), {
         method,
         headers,
         body: payload === undefined ? undefined : JSON.stringify(payload),
         credentials: api.baseUrl ? 'omit' : 'include',
         signal,
-        timeoutMs,
-      }),
-      signal,
-    );
+      });
+    } else {
+      // On native, writes go straight to CapacitorHttp (nativeFetch): the app's patched fetch hands them to the native
+      // HTTP stack without the AbortSignal and without timeouts, so a POST on a connection that died while the phone
+      // slept never ended (the hosts' next break waited for it forever). nativeFetch sets the native connect/read
+      // timeouts and keeps binary answers (TTS audio) intact; GETs and the web use plain fetch. The race makes every
+      // request end at its own limit whatever the transport does.
+      res = await untilAborted(
+        nativeFetch(api.url(path), {
+          method,
+          headers,
+          body: payload === undefined ? undefined : JSON.stringify(payload),
+          credentials: api.baseUrl ? 'omit' : 'include',
+          signal,
+          timeoutMs,
+        }),
+        signal,
+      );
+    }
   } catch (err) {
     const name = (err as { name?: string } | undefined)?.name;
     // the caller stopped it (Next, a newer request): its own reason, unless that was its own time limit
     if (opts.signal?.aborted && name !== 'TimeoutError') throw err;
-    if (name === 'TimeoutError' || timeout.aborted) {
+    if (name === 'TimeoutError' || timeout?.aborted) {
       throw new ApiError(0, 'timeout', 'The Host-Caster server took too long to answer');
     }
     throw new ApiError(0, 'offline', 'Could not reach the Host-Caster server');

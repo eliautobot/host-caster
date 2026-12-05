@@ -276,11 +276,13 @@ export function createChatGPT(app, deps = {}) {
 
   /**
    * One break / test line on the user's plan. `force` skips the usage-limit pause (the Test button). `signal`: the
-   * app's request (gone = the call to ChatGPT stops at once, no more tries).
+   * app's request (gone = the call to ChatGPT stops at once, no more tries). `onEvent` (the app's stream): the reply,
+   * the model's reasoning summary and the tools it calls as they come; `onReady`: called once the account is checked,
+   * right before ChatGPT is asked.
    * @param {{ model: string, system: string, messages: { role: string, content: string }[], json?: boolean, force?: boolean }} req
-   * @param {{ signal?: AbortSignal }} [opts]
+   * @param {{ signal?: AbortSignal, onEvent?: (e: object) => void, onReady?: () => unknown }} [opts]
    */
-  async function chat(userId, req, { signal } = {}) {
+  async function chat(userId, req, { signal, onEvent, onReady } = {}) {
     need();
     const active = store.active(userId);
     if (active?.paused_until && active.paused_until > Date.now() && !req.force) throw chatgptError.limit();
@@ -290,21 +292,24 @@ export function createChatGPT(app, deps = {}) {
       model: req.model,
       instructions: req.system,
       input,
-      // radio lines need no long thinking; dropped if the model does not take it
-      reasoning: { effort: 'low' },
+      // radio lines need no long thinking; dropped if the model does not take it. A stream shows the model's
+      // reasoning as ChatGPT summarizes it.
+      reasoning: { effort: 'low', ...(onEvent ? { summary: 'auto' } : {}) },
       ...(req.json && !req.tools?.length ? { text: { format: { type: 'json_object' } } } : {}),
       ...(req.tools?.length ? { tools: toResponsesTools(req.tools) } : {}),
     };
     try {
       return await withToken(userId, async (token) => {
+        await onReady?.();
         for (let i = 0; ; i++) {
           if (signal?.aborted) throw new HttpError(499, 'client_gone', 'The request was cancelled');
           try {
-            return await streamResponse(cfg.apiBase, token, body, undefined, signal);
+            return await streamResponse(cfg.apiBase, token, body, { signal, onEvent });
           } catch (err) {
             const param = String(err.param ?? '');
-            if (err.code === 'chatgpt_unsupported' && i < 2 && body.reasoning && /reasoning/.test(param)) delete body.reasoning;
-            else if (err.code === 'chatgpt_unsupported' && i < 2 && body.text && /text|format/.test(param)) delete body.text;
+            if (err.code === 'chatgpt_unsupported' && i < 3 && body.reasoning?.summary && /summary/.test(param)) delete body.reasoning.summary;
+            else if (err.code === 'chatgpt_unsupported' && i < 3 && body.reasoning && /reasoning/.test(param)) delete body.reasoning;
+            else if (err.code === 'chatgpt_unsupported' && i < 3 && body.text && /text|format/.test(param)) delete body.text;
             else if (err.code === 'chatgpt_unsupported' && body.tools && /tool/.test(`${param} ${err.message}`)) throw new HttpError(400, 'tools_unsupported', 'This ChatGPT model cannot look things up with tools');
             else throw err;
           }

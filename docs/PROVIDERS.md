@@ -112,12 +112,16 @@ talks to all of them. Cloud providers get JSON mode when the hosts write a scrip
 On another machine, use its address instead of `localhost`, for example `http://192.168.1.20:11434/v1`.
 
 Thinking models (Gemma 4, Qwen3, DeepSeek R1, gpt-oss, OpenAI's o-series and GPT-5 onwards) keep thinking: nothing
-asks them not to. Their thoughts never eat the reply: a model on a local server, a model whose name says it thinks, or
-one seen thinking (remembered for a few days) gets 2,048 tokens for its thoughts on top of the reply's length, and one
-that still runs out while thinking is asked once more with more room. While a thinking model works, the chat and the
-call show "Thinking…" until its reply arrives.
+asks them not to, and their thinking is never capped (no token limit goes with a request; only the one-word warm-up has
+a tiny budget). Answers stream, like in any agent app: the reply appears as the model writes it. The chat shows the
+model's own reasoning only when the model streams some (`reasoning` / `reasoning_content` pieces, a
+`<think>...</think>` block, or ChatGPT's reasoning summary); a model that thinks without showing it shows nothing until
+its reply starts. The tool the hosts use shows as it runs ("Checking your calendar…"), and on a call the host says only
+what the model itself says; there are no scripted filler lines. There is no fixed time limit either: a cloud provider
+is given up only after 2 minutes without sending anything at all, and a model whose address is on your own computer,
+network or tailnet has no limit (a slow machine may take minutes; you can always stop it, the chat has a Stop button).
 
-Reasoning text that some local models print (`<think>...</think>`) is removed before the host speaks.
+Reasoning text that some local models print (`<think>...</think>`) is never part of what the host speaks.
 
 ## 2. Running a model on your own computer
 
@@ -143,10 +147,10 @@ billion parameters are plenty. Three things decide whether the app can reach it:
 The first answer after a model loads can take 30 seconds or more (a 26B model up to two minutes), and Ollama and LM
 Studio unload a model after a while without requests. Host-Caster wakes a local model with one tiny request when a
 station goes on air, the chat opens or a call starts (never through a backup brain, so it costs nothing), and counts
-it as loaded for 5 minutes after its last answer. Until then a chat or call turn waits up to 90 seconds and says
-"Waking up <model> on <device>…"; if the model is still loading after that, the hosts say so and the warm-up keeps
-going. A break starts being written well before the song ends; if it is still not ready, the break is skipped and the
-music simply goes on.
+it as loaded for 5 minutes after its last answer. A chat or call turn waits for it as long as it takes; while Ollama
+or LM Studio report that the model is not loaded yet, the chat and the call show "Loading <model>…" (asked of the
+server itself, never guessed). A break starts being written well before the song ends; if it is still not ready, the
+break is skipped and the music simply goes on.
 
 ### Use it from your other devices ("Runs on")
 

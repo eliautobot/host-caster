@@ -220,6 +220,7 @@ export async function startFakeChatGPT(opts = {}) {
       for (const k of FORBIDDEN) if (k in body) return unsupported(k);
       if (!Array.isArray(body.input) || body.input.some((m) => m.role === 'system' || m.type === 'message' && m.role === 'system')) return unsupported('input');
       if (state.rejectReasoning && body.reasoning) return unsupported('reasoning.effort');
+      if (state.rejectSummary && body.reasoning?.summary) return unsupported('reasoning.summary');
       // responsesDelayMs: a slow answer; responsesClosed = requests the server dropped before the answer
       if (state.responsesDelayMs) {
         res.once('close', () => {
@@ -240,7 +241,11 @@ export async function startFakeChatGPT(opts = {}) {
         const done = body.input.find((m) => m.type === 'function_call_output');
         if (!done) {
           const call = { type: 'function_call', id: id('fc'), call_id: 'call_1', name: body.tools[0].name, arguments: '{"query":"q4"}' };
-          return sse(res, [{ type: 'response.created', response: { id: rid, status: 'in_progress', model: body.model } }, { type: 'response.completed', response: { id: rid, status: 'completed', model: body.model, output: [call] } }]);
+          return sse(res, [
+            { type: 'response.created', response: { id: rid, status: 'in_progress', model: body.model } },
+            { type: 'response.output_item.added', output_index: 0, item: { ...call, arguments: '' } },
+            { type: 'response.completed', response: { id: rid, status: 'completed', model: body.model, output: [call] } },
+          ]);
         }
         return sse(res, [{ type: 'response.output_text.delta', delta: `found ${done.output}` }, { type: 'response.completed', response: { id: rid, status: 'completed', model: body.model } }]);
       }
@@ -254,10 +259,20 @@ export async function startFakeChatGPT(opts = {}) {
       }
       if (fail === 'incomplete') return sse(res, [created, deltas[0], { type: 'response.incomplete', response: { id: rid, status: 'incomplete' } }]);
       if (fail === 'cut') return sse(res, [created, deltas[0]]);
+      // a reasoning summary when asked for one (two parts), before the answer
+      const summary = body.reasoning?.summary
+        ? [
+            { type: 'response.reasoning_summary_part.added', item_id: 'rs_1', summary_index: 0 },
+            { type: 'response.reasoning_summary_text.delta', item_id: 'rs_1', summary_index: 0, delta: 'Checking ' },
+            { type: 'response.reasoning_summary_text.delta', item_id: 'rs_1', summary_index: 0, delta: 'the mic.' },
+            { type: 'response.reasoning_summary_text.delta', item_id: 'rs_1', summary_index: 1, delta: 'Then answer.' },
+          ]
+        : [];
       return sse(res, [
         created,
+        ...summary,
         ...deltas,
-        { type: 'response.completed', response: { id: rid, status: 'completed', model: body.model, usage: { input_tokens: 10, output_tokens: 12 } } },
+        { type: 'response.completed', response: { id: rid, status: 'completed', model: body.model, usage: { input_tokens: 10, output_tokens: 12, ...(summary.length ? { output_tokens_details: { reasoning_tokens: 6 } } : {}) } } },
       ]);
     }
 

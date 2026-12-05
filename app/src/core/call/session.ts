@@ -3,7 +3,9 @@
 // the whole call and comes back where it was. Everything outside (ears, voice, brain, music, clock) comes in as
 // dependencies, so the whole state machine runs in unit tests with fakes.
 import { createEmitter } from '../util/emitter';
-import { isGoodbye } from './phrases';
+import type { OnActivity } from '../ai/stream';
+import { AI_DOWN_LINE, isGoodbye } from './phrases';
+import { applyActivity, newLiveTurn, type LiveTurn } from './liveTurn';
 
 export type CallStatus = 'ringing' | 'listening' | 'thinking' | 'speaking' | 'ending' | 'ended';
 /** on = listening when it is the listener's turn; muted = by the listener; blocked = permission refused; none = no speech to text here */
@@ -31,6 +33,8 @@ export interface TurnReply {
   notice?: string;
   /** "remember that ...": what the hosts now remember */
   remembered?: string;
+  /** the model reasoned for this answer: its words when it showed them, and for how long (ms) */
+  thought?: { text: string; ms?: number };
   /** the hosts offered the whole library for an artist or album (core/radio/focusTake.ts): the chat's Yes/No buttons */
   offer?: FocusOfferView;
 }
@@ -46,15 +50,16 @@ export interface FocusOfferView {
 export interface CallBrain {
   lead: { id: string; name: string };
   greeting(): HostLine[];
-  /** the short words said before code's read-back ("Okay."): voiced ahead so they play at once */
-  acks?(): HostLine[];
   /**
-   * onWaking: the brain's model may be loading (a local model that has not answered lately): what to show meanwhile.
-   * onThinking: the brain thinks before it answers: shown thinking from `since` until the reply arrives.
+   * activity: what the model does as it does it (its reasoning, its reply, the tools it calls: core/ai/stream.ts).
+   * onInterim: the model's own words with its tool calls, before the tools run. onLoading: its server says the model
+   * is not loaded yet ("Loading gemma-4…").
    */
-  reply(said: string, history: CallLine[], opts: { signal: AbortSignal; onLookup: () => void; onWaking?: (text: string) => void; onThinking?: (since: number) => void }): Promise<TurnReply>;
-  /** a line that holds the call while the answer is on its way: a lookup (default), or a brain still thinking */
-  holdLine(why?: 'lookup' | 'thinking'): HostLine;
+  reply(
+    said: string,
+    history: CallLine[],
+    opts: { signal: AbortSignal; onLookup: () => void; activity?: OnActivity; onInterim?: (text: string) => void; onLoading?: (text: string) => void },
+  ): Promise<TurnReply>;
   stillThere(): HostLine;
   wrapUp(): HostLine;
   signOff(): HostLine;
@@ -131,13 +136,9 @@ export interface CallLimits {
   /** the call's length cap, and the heads-up before it */
   maxMs: number;
   warnMs: number;
-  /** a lookup that is not done this long after it started: the host holds the line */
-  holdAfterMs: number;
-  /** a brain still thinking after this long (no lookup): the host says they are thinking it over */
-  thinkHoldAfterMs: number;
 }
 
-export const DEFAULT_LIMITS: CallLimits = { stillThereMs: 12_000, wrapUpMs: 30_000, maxMs: 20 * 60_000, warnMs: 18 * 60_000, holdAfterMs: 2500, thinkHoldAfterMs: 6000 };
+export const DEFAULT_LIMITS: CallLimits = { stillThereMs: 12_000, wrapUpMs: 30_000, maxMs: 20 * 60_000, warnMs: 18 * 60_000 };
 
 export interface CallMetrics {
   /** tap -> the first word of the pickup line */
@@ -163,12 +164,8 @@ export interface CallState {
   /** the call is close to its cap */
   warned?: boolean;
   endedReason?: EndReason;
-  /** a lookup is running for this turn */
-  lookingUp?: boolean;
-  /** "Waking up gemma-4-26b on Windows PC…": the brain's model is loading for this turn */
-  waking?: string;
-  /** the brain is thinking about its answer (since this time; a thinking model), until the reply arrives */
-  thinkingSince?: number;
+  /** what the hosts' brain is doing for this turn, as it happens (core/call/liveTurn.ts) */
+  live?: LiveTurn;
   metrics: CallMetrics;
 }
 
@@ -261,9 +258,6 @@ export class CallSession {
     mouth.prime?.(greeting);
     await Promise.all([music.hold().catch(() => undefined), this.deps.ring(this.life.signal).catch(() => undefined)]);
     if (!this.live) return this.ended;
-    // the acknowledgements before a read-back, voiced while the host says hello (a read-back starts at once)
-    const acks = brain.acks?.() ?? [];
-    if (acks.length) setTimeout(() => this.live && mouth.prime?.(acks), 0);
     this.set({ startedAt: this.now() });
     this.limitTimers.push(
       setTimeout(() => {
@@ -442,51 +436,51 @@ export class CallSession {
 
   /** The brain's reply to the listener's words; undefined when cut off (barge-in, typed words, hang up). */
   private async think(said: string): Promise<TurnReply | undefined> {
-    this.set({ status: 'thinking', notice: undefined, lookingUp: false, waking: undefined, thinkingSince: undefined });
+    this.set({ status: 'thinking', notice: undefined, live: newLiveTurn(this.now()) });
     const phase = (this.phase = new AbortController());
     const stop = () => phase.abort();
     this.life.signal.addEventListener('abort', stop, { once: true });
     let done = false;
-    let held: Promise<void> | undefined;
-    // a slow answer on its way (a lookup, a model waking up, a model thinking it over): the host holds the line
-    const holdSoon = (why: 'lookup' | 'thinking' = 'lookup', after = this.limits.holdAfterMs) =>
-      setTimeout(() => {
-        if (!done && !held && !aborted(phase.signal) && this._state.status === 'thinking') held = this.holdTheLine(phase.signal, why);
-      }, after);
+    let said_: Promise<void> | undefined;
+    /** what the model said itself with its tool calls, spoken while the tools run (never a scripted line) */
+    const interim: string[] = [];
     try {
       const reply = this.deps.brain.reply(said, this._state.lines, {
         signal: phase.signal,
-        onLookup: () => {
-          this.set({ lookingUp: true });
-          holdSoon();
+        onLookup: () => undefined,
+        activity: (a) => {
+          if (done || !this.live || !this._state.live) return;
+          this.set({ live: applyActivity(this._state.live, a, this.now()) });
         },
-        onWaking: (text) => {
-          this.set({ waking: text });
-          holdSoon();
+        onInterim: (text) => {
+          if (done || aborted(phase.signal) || this._state.status !== 'thinking' || said_) return;
+          interim.push(text);
+          said_ = this.sayInterim(text, phase.signal);
         },
-        onThinking: (since) => {
-          this.set({ thinkingSince: since });
-          holdSoon('thinking', this.limits.thinkHoldAfterMs);
+        onLoading: (text) => {
+          if (!done && this._state.live && !this._state.live.text && !this._state.live.reasoning) this.set({ live: { ...this._state.live, loading: text } });
         },
       });
       const r = await Promise.race([reply, new Promise<undefined>((resolve) => phase.signal.addEventListener('abort', () => resolve(undefined)))]);
       done = true;
-      if (held) await held;
-      return aborted(phase.signal) ? undefined : r;
-    } catch {
+      if (said_) await said_;
+      if (aborted(phase.signal) || !r) return undefined;
+      // what was already said while the tools ran is not said again
+      return interim.length ? { ...r, lines: r.lines.filter((l) => !interim.includes(l.text.trim())) } : r;
+    } catch (err) {
       done = true;
       if (aborted(phase.signal) || !this.live) return undefined;
-      return { lines: [{ hostId: this.deps.brain.lead.id, text: "Sorry, I lost my train of thought there. Can you say that again?" }] };
+      // what really happened (the brain's own error), said plainly
+      return { lines: [{ hostId: this.deps.brain.lead.id, text: AI_DOWN_LINE }], notice: `Your hosts' AI did not answer (${err instanceof Error ? err.message : String(err)}).` };
     } finally {
       this.life.signal.removeEventListener('abort', stop);
-      if (this.live) this.set({ lookingUp: false, waking: undefined, thinkingSince: undefined });
+      if (this.live) this.set({ live: undefined });
     }
   }
 
-  /** "One sec, let me pull that up" while a lookup runs; the status stays 'thinking' for the screen. */
-  private async holdTheLine(signal: AbortSignal, why: 'lookup' | 'thinking' = 'lookup'): Promise<void> {
-    // a lookup started while the brain was thinking: the lookup's words
-    const line = this.deps.brain.holdLine(this._state.lookingUp ? 'lookup' : why);
+  /** The model's own words with its tool calls, spoken while the tools run; the status stays 'thinking' for the screen. */
+  private async sayInterim(text: string, signal: AbortSignal): Promise<void> {
+    const line = { hostId: this.deps.brain.lead.id, text };
     this.add('host', line.text, line.hostId);
     this.set({ speakingHostId: line.hostId, caption: line.text });
     await this.deps.mouth.say([line], { signal, onLine: () => undefined }).catch(() => undefined);

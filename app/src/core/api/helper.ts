@@ -7,10 +7,12 @@ export async function helperRequest<T>(
   method: string,
   path: string,
   body?: unknown,
+  /** timeoutMs 0: no limit of its own (the caller's signal ends it) */
   opts: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<T> {
-  const timeout = AbortSignal.timeout(opts.timeoutMs ?? 30_000);
-  const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+  const ms = opts.timeoutMs ?? 30_000;
+  const timeout = ms > 0 ? AbortSignal.timeout(ms) : undefined;
+  const signal = opts.signal && timeout ? AbortSignal.any([opts.signal, timeout]) : (opts.signal ?? timeout);
   const write = method !== 'GET' && method !== 'HEAD';
   const payload = body === undefined && write ? {} : body;
   let res: Response;
@@ -24,7 +26,7 @@ export async function helperRequest<T>(
   } catch (err) {
     const name = (err as { name?: string } | undefined)?.name;
     if (name === 'AbortError' && opts.signal?.aborted) throw err;
-    if (name === 'TimeoutError' || timeout.aborted) throw new ApiError(0, 'timeout', 'Host-Caster on this computer took too long to answer');
+    if (name === 'TimeoutError' || timeout?.aborted) throw new ApiError(0, 'timeout', 'Host-Caster on this computer took too long to answer');
     throw new ApiError(0, 'offline', 'The Host-Caster helper on this computer is not answering. Restart Host-Caster.');
   }
   if (!res.ok) {

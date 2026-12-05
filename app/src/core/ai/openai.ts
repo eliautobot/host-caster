@@ -1,13 +1,9 @@
 // OpenAI-compatible chat completions: OpenAI, Grok, Gemini, OpenRouter, Groq, Mistral, DeepSeek, Together, Ollama,
 // LM Studio, llama.cpp, vLLM and any custom server.
 import type { Brain, GenerateRequest } from '../types';
-import { getJson, joinUrl, postJson, ProviderError, type FetchOpts } from './http';
-import { mayThink, noteThinker, ranOutThinking, roomierBudget, showsThinking, tokenBudget } from './thinking';
-
-interface ChatResponse {
-  choices?: { message?: { content?: string | null; reasoning_content?: string; reasoning?: string }; finish_reason?: string }[];
-  usage?: { completion_tokens_details?: { reasoning_tokens?: number } };
-}
+import { getJson, joinUrl, providerFetch, ProviderError, type FetchOpts } from './http';
+import { isLocalAddress } from './local';
+import { CLOUD_IDLE_MS, readChatCompletion, replyChars, StallError, watched, type StreamedChat } from './stream';
 
 /** Ollama's server (its default port, or the preset). */
 export function isOllama(brain: Brain): boolean {
@@ -39,63 +35,76 @@ export function stripThinking(text: string): string {
 }
 
 export async function openaiChat(brain: Brain, req: GenerateRequest, opts: FetchOpts): Promise<string> {
-  if (!brain.baseUrl) throw new ProviderError('This brain has no server address');
-  const url = joinUrl(brain.baseUrl, 'chat/completions');
-  // OpenAI's newer models only take max_completion_tokens; everyone else knows max_tokens.
-  const tokenKey = brain.preset === 'openai' ? 'max_completion_tokens' : 'max_tokens';
-  const want = req.maxTokens ?? 400;
-  // a model that may think keeps thinking, with room for its thoughts on top of the reply's length
-  // (a ping only checks the model answers: its budget stays exact, and a cut-off answer is answer enough)
-  const thinks = !req.ping && (await mayThink(brain));
-  const body: Record<string, unknown> = {
-    model: brain.model,
-    messages: [{ role: 'system', content: req.system }, ...req.messages],
-    [tokenKey]: tokenBudget(want, thinks),
-    stream: false,
-  };
-  if (brain.temperature !== undefined) body.temperature = brain.temperature;
+  const body: Record<string, unknown> = { messages: [{ role: 'system', content: req.system }, ...req.messages] };
   // JSON mode: cloud APIs handle it well; local servers either loop on it (Ollama + small models) or want a
   // json_schema instead (LM Studio). The prompt asks for JSON and the parser is tolerant, so skip it locally.
   if (req.json && !isLocal(brain)) body.response_format = { type: 'json_object' };
-  let res = await postRefused<ChatResponse>(brain, url, body, opts);
-  let choice = res.choices?.[0];
-  if (showsThinking(res)) noteThinker(brain);
-  // a thinking model that spent the whole budget thinking (its thoughts are not always sent back): once more with room
-  if (!req.ping && ranOutThinking(res, stripThinking(choice?.message?.content ?? ''))) {
-    noteThinker(brain);
-    body[tokenKey] = roomierBudget(want, Number(body[tokenKey]) || want);
-    res = await postJson<ChatResponse>(url, body, headers(brain), opts);
-    choice = res.choices?.[0];
-  }
-  const text = stripThinking(choice?.message?.content ?? '');
-  if (!text) {
-    const thought = Boolean(choice?.message?.reasoning || choice?.message?.reasoning_content);
-    throw new ProviderError(thought ? 'The model spent its answer thinking and ran out of room. Try again, or pick a faster model.' : 'The model returned an empty answer');
-  }
-  return text;
+  // a ping (the warm-up) only checks the model answers: a tiny budget of its own; any other answer is never capped,
+  // so a model thinks as long as it needs (the reply's length is held by the stream, a JSON answer by its prompt)
+  if (req.ping) body[brain.preset === 'openai' ? 'max_completion_tokens' : 'max_tokens'] = req.maxTokens;
+  const r = await openaiStreamed(brain, body, { ...opts, ...(!req.json && !req.ping && req.maxTokens ? { replyChars: replyChars(req.maxTokens) } : {}) });
+  if (!r.text) throw emptyAnswer(r);
+  return r.text;
+}
+
+/** An answer with no words: the model thought and stopped (its own limit), or said nothing. */
+export function emptyAnswer(r: Pick<StreamedChat, 'reasoning' | 'reasoningTokens'>): ProviderError {
+  return new ProviderError(r.reasoning || r.reasoningTokens ? 'The model spent its answer thinking and gave no reply. Try again.' : 'The model returned an empty answer');
 }
 
 /**
- * Sends the request; a server that refuses a field it does not know (response_format, temperature) or loops in JSON
- * mode gets it again without that field, a few times at most. `refusal` sees each error
- * first (the agent's step turns a refusal of tools into its own error).
+ * One chat completion, streamed: `body` without model, stream or token limits (added here). What the model does goes to
+ * opts.activity as it happens. A cloud provider that sends nothing for CLOUD_IDLE_MS has stalled; a model on this device,
+ * the home network or a tailnet (its address says so) has no limit. A server that refuses a field it does not know (response_format, temperature,
+ * streaming) or loops in JSON mode gets the request again without it; `refusal` sees each error first (the agent's
+ * step turns a refusal of tools into its own error).
  */
-export async function postRefused<T = ChatResponse>(brain: Brain, url: string, body: Record<string, unknown>, opts: FetchOpts, refusal?: (err: ProviderError) => void): Promise<T> {
+export async function openaiStreamed(
+  brain: Brain,
+  body: Record<string, unknown>,
+  opts: FetchOpts & { replyChars?: number; refusal?: (err: ProviderError) => void },
+): Promise<StreamedChat> {
+  if (!brain.baseUrl) throw new ProviderError('This brain has no server address');
+  const url = joinUrl(brain.baseUrl, 'chat/completions');
+  const sent: Record<string, unknown> = { model: brain.model, ...body, stream: true };
+  if (brain.temperature !== undefined && sent.temperature === undefined) sent.temperature = brain.temperature;
+  // OpenAI counts hidden reasoning in the usage it sends last
+  if (brain.preset === 'openai') sent.stream_options = { include_usage: true };
+  // a model on this device, the home network or a tailnet (by its address, whatever the preset): no limit at all
+  const idle = isLocalAddress(brain.baseUrl) ? undefined : CLOUD_IDLE_MS;
   for (let attempt = 0; ; attempt++) {
     try {
-      return await postJson<T>(url, body, headers(brain), opts);
+      return await watched(idle, opts.signal, brain.name || 'The model', async (signal, touch, stop) => {
+        const startedAt = Date.now();
+        const res = await providerFetch(
+          url,
+          { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers(brain) }, body: JSON.stringify(sent) },
+          { ...opts, signal, stream: sent.stream === true },
+        );
+        touch();
+        return readChatCompletion(res, { onActivity: opts.activity, replyChars: opts.replyChars, stop, startedAt }, touch);
+      });
     } catch (err) {
-      if (!(err instanceof ProviderError)) throw err;
-      refusal?.(err);
+      if (!(err instanceof ProviderError) || err instanceof StallError) throw err;
+      opts.refusal?.(err);
       if (attempt >= 3) throw err;
       const named = err.status === 400 || err.status === 422;
       let changed = false;
-      if (body.response_format && ((named && /response_format|json/i.test(err.message)) || /repeat|loop/i.test(err.message))) {
-        delete body.response_format;
+      if (sent.response_format && ((named && /response_format|json/i.test(err.message)) || /repeat|loop/i.test(err.message))) {
+        delete sent.response_format;
         changed = true;
       }
-      if (named && /temperature/i.test(err.message) && body.temperature !== undefined) {
-        delete body.temperature;
+      if (named && /temperature/i.test(err.message) && sent.temperature !== undefined) {
+        delete sent.temperature;
+        changed = true;
+      }
+      if (named && /stream_options/i.test(err.message) && sent.stream_options) {
+        delete sent.stream_options;
+        changed = true;
+      } else if (named && /stream/i.test(err.message) && sent.stream) {
+        // a server that does not stream: the whole answer at once
+        sent.stream = false;
+        delete sent.stream_options;
         changed = true;
       }
       if (!changed) throw err;

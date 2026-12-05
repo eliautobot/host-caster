@@ -8,6 +8,7 @@ import { recentChanges } from './changes';
 import { latestAsked, rememberAsked } from './approval';
 import type { Brain } from '../../types';
 import { speakable } from '../../tracker/safety';
+import type { OnActivity } from '../../ai/stream';
 import { runAgent, type AgentCall, type KitTool } from '../loop';
 import type { ToolContext } from '../tools';
 import { findTools, FIND_TOOLS, planTools, type ToolPlan } from './discover';
@@ -32,10 +33,15 @@ export interface TurnInput {
   music?: MusicHooks;
   maxSteps: number;
   maxCalls: number;
-  deadline: number;
+  /** epoch ms; none for a conversation (no time limit: the person can stop it) */
+  deadline?: number;
   maxTokens?: number;
   signal?: AbortSignal;
   onLookup?: (name: string) => void;
+  /** what the model does as it does it: its reasoning, its reply, the tools it calls (core/ai/stream.ts) */
+  activity?: OnActivity;
+  /** the model's own words with its tool calls, before the tools run */
+  onInterim?: (text: string) => void;
   /**
    * the conversation's tools (a call or a chat keeps one set across its turns): what it used or loaded stays loaded,
    * and this turn's are added
@@ -47,6 +53,8 @@ export interface TurnInput {
 
 export interface TurnResult {
   text: string;
+  /** the model reasoned: its words when it showed them, and for how long (ms) */
+  thought?: { text: string; ms?: number };
   effects: Effect[];
   calls: AgentCall[];
   box: Toolbox;
@@ -255,6 +263,8 @@ export async function agentTurn(input: TurnInput): Promise<TurnResult> {
       answer: 'text',
       maxTokens: input.maxTokens,
       onLookup: (name) => input.onLookup?.(name),
+      ...(input.activity ? { activity: input.activity } : {}),
+      ...(input.onInterim ? { onInterim: input.onInterim } : {}),
       stopAfter,
     });
   let res = await run(user);
@@ -263,7 +273,7 @@ export async function agentTurn(input: TurnInput): Promise<TurnResult> {
   if (talkedNotProposed(res.text, effects, box, input) && !input.signal?.aborted && (!input.deadline || input.deadline - Date.now() > 4000)) {
     // the first run's tool results (and its answer, quoted in the note) are in the context: no approval in this run
     const again = await run(`${user}\n\n${NOT_PROPOSED_NOTE(res.text)}`, res.calls.some((c) => c.name !== FIND_TOOLS));
-    res = { ...again, calls: [...res.calls, ...again.calls], steps: res.steps + again.steps, ms: res.ms + again.ms };
+    res = { ...again, calls: [...res.calls, ...again.calls], steps: res.steps + again.steps, ms: res.ms + again.ms, thought: joinThoughts(res.thought, again.thought) };
   }
   // what the conversation used stays loaded for its next turns
   remember(res.calls.filter((c) => c.name !== FIND_TOOLS && box.get(c.name)).map((c) => c.name));
@@ -281,7 +291,14 @@ export async function agentTurn(input: TurnInput): Promise<TurnResult> {
   if (turnTrace.length > 50) turnTrace.shift();
   // ended on code's words with nothing from the model: the finished changes speak for themselves
   const text = res.text.trim() ? res.text : last.map((e) => e.said ?? '').filter(Boolean).join(' ');
-  return { text, effects, calls: res.calls, box, plan };
+  return { text, ...(res.thought ? { thought: res.thought } : {}), effects, calls: res.calls, box, plan };
+}
+
+/** Two runs' reasoning as one. */
+function joinThoughts(a: TurnResult['thought'], b: TurnResult['thought']): TurnResult['thought'] {
+  if (!a || !b) return a ?? b;
+  const ms = (a.ms ?? 0) + (b.ms ?? 0);
+  return { text: [a.text, b.text].filter(Boolean).join('\n\n'), ...(ms ? { ms } : {}) };
 }
 
 if (typeof window !== 'undefined' && import.meta.env.VITE_HOSTCASTER_DEBUG === '1') {

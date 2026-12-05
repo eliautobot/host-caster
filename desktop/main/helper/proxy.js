@@ -2,6 +2,10 @@
 // with the person's own key) go through here: the request leaves from this PC, like the phone apps' native HTTP, so
 // there is no CORS and no mixed-content block for plain http on the LAN. Only the app (holding the per-launch secret)
 // can use it, and only for http(s) addresses.
+//
+// No total time limit: a model's answer streams for as long as the model works (a slow machine may take minutes).
+// The request ends when the app closes its side (it stopped the reply, or its own stall watchdog fired) or the
+// provider fails.
 import { Readable } from 'node:stream';
 
 /** Request headers that are about the hop to the helper, not the provider. */
@@ -28,7 +32,7 @@ export const PROXY_ERROR_HEADER = 'x-hc-proxy-error';
  * @param {import('node:http').IncomingMessage} req
  * @param {import('node:http').ServerResponse} res
  * @param {string} target
- * @param {{ cors: Record<string, string>, readBody: (req: object) => Promise<Buffer>, timeoutMs?: number }} opts
+ * @param {{ cors: Record<string, string>, readBody: (req: object) => Promise<Buffer> }} opts
  */
 export async function proxyRequest(req, res, target, opts) {
   const fail = (status, code, message) => {
@@ -55,14 +59,12 @@ export async function proxyRequest(req, res, target, opts) {
   const body = method === 'GET' || method === 'HEAD' ? undefined : await opts.readBody(req);
 
   const ctl = new AbortController();
-  // the app gave up (its own timeout or a skipped break): stop the provider call too
+  // the app gave up (it stopped the reply, its stall watchdog fired, a skipped break): stop the provider call too
   res.on('close', () => ctl.abort());
-  const timer = setTimeout(() => ctl.abort(new Error('timeout')), opts.timeoutMs ?? 180_000);
   let upstream;
   try {
     upstream = await fetch(url, { method, headers, body, redirect: 'follow', signal: ctl.signal });
   } catch (err) {
-    clearTimeout(timer);
     if (res.destroyed) return undefined;
     const why = err?.cause?.code ?? err?.name ?? 'error';
     return fail(502, 'unreachable', `Could not reach ${url.host} (${why}). Check the address, that it is running, and that this computer is on its network.`);
@@ -73,13 +75,11 @@ export async function proxyRequest(req, res, target, opts) {
     if (v) out[k] = v;
   }
   res.writeHead(upstream.status, out);
-  if (!upstream.body || method === 'HEAD') {
-    clearTimeout(timer);
-    return res.end();
-  }
+  if (!upstream.body || method === 'HEAD') return res.end();
+  // each piece goes on as it arrives (a streamed answer reaches the app as the model writes it)
+  res.flushHeaders();
   const stream = Readable.fromWeb(upstream.body);
   stream.on('error', () => res.destroy());
-  stream.on('end', () => clearTimeout(timer));
   stream.pipe(res);
   return undefined;
 }

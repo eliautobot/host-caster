@@ -8,12 +8,12 @@ import { headers as anthropicHeaders, base as anthropicBase } from '../ai/anthro
 import { isFallback } from '../ai/brains';
 import { NoModelError } from '../ai/generate';
 import { mergeSignal, postJson, ProviderError, joinUrl, type FetchOpts } from '../ai/http';
+import { replyChars } from '../ai/stream';
 import { placePlanHere, planChatThroughDevice, planRouteHere, routed, routesItself } from '../ai/route';
 import { backupFor } from '../ai/generate';
 import { backupFailed, keepFirstReason, markFellBack } from '../ai/fallback';
 import { noteAnswered } from '../ai/warmth';
-import { postRefused, stripThinking } from '../ai/openai';
-import { mayThink, noteThinker, ranOutThinking, roomierBudget, showsThinking, tokenBudget } from '../ai/thinking';
+import { openaiStreamed, stripThinking } from '../ai/openai';
 import { isDesktop } from '../native/desktop';
 import type { AgentMessage, Brain, ToolCall, ToolSpec } from '../types';
 import { toolMode } from './mode';
@@ -53,6 +53,8 @@ export interface StepRequest {
 export interface StepResult {
   text: string;
   toolCalls: ToolCall[];
+  /** the model reasoned in this step: its words when it showed them, and for how long (ms) */
+  thought?: { text: string; ms?: number };
 }
 
 const TOOLS_REFUSED = /tool|function[_ ]call|functions? (are|is) not supported|does not support (tools|functions)/i;
@@ -105,41 +107,26 @@ export function fromOpenAIToolCalls(message: OpenAIMessage | undefined): ToolCal
 }
 
 async function openaiStep(brain: Brain, req: StepRequest, fo: FetchOpts): Promise<StepResult> {
-  if (!brain.baseUrl) throw new ProviderError('This brain has no server address');
-  const tokenKey = brain.preset === 'openai' ? 'max_completion_tokens' : 'max_tokens';
-  // a model that may think keeps thinking, with room for its thoughts on top of the reply's length (core/ai/thinking.ts)
-  const thinks = await mayThink(brain);
-  const body: Record<string, unknown> = {
-    model: brain.model,
-    messages: [{ role: 'system', content: req.system }, ...toOpenAIMessages(req.messages)],
-    [tokenKey]: tokenBudget(req.maxTokens, thinks),
-    stream: false,
-  };
+  const body: Record<string, unknown> = { messages: [{ role: 'system', content: req.system }, ...toOpenAIMessages(req.messages)] };
   if (req.tools?.length) {
     body.tools = req.tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
     body.tool_choice = 'auto';
   }
-  if (brain.temperature !== undefined) body.temperature = brain.temperature;
-  const url = joinUrl(brain.baseUrl, 'chat/completions');
-  type Res = { choices?: { message?: OpenAIMessage; finish_reason?: string }[]; usage?: { completion_tokens_details?: { reasoning_tokens?: number } } };
   const toolsRefused = (err: ProviderError) => {
     if (req.tools?.length && (err.status === 400 || err.status === 404 || err.status === 422 || err.status === 500) && TOOLS_REFUSED.test(err.message)) {
       throw new ToolsUnsupportedError(err.message);
     }
   };
-  let res = await postRefused<Res>(brain, url, body, fo, toolsRefused);
-  if (showsThinking(res)) noteThinker(brain);
-  let message = res.choices?.[0]?.message;
-  const said = (m: OpenAIMessage | undefined) => stripThinking(typeof m?.content === 'string' ? m.content : '');
-  // a thinking model that spent the whole budget thinking (no words, no tool calls): once more with room
-  if (!(req.tools?.length && fromOpenAIToolCalls(message).length) && ranOutThinking(res, said(message))) {
-    noteThinker(brain);
-    body[tokenKey] = roomierBudget(req.maxTokens, Number(body[tokenKey]) || req.maxTokens);
-    res = await postRefused<Res>(brain, url, body, fo, toolsRefused);
-    message = res.choices?.[0]?.message;
-  }
-  const toolCalls = req.tools?.length ? fromOpenAIToolCalls(message) : [];
-  return { text: said(message), toolCalls };
+  // streamed, never capped: the model thinks as long as it needs; only its reply is held to its length (core/ai/stream.ts)
+  const r = await openaiStreamed(brain, body, { ...fo, replyChars: replyChars(req.maxTokens), refusal: toolsRefused });
+  const toolCalls = req.tools?.length ? fromOpenAIToolCalls({ role: 'assistant', tool_calls: r.toolCalls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.arguments } })) }) : [];
+  return { text: stripThinking(r.text), toolCalls, ...thoughtOf(r) };
+}
+
+/** What a step shows of the model's reasoning: its words when it streamed them, and how long it reasoned. */
+export function thoughtOf(r: { reasoning?: string; reasoningTokens?: number; thoughtMs?: number }): Pick<StepResult, 'thought'> {
+  if (!r.reasoning && !r.reasoningTokens && !r.thoughtMs) return {};
+  return { thought: { text: r.reasoning ?? '', ms: r.thoughtMs } };
 }
 
 // ---- Anthropic on the device --------------------------------------------------------------------------------------
@@ -236,14 +223,15 @@ export async function modelStep(brain: Brain, req: StepRequest, opts: FetchOpts 
 async function stepWith(brain: Brain, req: StepRequest, opts: FetchOpts): Promise<StepResult> {
   if (isFallback(brain) || brain.kind === 'builtin') throw new NoModelError('No AI brain');
   if (brain.kind === 'connector') throw new NoModelError(`${brain.name} sends notes; it does not answer`);
-  const fo: FetchOpts = { signal: opts.signal, timeoutMs: opts.timeoutMs ?? 45_000 };
+  // no limit of its own: a cloud provider that stalls ends (core/ai/stream.ts), else the caller's signal or deadline
+  const fo: FetchOpts = { signal: opts.signal, timeoutMs: opts.timeoutMs, activity: opts.activity };
   try {
     if (viaHelper(brain)) {
       const r = await helperRequest<{ text: string; toolCalls?: ToolCall[] }>(
         'POST',
         '/api/ai/chat',
         { brain: { kind: brain.kind, model: brain.model }, system: req.system, messages: req.messages, tools: req.tools },
-        { timeoutMs: fo.timeoutMs, signal: mergeSignal(fo) },
+        { timeoutMs: fo.timeoutMs ?? 0, signal: mergeSignal(fo) },
       );
       void placePlanHere(brain.id);
       return { text: r.text ?? '', toolCalls: r.toolCalls ?? [] };
@@ -255,11 +243,12 @@ async function stepWith(brain: Brain, req: StepRequest, opts: FetchOpts): Promis
     }
     if (viaServer(brain)) {
       if (!api.session || !api.available) throw new ProviderError(`${brain.name} runs through your Host-Caster server, which is not reachable`);
-      const r = await aiProxy.chat(
+      // streamed through the server: the model's reasoning, reply and tool calls as they happen
+      const r = await aiProxy.chatStream(
         { brainId: brain.id, system: req.system, messages: req.messages, tools: req.tools, maxTokens: req.maxTokens },
-        { signal: mergeSignal(fo), brain: { ...brain, transport: 'server' } },
+        { signal: mergeSignal(fo), brain: { ...brain, transport: 'server' }, activity: fo.activity },
       );
-      return { text: stripThinking(r.text ?? ''), toolCalls: r.toolCalls ?? [] };
+      return { text: stripThinking(r.text ?? ''), toolCalls: r.toolCalls ?? [], ...thoughtOf(r) };
     }
     // a model on one of the person's devices: its route (direct, or through that device)
     const ro = routed('brain', brain, fo);

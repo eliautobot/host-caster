@@ -1,15 +1,15 @@
 // The hosts' agent loop: the brain looks things up with tools until it knows enough, then answers. Native tool
 // calls where the brain takes them; otherwise (a model or server that refuses tools, or one that answers them badly)
 // a JSON way of asking: {"tool": .., "args": ..} for a lookup, {"done": ..} for the answer. Which way works is
-// remembered per brain (kv). Hard caps: steps and lookups per task, a deadline per task.
+// remembered per brain (kv). Caps: steps and lookups per task; a deadline only where the task has one (a radio break
+// must be ready before its song ends). A conversation has none: the model thinks as long as it needs, a cloud provider
+// that stalls ends (core/ai/stream.ts), the person can stop it. What the model does streams to task.activity.
 import { generate } from '../ai/generate';
-import { isLocal } from '../ai/openai';
-import { thinksFirst } from '../ai/thinking';
-import { wakesUp } from '../ai/warmth';
+import type { ModelActivity, OnActivity } from '../ai/stream';
 import { extractJson } from '../ai/json';
 import type { AgentMessage, Brain, ToolCall, ToolSpec } from '../types';
 import { rememberMode, toolMode, type ToolMode } from './mode';
-import { modelStep, TooManyToolsError, ToolsUnsupportedError } from './step';
+import { modelStep, parseArgs, TooManyToolsError, ToolsUnsupportedError } from './step';
 import { runTool, TOOL_SPECS, type ToolContext, type ToolName } from './tools';
 
 export { rememberMode, toolMode, type ToolMode } from './mode';
@@ -50,16 +50,18 @@ export interface AgentTask {
   maxSteps: number;
   /** lookups in this task */
   maxCalls: number;
-  /** epoch ms: past it, the task answers with what it has (or gives up) */
-  deadline: number;
+  /** epoch ms: past it, the task answers with what it has (or gives up); none: no time limit */
+  deadline?: number;
   signal?: AbortSignal;
   maxTokens?: number;
   /** what "done" should be: a JSON object (dossiers) or plain text (answers) */
   answer: 'json' | 'text';
-  /** a lookup started (the radio can say "one sec, pulling that up") */
+  /** a lookup started */
   onLookup?: (name: string, args: Record<string, unknown>) => void;
-  /** a model step's own time cap before it is asked once more (default STEP_MS) */
-  stepMs?: number;
+  /** what the model does as it does it: its reasoning, its reply, the tools it calls (core/ai/stream.ts) */
+  activity?: OnActivity;
+  /** the model's own words with its tool calls ("let me check your calendar"), before the tools run */
+  onInterim?: (text: string) => void;
   /**
    * after a step's tools ran (their names, the model's words with them, whether each worked): true ends the task
    * with no more model steps (code or the model already has the words)
@@ -85,44 +87,36 @@ export interface AgentResult {
   steps: number;
   mode: ToolMode;
   ms: number;
+  /** the model reasoned: its words when it showed them (every step's), and for how long in all (ms) */
+  thought?: { text: string; ms?: number };
 }
 
 export class AgentTimeout extends Error {
   override name = 'AgentTimeout';
 }
 
-const left = (task: AgentTask) => task.deadline - Date.now();
+const left = (task: AgentTask) => (task.deadline === undefined ? Number.POSITIVE_INFINITY : task.deadline - Date.now());
 
-/** A model step that takes longer than this has hung upstream (a normal one is 1-6 s): it is asked once more. */
-export const STEP_MS = 9000;
-/** the same for a brain that thinks before it answers (its thoughts take their time) */
-export const THINKING_STEP_MS = 45_000;
+/** One model call within the task's time: its deadline when it has one, else no limit of its own. */
+function within<T>(task: AgentTask, call: (opts: { signal?: AbortSignal; timeoutMs?: number; activity?: OnActivity }) => Promise<T>, activity?: OnActivity): Promise<T> {
+  const all = left(task);
+  // (timeoutMs 0: none)
+  return call({ signal: task.signal, timeoutMs: Number.isFinite(all) ? Math.max(2000, all - 500) : 0, ...(activity ? { activity } : {}) });
+}
 
-/**
- * One model call with its own time cap, so one request that hangs at the provider does not eat the whole turn: past
- * STEP_MS it is asked once more with the time left. A model on this computer or the local network is never cut short
- * (a cold load takes its time).
- */
-async function capped<T>(task: AgentTask, call: (opts: { signal?: AbortSignal; timeoutMs: number }) => Promise<T>): Promise<T> {
-  const all = Math.max(2000, left(task) - 500);
-  const cap = task.stepMs ?? ((await thinksFirst(task.brain).catch(() => false)) ? THINKING_STEP_MS : STEP_MS);
-  if (isLocal(task.brain) || wakesUp(task.brain) || all <= cap + 3000) return call({ signal: task.signal, timeoutMs: all });
-  const ctl = new AbortController();
-  let hung = false;
-  const timer = setTimeout(() => {
-    hung = true;
-    ctl.abort();
-  }, cap);
-  const stop = () => ctl.abort();
-  task.signal?.addEventListener('abort', stop);
-  try {
-    return await call({ signal: ctl.signal, timeoutMs: cap + 1000 });
-  } catch (err) {
-    if (!hung || task.signal?.aborted || left(task) < 3000) throw err;
-    return call({ signal: task.signal, timeoutMs: Math.max(2000, left(task) - 500) });
-  } finally {
-    clearTimeout(timer);
-    task.signal?.removeEventListener('abort', stop);
+/** The reasoning of a task's steps, gathered: every step's words, the time added up. */
+class Thoughts {
+  private text: string[] = [];
+  private ms = 0;
+  private any = false;
+  add(t: { text: string; ms?: number } | undefined) {
+    if (!t) return;
+    this.any = true;
+    if (t.text.trim()) this.text.push(t.text.trim());
+    this.ms += t.ms ?? 0;
+  }
+  get value(): AgentResult['thought'] {
+    return this.any ? { text: this.text.join('\n\n'), ...(this.ms ? { ms: this.ms } : {}) } : undefined;
   }
 }
 
@@ -144,11 +138,18 @@ export function jsonProtocol(tools: (ToolName | ToolSpec)[], answer: 'json' | 't
   ].join('\n');
 }
 
-/** A JSON-way reply: a lookup or the answer. Plain text counts as the answer. */
+/**
+ * A JSON-way reply: a lookup or the answer. Plain text counts as the answer. A lookup written the way tool calls look
+ * elsewhere ({"name": .., "arguments": ..}, {"function": {..}}: small models do that in their text) is a lookup too.
+ */
 export function readAction(text: string): { tool?: string; args?: Record<string, unknown>; done?: unknown } {
   const j = extractJson(text) as Record<string, unknown> | undefined;
   if (j && typeof j === 'object' && !Array.isArray(j)) {
     if (typeof j.tool === 'string') return { tool: j.tool, args: (j.args && typeof j.args === 'object' ? j.args : {}) as Record<string, unknown> };
+    const fn = (j.function && typeof j.function === 'object' ? j.function : j) as Record<string, unknown>;
+    if (typeof fn.name === 'string' && ('arguments' in fn || 'parameters' in fn) && !('done' in j)) {
+      return { tool: fn.name, args: parseArgs(fn.arguments ?? fn.parameters) };
+    }
     if ('done' in j) return { done: j.done };
     if ('answer' in j) return { done: j.answer };
     return { done: j };
@@ -156,7 +157,7 @@ export function readAction(text: string): { tool?: string; args?: Record<string,
   return { done: text.trim() };
 }
 
-function finish(task: AgentTask, raw: unknown, calls: AgentCall[], steps: number, mode: ToolMode, t0: number): AgentResult {
+function finish(task: AgentTask, raw: unknown, calls: AgentCall[], steps: number, mode: ToolMode, t0: number, thought?: AgentResult['thought']): AgentResult {
   let text = typeof raw === 'string' ? raw.trim() : JSON.stringify(raw);
   let json: unknown;
   if (task.answer === 'json') {
@@ -170,7 +171,7 @@ function finish(task: AgentTask, raw: unknown, calls: AgentCall[], steps: number
     if (a.tool) text = '';
     else if (a.done !== undefined) text = typeof a.done === 'string' ? a.done : JSON.stringify(a.done);
   }
-  return { text, json, calls, steps, mode, ms: Date.now() - t0 };
+  return { text, json, calls, steps, mode, ms: Date.now() - t0, ...(thought ? { thought } : {}) };
 }
 
 /**
@@ -234,10 +235,11 @@ async function runNative(task: AgentTask, t0: number): Promise<AgentResult> {
   const loaded = new Set<string>();
   // a tool result (an email, a page) is in the context: what find_tools lists is the app's own, not one
   let seen = Boolean(task.seenAlready);
+  const thoughts = new Thoughts();
   for (let step = 1; step <= task.maxSteps; step++) {
     const last = step === task.maxSteps || counted(task, calls) >= task.maxCalls || left(task) < 6000;
     if (left(task) < 2500) throw new AgentTimeout('Out of time');
-    const r = await capped(task, (fo) =>
+    const r = await within(task, (fo) =>
       modelStep(
         task.brain,
         {
@@ -249,16 +251,24 @@ async function runNative(task: AgentTask, t0: number): Promise<AgentResult> {
         },
         fo,
       ),
+      task.activity,
     );
+    thoughts.add(r.thought);
     // a model that writes the JSON way while it has tools ("answers badly"): treat it as asked
+    let jsonWay = false;
     if (!r.toolCalls.length && !last) {
       const a = r.text ? readAction(r.text) : undefined;
-      if (a?.tool) r.toolCalls = [{ id: `json_${step}`, name: a.tool, args: a.args ?? {} }];
+      if (a?.tool) {
+        r.toolCalls = [{ id: `json_${step}`, name: a.tool, args: a.args ?? {} }];
+        jsonWay = true;
+      }
     }
     if (!r.toolCalls.length) {
       if (!r.text.trim()) throw new Error('The brain gave an empty answer');
-      return finish(task, r.text, calls, step, 'native', t0);
+      return finish(task, r.text, calls, step, 'native', t0, thoughts.value);
     }
+    // the model's own words with its tool calls, before the tools run (never a lookup written as JSON)
+    if (!jsonWay && r.text.trim()) task.onInterim?.(r.text.trim());
     const toolCalls: ToolCall[] = r.toolCalls.slice(0, 3);
     messages.push({ role: 'assistant', content: r.text, toolCalls });
     const at: StepInfo = { step, seenResults: seen, load: (names) => names.forEach((n) => loaded.add(n)) };
@@ -266,7 +276,7 @@ async function runNative(task: AgentTask, t0: number): Promise<AgentResult> {
     toolCalls.forEach((c, i) => messages.push({ role: 'tool', toolCallId: c.id, name: c.name, content: results[i]! }));
     if (toolCalls.some((c) => !isDiscovery(task, c.name))) seen = true;
     const oks = toolCalls.map((c) => calls.find((x) => x.name === c.name && x.args === c.args)?.ok ?? false);
-    if (task.stopAfter?.(toolCalls.map((c) => c.name), r.text, oks)) return finish(task, r.text, calls, step, 'native', t0);
+    if (task.stopAfter?.(toolCalls.map((c) => c.name), r.text, oks)) return finish(task, r.text, calls, step, 'native', t0, thoughts.value);
   }
   throw new Error('No answer within the step limit');
 }
@@ -277,10 +287,31 @@ async function runJson(task: AgentTask, t0: number): Promise<AgentResult> {
   const messages: { role: 'user' | 'assistant'; content: string }[] = [{ role: 'user', content: task.user }];
   const calls: AgentCall[] = [];
   const load = () => undefined;
+  // the JSON way: the model's reasoning shows as it comes; its words are JSON, so they are not shown as a reply
+  let reasoning = '';
+  let reasonedAt: number | undefined;
+  let reasonMs = 0;
+  const activity: OnActivity | undefined = task.activity
+    ? (a: ModelActivity) => {
+        if (a.kind !== 'reasoning') {
+          if (reasonedAt) reasonMs += Date.now() - reasonedAt;
+          reasonedAt = undefined;
+          return;
+        }
+        reasoning += a.text;
+        reasonedAt ??= Date.now();
+        task.activity!(a);
+      }
+    : undefined;
+  const thought = (): AgentResult['thought'] => {
+    if (reasonedAt) reasonMs += Date.now() - reasonedAt;
+    reasonedAt = undefined;
+    return reasoning.trim() ? { text: reasoning.trim(), ...(reasonMs ? { ms: reasonMs } : {}) } : undefined;
+  };
   for (let step = 1; step <= task.maxSteps; step++) {
     const last = step === task.maxSteps || counted(task, calls) >= task.maxCalls || left(task) < 6000;
     if (left(task) < 2500) throw new AgentTimeout('Out of time');
-    const text = await capped(task, (fo) =>
+    const text = await within(task, (fo) =>
       generate(
         task.brain,
         {
@@ -291,16 +322,18 @@ async function runJson(task: AgentTask, t0: number): Promise<AgentResult> {
         },
         fo,
       ),
+      activity,
     );
     const a = readAction(text);
     if (a.tool && !last) {
+      task.activity?.({ kind: 'tool', name: a.tool });
       const result = await lookup(task, { name: a.tool, args: a.args ?? {} }, calls, { step, seenResults: Boolean(task.seenAlready) || counted(task, calls) > 0, load });
-      if (task.stopAfter?.([a.tool], '', [calls.at(-1)?.name === a.tool && calls.at(-1)!.ok])) return finish(task, '', calls, step, 'json', t0);
+      if (task.stopAfter?.([a.tool], '', [calls.at(-1)?.name === a.tool && calls.at(-1)!.ok])) return finish(task, '', calls, step, 'json', t0, thought());
       messages.push({ role: 'assistant', content: JSON.stringify({ tool: a.tool, args: a.args ?? {} }) });
       messages.push({ role: 'user', content: `RESULT of ${a.tool}: ${result}\n\nNext: another lookup, or {"done": ...}.` });
       continue;
     }
-    return finish(task, a.done ?? text, calls, step, 'json', t0);
+    return finish(task, a.done ?? text, calls, step, 'json', t0, thought());
   }
   throw new Error('No answer within the step limit');
 }

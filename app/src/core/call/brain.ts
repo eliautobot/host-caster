@@ -34,10 +34,10 @@ import { listBrief, listSheet, LIST_RULE } from '../tracker/brief';
 import { speakable } from '../tracker/safety';
 import { loadBrains, loadLineup } from '../radio/prepare';
 import { warmUp } from '../ai/warm';
-import { COLD_START_MS, mayBeCold, wakingText } from '../ai/warmth';
-import { thinksFirst } from '../ai/thinking';
+import { modelLoaded } from '../ai/loaded';
+import type { OnActivity } from '../ai/stream';
 import type { Brain, ContextPacket, Host, Station, TrackSummary } from '../types';
-import { HOLD_LINES, THINK_HOLD_LINES, limitLine, limitWarningLine, LOST_LINE, noBrainLine, NO_BRAIN_REPLY, pickupLine, signOffLine, stillThereLine, WAKING_LINE, WAKING_NOTICE, wrapUpLine } from './phrases';
+import { AI_DOWN_LINE, limitLine, limitWarningLine, noBrainLine, NO_BRAIN_REPLY, pickupLine, signOffLine, stillThereLine, wrapUpLine } from './phrases';
 import type { CallBrain, CallLine, HostLine, TurnReply } from './session';
 
 export type CallMode = 'voice' | 'text';
@@ -62,17 +62,11 @@ export interface HostsBrain extends CallBrain {
   warm(): void;
 }
 
-/** a word of acknowledgement before code's read-back (voiced ahead at pickup) */
-const ACKS = ['Sure.', 'You got it.', 'Okay.', 'Sure thing.'];
 
 const VOICE_TOKENS = 260;
 const TEXT_TOKENS = 380;
-/** answer within this, tools included (a phone call cannot wait long; a hold line covers a slow tool) */
-const VOICE_DEADLINE_MS = 20_000;
-const TEXT_DEADLINE_MS = 25_000;
-/** a brain that thinks before it answers gets this long (its thoughts take their time; the screen shows it thinking) */
-export const THINKING_VOICE_DEADLINE_MS = 60_000;
-export const THINKING_TEXT_DEADLINE_MS = 90_000;
+// no time limit on an answer: the model thinks as long as it needs (a slow home machine may take minutes); a cloud
+// provider that stalls ends (core/ai/stream.ts); the listener can talk over it, stop it or hang up
 const CONTEXT_WAIT_MS = 1500;
 const CONTEXT_TTL_MS = 5 * 60_000;
 
@@ -211,9 +205,6 @@ export async function wakeHostsBrain(station: Station): Promise<void> {
   if (brain) void warmUp(brain);
 }
 
-/** A model call that ran out of time (the turn's deadline, the provider's time limit). */
-const timedOut = (err: unknown) => err instanceof Error && (err.name === 'AgentTimeout' || err.name === 'TimeoutError' || /took too long|out of time|timed out/i.test(err.message));
-
 /** Builds the hosts' side of a call (voice) or chat (text) for the station. */
 export async function hostsBrain(station: Station, mode: CallMode, hooks: CallHooks = {}): Promise<HostsBrain> {
   const hosts = await loadLineup(station);
@@ -330,7 +321,12 @@ export async function hostsBrain(station: Station, mode: CallMode, hooks: CallHo
     return m?.answer ?? NO_BRAIN_REPLY;
   }
 
-  async function aiReply(said: string, history: CallLine[], d: Done, opts: { signal: AbortSignal; onLookup: () => void; cold: boolean; thinks: boolean }): Promise<{ text: string; effects: Effect[] }> {
+  async function aiReply(
+    said: string,
+    history: CallLine[],
+    d: Done,
+    opts: { signal: AbortSignal; onLookup: () => void; activity?: OnActivity; onInterim?: (text: string) => void },
+  ): Promise<{ text: string; effects: Effect[]; thought?: { text: string; ms?: number } }> {
     const settings = await getSettings();
     const ctx = await context();
     const now = Date.now();
@@ -361,15 +357,11 @@ export async function hostsBrain(station: Station, mode: CallMode, hooks: CallHo
       .join('\n\n');
     const system = callSystem(mode, station, lead, listener, coHost);
     const toolCtx = await toolContext(settings, { news: ctx?.packet.news ?? [] }, lead, 'call-in');
-    // a local model that may be loading gets up to COLD_START_MS for its first answer, a model that thinks first the
-    // time for its thoughts (a hold line covers a call)
-    const usual = opts.thinks ? (mode === 'voice' ? THINKING_VOICE_DEADLINE_MS : THINKING_TEXT_DEADLINE_MS) : mode === 'voice' ? VOICE_DEADLINE_MS : TEXT_DEADLINE_MS;
-    const deadline = now + (opts.cold ? Math.max(COLD_START_MS, usual) : usual);
     const maxTokens = mode === 'voice' ? VOICE_TOKENS : TEXT_TOKENS;
     // an AI app's brain (connector) answers in words only; every other brain gets the hosts' tools
     if (answerBrain!.kind === 'connector') {
-      const res = await runAgent({ brain: answerBrain!, system, user, tools: [], ctx: toolCtx, maxSteps: 1, maxCalls: 0, deadline, signal: opts.signal, answer: 'text', maxTokens });
-      return { text: res.text, effects: [] };
+      const res = await runAgent({ brain: answerBrain!, system, user, tools: [], ctx: toolCtx, maxSteps: 1, maxCalls: 0, signal: opts.signal, answer: 'text', maxTokens, ...(opts.activity ? { activity: opts.activity } : {}) });
+      return { text: res.text, effects: [], ...(res.thought ? { thought: res.thought } : {}) };
     }
     const heard = [...history.filter((l) => l.who === 'you').slice(-8).map((l) => l.text), said].join('\n');
     const res = await agentTurn({
@@ -384,14 +376,15 @@ export async function hostsBrain(station: Station, mode: CallMode, hooks: CallHo
       music: d.focus ? undefined : hooks.music,
       maxSteps: 4,
       maxCalls: 5,
-      deadline,
       maxTokens,
       signal: opts.signal,
       onLookup: () => opts.onLookup(),
+      ...(opts.activity ? { activity: opts.activity } : {}),
+      ...(opts.onInterim ? { onInterim: opts.onInterim } : {}),
       keep,
       last,
     });
-    return { text: res.text, effects: res.effects };
+    return { text: res.text, effects: res.effects, ...(res.thought ? { thought: res.thought } : {}) };
   }
 
   return {
@@ -403,8 +396,6 @@ export async function hostsBrain(station: Station, mode: CallMode, hooks: CallHo
       if (answerBrain) void warmUp(answerBrain);
     },
     greeting: () => [line(answerBrain ? pickupLine(listenerName, station.name) : noBrainLine(listenerName))],
-    acks: () => (answerBrain ? ACKS.map((a) => line(a)) : []),
-    holdLine: (why) => line(pickOne(why === 'thinking' ? THINK_HOLD_LINES : HOLD_LINES)),
     stillThere: () => line(stillThereLine(listenerName)),
     wrapUp: () => line(wrapUpLine(listenerName)),
     signOff: () => line(signOffLine(listenerName)),
@@ -416,34 +407,31 @@ export async function hostsBrain(station: Station, mode: CallMode, hooks: CallHo
       let lines: HostLine[];
       let notice: string | undefined;
       let effects: Effect[] = [];
+      let thought: { text: string; ms?: number } | undefined;
       if (!answerBrain) {
         lines = [line(await scriptedReply(said, d))];
       } else if (d.action?.kind === 'asked') {
-        // a read-back that waits for a yes: a word of acknowledgement, then code's exact question (no model step)
-        lines = [line(pickOne(ACKS))];
+        // a read-back that waits for a yes: code's exact question, nothing before it (no model step)
+        lines = [];
       } else {
-        // its model may be loading (local, has not answered lately): the turn waits longer and says so meanwhile
-        const cold = mayBeCold(answerBrain);
-        if (cold) {
-          void warmUp(answerBrain);
-          opts.onWaking?.(wakingText(answerBrain));
-        }
-        // a brain that thinks before it answers: shown thinking from now until its reply arrives, with time for it
-        const thinks = await thinksFirst(answerBrain).catch(() => false);
-        if (thinks) opts.onThinking?.(Date.now());
+        // its server says the model is not loaded: that is shown until the model's first words (a real load, not a guess)
+        void modelLoaded(answerBrain, { signal: opts.signal }).then((loaded) => {
+          if (loaded === false && !opts.signal.aborted) {
+            void warmUp(answerBrain);
+            opts.onLoading?.(`Loading ${answerBrain.model ?? answerBrain.name}…`);
+          }
+        });
         try {
-          const r = await aiReply(said, history, d, { ...opts, cold, thinks });
+          const r = await aiReply(said, history, d, opts);
           effects = r.effects;
+          thought = r.thought;
           lines = replyLines(r.text, lead, hosts);
           if (!lines.length && !effects.length) throw new Error('The brain gave an empty answer');
-          // the tools ended the turn with code's read-back: a word of acknowledgement before it
-          if (!lines.length && effects.some((e) => e.kind === 'asked')) lines = [line(pickOne(ACKS))];
         } catch (err) {
           if (opts.signal.aborted) throw err;
-          // still loading at the end of the turn's time: the warm-up keeps going (it has no deadline of this turn)
-          const loading = cold && timedOut(err);
-          notice = loading ? WAKING_NOTICE : `Your hosts' AI did not answer (${err instanceof Error ? err.message : String(err)}).`;
-          const s = d.scripted.length ? d.scripted.join(' ') : d.exact ? '' : loading ? WAKING_LINE : LOST_LINE;
+          // what really happened, in its own words; code's own exact words (a song request it handled) still stand
+          notice = `Your hosts' AI did not answer (${err instanceof Error ? err.message : String(err)}).`;
+          const s = d.scripted.length ? d.scripted.join(' ') : d.exact || mode !== 'voice' ? '' : AI_DOWN_LINE;
           lines = s ? [line(s)] : [];
         }
       }
@@ -460,6 +448,7 @@ export async function hostsBrain(station: Station, mode: CallMode, hooks: CallHo
         lines,
         ...(action?.kind === 'asked' && action.action ? { actionId: action.action.id } : {}),
         ...(notice ? { notice } : {}),
+        ...(thought ? { thought } : {}),
         ...(remembered ? { remembered } : {}),
         ...(d.focus?.did === 'offered' ? { offer: { id: d.focus.offerId, what: d.focus.pick.kind === 'album' ? `the album ${d.focus.pick.name}` : d.focus.pick.name } } : {}),
       };

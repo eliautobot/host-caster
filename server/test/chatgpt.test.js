@@ -398,3 +398,49 @@ test('inference: when the app hangs up, the server stops the ChatGPT request and
   // the plan is not marked as failing for a request the app gave up on
   assert.equal((await a.call('GET', '/api/chatgpt/status')).json().status, 'connected');
 });
+
+test('inference, stream mode: the reasoning summary and the reply as they come, then done; JSON mode asks for no summary', async (t) => {
+  const { a, fake } = await setup(t);
+  await connectByPaste(a);
+  const lines = (res) => res.body.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const res = await chat(a, { stream: true });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.headers['content-type'], 'application/x-ndjson; charset=utf-8');
+  const got = lines(res);
+  assert.deepEqual(
+    got.filter((l) => l.t !== 'done').map((l) => [l.t, l.d]),
+    [
+      ['reasoning', 'Checking '],
+      ['reasoning', 'the mic.'],
+      ['reasoning', '\n\nThen answer.'],
+      ['text', 'Hello from your ChatGPT'],
+      ['text', ' plan, the mic is live.'],
+    ],
+  );
+  const done = got.at(-1);
+  assert.equal(done.t, 'done');
+  assert.equal(done.text, 'Hello from your ChatGPT plan, the mic is live.');
+  assert.equal(done.reasoningTokens, 6);
+  assert.equal(typeof done.thoughtMs, 'number');
+  assert.deepEqual(JSON.parse(responsesCalls(fake).at(-1).body).reasoning, { effort: 'low', summary: 'auto' });
+  // the whole-answer way (the radio, the desktop helper) is as before
+  assert.equal((await chat(a)).json().text, 'Hello from your ChatGPT plan, the mic is live.');
+  assert.deepEqual(JSON.parse(responsesCalls(fake).at(-1).body).reasoning, { effort: 'low' });
+  // a model that takes no summary: asked again without it, keeping its effort
+  fake.state.rejectSummary = true;
+  const plain = lines(await chat(a, { stream: true }));
+  assert.equal(plain.at(-1).text, 'Hello from your ChatGPT plan, the mic is live.');
+  assert.deepEqual(JSON.parse(responsesCalls(fake).at(-1).body).reasoning, { effort: 'low' });
+  assert.equal(plain.filter((l) => l.t === 'reasoning').length, 0);
+  fake.state.rejectSummary = false;
+  // a lookup: one tool line as the call starts, the call in done
+  const tools = [{ name: 'email_search', description: 'Search mail', parameters: { type: 'object', properties: { query: { type: 'string' } } } }];
+  const look = lines(await chat(a, { tools, stream: true }));
+  assert.deepEqual(look.filter((l) => l.t === 'tool'), [{ t: 'tool', name: 'email_search' }]);
+  assert.deepEqual(look.at(-1).toolCalls, [{ id: 'call_1', name: 'email_search', args: { query: 'q4' } }]);
+  // not connected: a JSON error before any line
+  await a.call('POST', '/api/chatgpt/disconnect', {});
+  const off = await chat(a, { stream: true });
+  assert.equal(off.statusCode, 409);
+  assert.equal(off.json().error.code, 'chatgpt_not_connected');
+});

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { startFakeChatGPT } from '../../server/test/fake-chatgpt.js';
+import { proxyRequest } from '../main/helper/proxy.js';
 import { startHelper } from '../main/helper/server.js';
 
 const ORIGIN = 'app://host-caster';
@@ -201,12 +202,31 @@ describe('desktop local helper', () => {
   describe('device proxy', () => {
     let upstream;
     let seen;
+    /** /stream: SSE pieces 150 ms apart (gapsMs); /hang: one piece, then nothing until the app leaves (hangClosed) */
+    const live = { hangClosed: 0, pieces: 4, gapMs: 150 };
     before(async () => {
       upstream = createServer((req, res) => {
         const chunks = [];
         req.on('data', (c) => chunks.push(c));
-        req.on('end', () => {
+        req.on('end', async () => {
           seen = { method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') };
+          if (req.url === '/stream') {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            for (let i = 0; i < live.pieces; i++) {
+              res.write(`data: {"n":${i}}\n\n`);
+              await new Promise((r) => setTimeout(r, live.gapMs));
+            }
+            res.write('data: [DONE]\n\n');
+            return res.end();
+          }
+          if (req.url === '/hang') {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.write('data: {"n":0}\n\n');
+            res.once('close', () => {
+              if (!res.writableFinished) live.hangClosed++;
+            });
+            return undefined;
+          }
           if (req.url === '/audio') {
             res.writeHead(200, { 'content-type': 'audio/mpeg' });
             return res.end(Buffer.from([0xff, 0xfb, 0x00, 0x01, 0x80, 0x7f]));
@@ -244,6 +264,47 @@ describe('desktop local helper', () => {
       const missing = await call(target('/missing'));
       assert.equal(missing.status, 404);
       assert.equal(missing.headers.get('x-hc-proxy-error'), null);
+    });
+
+    test('a streamed answer passes through piece by piece, with no total time limit', async () => {
+      const t0 = Date.now();
+      const res = await call(target('/stream'), { method: 'POST', body: '{"stream":true}' });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('content-type'), 'text/event-stream');
+      const reader = res.body.getReader();
+      const first = new TextDecoder().decode((await reader.read()).value);
+      assert.match(first, /^data: \{"n":0\}/);
+      assert.ok(Date.now() - t0 < live.gapMs * live.pieces, 'the first piece came before the answer was complete');
+      let rest = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        rest += new TextDecoder().decode(value);
+      }
+      assert.match(rest, /"n":3\}[\s\S]*\[DONE\]/);
+
+      // no timer ends a body still streaming, whatever a caller passes (the old 180 s total cut long answers off)
+      const direct = createServer((req, res) => {
+        proxyRequest(req, res, `http://127.0.0.1:${upstream.address().port}/stream`, { cors: {}, readBody: async () => Buffer.from('{}'), timeoutMs: 50 }).catch(() => res.destroy());
+      });
+      await new Promise((r) => direct.listen(0, '127.0.0.1', r));
+      try {
+        const whole = await (await fetch(`http://127.0.0.1:${direct.address().port}/`, { method: 'POST', body: '{}' })).text();
+        assert.match(whole, /"n":3\}[\s\S]*\[DONE\]/);
+      } finally {
+        await new Promise((r) => direct.close(r));
+      }
+    });
+
+    test('the app closing its side stops the provider call', async () => {
+      const ctl = new AbortController();
+      const res = await call(target('/hang'), { method: 'POST', body: '{}', signal: ctl.signal });
+      const reader = res.body.getReader();
+      assert.match(new TextDecoder().decode((await reader.read()).value), /"n":0/);
+      ctl.abort();
+      await reader.cancel().catch(() => undefined);
+      for (let i = 0; i < 40 && live.hangClosed < 1; i++) await new Promise((r) => setTimeout(r, 25));
+      assert.equal(live.hangClosed, 1);
     });
 
     test('unreachable hosts and other schemes are the proxy own errors', async () => {

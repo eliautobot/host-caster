@@ -9,7 +9,6 @@ import { FALLBACK_BRAIN } from './brains';
 import { generate, listModels, NoModelError, testBrain } from './generate';
 import { extractJson } from './json';
 import { stripThinking } from './openai';
-import { resetThinkingMemory } from './thinking';
 
 const brain = (patch: Partial<Brain> = {}): Brain => ({
   id: 'b1', name: 'Ollama', kind: 'openai', preset: 'ollama', baseUrl: 'http://lan:11434/v1', model: 'gemma3', transport: 'device', createdAt: 0, updatedAt: 0, ...patch,
@@ -17,9 +16,8 @@ const brain = (patch: Partial<Brain> = {}): Brain => ({
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-afterEach(async () => {
+afterEach(() => {
   vi.unstubAllGlobals();
-  await resetThinkingMemory();
 });
 
 describe('json + text helpers', () => {
@@ -46,39 +44,36 @@ describe('generate', () => {
     const out = await generate(cloud, { system: 'S', messages: [{ role: 'user', content: 'U' }], json: true, maxTokens: 100 });
     expect(out).toBe('{"lines":[]}');
     expect(calls).toHaveLength(2);
-    expect(calls[0]).toMatchObject({ model: 'gemma3', max_tokens: 100, messages: [{ role: 'system', content: 'S' }, { role: 'user', content: 'U' }] });
+    expect(calls[0]).toMatchObject({ model: 'gemma3', stream: true, messages: [{ role: 'system', content: 'S' }, { role: 'user', content: 'U' }] });
+    // no token limit: a model thinks as long as it needs (the JSON answer is held by its prompt)
+    expect(calls[0]!.max_tokens).toBeUndefined();
     // local servers never get JSON mode (Ollama loops on it with small models)
     await generate(brain(), { system: 'S', messages: [], json: true, maxTokens: 10 });
     expect(calls[2]!.response_format).toBeUndefined();
   });
 
-  it('never switches thinking off: a local model gets room for its thoughts on top of the reply length', async () => {
+  it('never switches thinking off and never caps it: no reasoning switch, no token limit, the reply is the words only', async () => {
     const calls: Record<string, unknown>[] = [];
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
       calls.push(JSON.parse(String(init.body)) as Record<string, unknown>);
-      return json({ choices: [{ message: { content: 'Hello night owls.', reasoning: 'Let me think...' }, finish_reason: 'stop' }] });
+      return json({ choices: [{ message: { content: '<think>Night shift crowd.</think>Hello night owls.', reasoning: 'Let me think...' }, finish_reason: 'stop' }] });
     }));
     expect(await generate(brain(), { system: 'S', messages: [], maxTokens: 100 })).toBe('Hello night owls.');
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.reasoning_effort).toBeUndefined();
-    expect(calls[0]!.reasoning).toBeUndefined();
-    // the reply keeps its length; the thinking gets the allowance on top
-    expect(calls[0]!.max_tokens).toBe(100 + 2048);
+    for (const k of ['reasoning_effort', 'reasoning', 'max_tokens', 'max_completion_tokens']) expect(calls[0]![k]).toBeUndefined();
   });
 
-  it('retries an empty answer cut at the budget with room, even when the thoughts are hidden (OpenRouter)', async () => {
+  it('a model that thought and gave no words says so plainly; the warm-up ping keeps its tiny budget', async () => {
     const calls: Record<string, unknown>[] = [];
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
-      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-      calls.push(body);
-      if (calls.length === 1) return json({ choices: [{ message: { content: '' }, finish_reason: 'length' }] });
-      return json({ choices: [{ message: { content: 'Back with you.' }, finish_reason: 'stop' }] });
+      calls.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return json({ choices: [{ message: { content: '', reasoning: 'Hmm...' }, finish_reason: 'length' }] });
     }));
     const or = brain({ preset: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'meta-llama/llama-4-maverick' });
-    expect(await generate(or, { system: 'S', messages: [], maxTokens: 100 })).toBe('Back with you.');
-    expect(calls[0]!.reasoning).toBeUndefined();
-    expect(calls[0]!.max_tokens).toBe(100);
-    expect(calls[1]!.max_tokens).toBe(100 + 2048);
+    await expect(generate(or, { system: 'S', messages: [], maxTokens: 100 }, { noFallback: true })).rejects.toThrow(/spent its answer thinking/);
+    expect(calls).toHaveLength(1);
+    await generate(or, { system: 'S', messages: [], maxTokens: 8, ping: true }, { noFallback: true }).catch(() => undefined);
+    expect(calls[1]!.max_tokens).toBe(8);
   });
 
   it('uses max_completion_tokens for OpenAI and the Messages API for Claude', async () => {
@@ -88,7 +83,9 @@ describe('generate', () => {
       return url.includes('anthropic') ? json({ content: [{ type: 'text', text: 'Hi from Claude' }] }) : json({ choices: [{ message: { content: 'Hi' } }] });
     }));
     await generate(brain({ preset: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'k' }), { system: 's', messages: [], maxTokens: 50 });
-    expect(seen[0]!.body.max_completion_tokens).toBe(50);
+    // no limit on a reasoning model's thinking; OpenAI reports the reasoning it hides in the usage
+    expect(seen[0]!.body.max_completion_tokens).toBeUndefined();
+    expect(seen[0]!.body.stream_options).toEqual({ include_usage: true });
     expect(seen[0]!.headers.Authorization).toBe('Bearer k');
     const text = await generate(brain({ kind: 'anthropic', preset: 'anthropic', baseUrl: 'https://api.anthropic.com', apiKey: 'a', model: 'claude-haiku-4-5' }), { system: 's', messages: [{ role: 'user', content: 'u' }], maxTokens: 50 });
     expect(text).toBe('Hi from Claude');

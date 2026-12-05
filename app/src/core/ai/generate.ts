@@ -10,6 +10,7 @@ import { backupFailed, fallbackIdFor, keepFirstReason, markFellBack } from './fa
 import { getBrain } from '../db/brains';
 import { mergeSignal, ProviderError, type FetchOpts } from './http';
 import { openaiChat, openaiModels } from './openai';
+import type { OnActivity } from './stream';
 import { placePlanHere, planChatThroughDevice, planRouteHere, routed, routesItself } from './route';
 import { brainUsable } from './usable';
 import { noteAnswered } from './warmth';
@@ -21,8 +22,10 @@ export class NoModelError extends Error {
 
 export interface GenerateOptions {
   signal?: AbortSignal;
-  /** default 45 s (local models can take a while to load) */
+  /** default 45 s (a background task); 0: no limit of its own (a conversation: the caller's signal ends it) */
   timeoutMs?: number;
+  /** what the model does as it does it (core/ai/stream.ts) */
+  activity?: OnActivity;
   /** ChatGPT plan: try even while paused after a usage-limit answer (Test) */
   force?: boolean;
   /** this brain only, never its backup (a warm-up must not spend money on a cloud backup) */
@@ -98,13 +101,13 @@ export async function fallbackBrain(brain: Brain, err: unknown): Promise<Brain |
 async function generateWith(brain: Brain, req: GenerateRequest, opts: GenerateOptions): Promise<string> {
   if (isFallback(brain)) throw new NoModelError('No AI brain: the scripted fallback writes these lines');
   if (brain.kind === 'connector') throw new NoModelError(`${brain.name} sends notes; it does not write breaks`);
-  const fo: FetchOpts = { signal: opts.signal, timeoutMs: opts.timeoutMs ?? 45_000 };
+  const fo: FetchOpts = { signal: opts.signal, timeoutMs: opts.timeoutMs === 0 ? undefined : (opts.timeoutMs ?? 45_000), activity: opts.activity };
   if (viaHelper(brain)) {
     const res = await helperRequest<{ text: string }>(
       'POST',
       '/api/ai/chat',
       { brain: { kind: brain.kind, model: brain.model }, system: req.system, messages: req.messages, json: req.json, ...(opts.force ? { force: true } : {}) },
-      { timeoutMs: 100_000, signal: mergeSignal(fo) },
+      { timeoutMs: 0, signal: mergeSignal(fo) },
     );
     void placePlanHere(brain.id);
     return res.text;

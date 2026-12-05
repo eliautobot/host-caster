@@ -20,6 +20,38 @@ async function readBody(req) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * An OpenAI-style chat completion stream. steps: deltas ({ content } / { reasoning_content } / { reasoning } /
+ * { tool_calls }), a number (wait that many ms), ':' (a keep-alive comment), { raw } (an SSE payload as is) or
+ * 'destroy' (the connection breaks). Then the finish chunk, the usage chunk (when given) and [DONE].
+ */
+async function streamChat(res, model, steps, { usage, finish = 'stop', gapMs = 2, onClose } = {}) {
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
+  if (onClose) {
+    res.once('close', () => {
+      if (!res.writableFinished) onClose();
+    });
+  }
+  const id = 'chatcmpl-fake';
+  const send = (obj) => res.write(`data: ${typeof obj === 'string' ? obj : JSON.stringify(obj)}\n\n`);
+  for (const s of steps) {
+    if (res.destroyed) return;
+    if (typeof s === 'number') await sleep(s);
+    else if (s === ':') res.write(': keep-alive\n\n');
+    else if (s === 'destroy') return res.destroy();
+    else if (s.raw) send(s.raw);
+    else send({ id, object: 'chat.completion.chunk', model, choices: [{ index: 0, delta: s, finish_reason: null }] });
+    await sleep(gapMs);
+  }
+  if (res.destroyed) return;
+  send({ id, object: 'chat.completion.chunk', model, choices: [{ index: 0, delta: {}, finish_reason: finish }] });
+  if (usage) send({ id, object: 'chat.completion.chunk', model, choices: [], usage });
+  send('[DONE]');
+  res.end();
+}
+
 /**
  * YouTube playlist 'PLBIG': 280 entries = 264 videos (2 of them with embedding off: 'blocked'), 7 private, 6 deleted and
  * 3 gone (listed, but videos.list does not return them). Video ids are 11 characters like real ones.
@@ -269,6 +301,68 @@ export async function startFakeProviders(t) {
       if (b.model === 'new-model' && b.max_tokens !== undefined) {
         return json(res, 400, { error: { message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead." } });
       }
+      // streamed answers (stream: true): reasoning, <think> tags split across pieces, tools in pieces, silence, breaks
+      if (b.stream === true) {
+        const closed = () => {
+          state.chatClosed = (state.chatClosed ?? 0) + 1;
+        };
+        const last = b.messages[b.messages.length - 1];
+        switch (b.model) {
+          case 'streamer':
+            return streamChat(res, b.model, [{ role: 'assistant', reasoning_content: 'Let me think. ' }, { reasoning_content: 'They said hi.' }, { content: 'Hello' }, { content: ' there!' }], {
+              usage: { prompt_tokens: 10, completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 12 } },
+            });
+          case 'or-reasoner':
+            return streamChat(res, b.model, [{ reasoning: 'Hmm, ' }, 30, { reasoning: 'a greeting.' }, 30, { content: 'Yes.' }]);
+          case 'thinktags':
+            return streamChat(res, b.model, [{ content: '<thi' }, { content: 'nk>pondering' }, { content: ' more</th' }, { content: 'ink>\n\nHello' }, { content: ' world' }]);
+          case 'latethink':
+            return streamChat(res, b.model, [{ content: 'I should greet ' }, { content: 'them.</th' }, { content: 'ink>Hi!' }]);
+          case 'hidden':
+            // OpenAI: reasoning it does not show, counted in the usage when asked for it
+            return streamChat(res, b.model, [120, { content: 'Done thinking.' }], b.stream_options?.include_usage ? { usage: { prompt_tokens: 5, completion_tokens: 310, completion_tokens_details: { reasoning_tokens: 300 } } } : {});
+          case 'quiet':
+            return streamChat(res, b.model, [state.quietMs ?? 300, { content: 'Late but here.' }], { onClose: closed });
+          case 'silent':
+            return streamChat(res, b.model, [state.silentMs ?? 3000, { content: 'Too late.' }], { onClose: closed });
+          case 'comments':
+            return streamChat(res, b.model, [...Array.from({ length: 8 }, () => [':', 50]).flat(), { content: 'Kept alive.' }]);
+          case 'slowstream':
+            return streamChat(res, b.model, [{ content: 'First words' }, state.chatDelayMs ?? 5000, { content: ' and the rest.' }], { onClose: closed });
+          case 'midfail':
+            return streamChat(res, b.model, [{ content: 'Part' }, { raw: { error: { message: 'Provider overloaded', code: 502 } } }]);
+          case 'cut':
+            return streamChat(res, b.model, [{ content: 'Part' }, 'destroy']);
+          case 'jsononly':
+            return json(res, 200, { model: b.model, choices: [{ message: { role: 'assistant', content: '<think>quietly</think>Whole answer.' }, finish_reason: 'stop' }] });
+          case 'nostream':
+            return json(res, 400, { error: { message: 'stream is not supported for this model' } });
+          case 'tooler':
+            if (b.tools && last.role !== 'tool') {
+              const name = b.tools[0].function.name;
+              return streamChat(
+                res,
+                b.model,
+                [
+                  { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name, arguments: '' } }] },
+                  { tool_calls: [{ index: 0, function: { arguments: '{"que' } }] },
+                  { tool_calls: [{ index: 0, function: { arguments: 'ry":"budget"}' } }] },
+                ],
+                { finish: 'tool_calls' },
+              );
+            }
+            break;
+          default:
+            break;
+        }
+        // the special models below answer the usual way (like a server that ignores stream); the rest stream it
+        if (!['thinker', 'slow', 'deep-thinker', 'mystery-7b', 'gpt-5-mini', 'notools', 'loopy', 'new-model'].includes(b.model)) {
+          const sys = b.messages[0];
+          const text = b.tools && last.role === 'tool' ? `found:${last.tool_call_id}:${last.content.slice(0, 20)}` : b.response_format ? '{"lines":[]}' : `ok:${sys.role}:${b.messages.length}`;
+          return streamChat(res, b.model, [{ role: 'assistant', content: text.slice(0, 3) }, { content: text.slice(3) }]);
+        }
+      }
+      if (b.model === 'nostream') return json(res, 200, { model: b.model, choices: [{ message: { role: 'assistant', content: 'Not streamed.' }, finish_reason: 'stop' }] });
       // a small local model that loops in JSON mode, and one that thinks out loud first
       if (b.model === 'loopy' && b.response_format) return json(res, 500, { error: { message: 'prediction aborted, token repeat limit reached' } });
       if (b.model === 'thinker') return json(res, 200, { model: b.model, choices: [{ message: { role: 'assistant', content: '<think>what to say</think>Hello there' } }] });
@@ -281,10 +375,11 @@ export async function startFakeProviders(t) {
         if (res.destroyed) return;
         return json(res, 200, { model: b.model, choices: [{ message: { role: 'assistant', content: 'Finally.' }, finish_reason: 'stop' }] });
       }
-      // a model that thinks whatever it is told (its thoughts hidden, counted against max_tokens): 300 tokens of thinking
+      // a model that thinks whatever it is told (its thoughts hidden, counted against max_tokens): 300 tokens of thinking;
+      // without a max_tokens nothing cuts it short
       if (b.model === 'deep-thinker' || b.model === 'mystery-7b') {
-        const budget = Number(b.max_completion_tokens ?? b.max_tokens);
-        if (budget < 300) return json(res, 200, { model: b.model, choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'length' }], usage: { completion_tokens: budget } });
+        const budget = b.max_completion_tokens ?? b.max_tokens;
+        if (budget !== undefined && Number(budget) < 300) return json(res, 200, { model: b.model, choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'length' }], usage: { completion_tokens: Number(budget) } });
         return json(res, 200, { model: b.model, choices: [{ message: { role: 'assistant', content: 'Thought it through' }, finish_reason: 'stop' }], usage: { completion_tokens: 320, completion_tokens_details: { reasoning_tokens: 300 } } });
       }
       // an OpenAI reasoning model that knows only 'minimal' and up (the app never asks for 'none': thinking stays on)

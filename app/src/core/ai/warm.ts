@@ -1,12 +1,10 @@
 // Waking a local model before it is needed: one tiny request, never its backup (a warm-up must not spend money on a
-// cloud brain), with a long time limit of its own and no caller's signal, so a turn that gives up does not stop the
-// model from loading. One warm-up per brain at a time; a model that answered lately (warmth.ts) is not asked.
+// cloud brain), with no time limit and no caller's signal (a slow machine loads a big model as long as it takes, and a
+// turn that is stopped does not stop the load). One warm-up per brain at a time; a model that answered lately
+// (warmth.ts) is not asked.
 import type { Brain } from '../types';
 import { generate } from './generate';
 import { isWarm, noteAnswered, wakesUp } from './warmth';
-
-/** a warm-up may take this long (a big model from a slow disk) */
-export const WARM_TIMEOUT_MS = 150_000;
 
 const inFlight = new Map<string, Promise<boolean>>();
 
@@ -16,7 +14,7 @@ export function warmUp(brain: Brain): Promise<boolean> {
   const k = `${brain.id}|${brain.model ?? ''}`;
   const running = inFlight.get(k);
   if (running) return running;
-  const p = generate(brain, { system: 'Answer with one word.', messages: [{ role: 'user', content: 'Ready?' }], maxTokens: 8, ping: true }, { timeoutMs: WARM_TIMEOUT_MS, noFallback: true })
+  const p = generate(brain, { system: 'Answer with one word.', messages: [{ role: 'user', content: 'Ready?' }], maxTokens: 8, ping: true }, { timeoutMs: 0, noFallback: true })
     .then(() => {
       noteAnswered(brain);
       return true;

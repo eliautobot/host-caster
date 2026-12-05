@@ -1,7 +1,7 @@
 // The gateway on the device a model runs on: who and what it answers (contract section 3), limits, streaming.
 import { afterEach, describe, expect, it } from 'vitest';
 import { PLAN_CHAT_PATH } from '../ai/place';
-import { GatewayRefusal, GENERATE_IDLE_MS, IDLE_MS, MAX_FETCHES_PER_PEER, ModelGateway, gatewayTarget, planTarget, type GatewayProvider, type GatewaySource, type PlanHelperChat } from './gateway';
+import { GatewayRefusal, IDLE_MS, MAX_FETCHES_PER_PEER, ModelGateway, gatewayTarget, planTarget, type GatewayProvider, type GatewaySource, type PlanHelperChat } from './gateway';
 import type { LinkManager } from './link/links';
 import { fetchThroughDevice } from './modelFetch';
 import { memoryPair } from './link/memory';
@@ -174,13 +174,11 @@ describe('ModelGateway', () => {
     expect(await call(quiet.player)).toMatchObject({ code: 'timeout' });
   });
 
-  it('a chat may wait for a model that loads cold (150 s); a model list keeps its shorter limit (60 s)', async () => {
-    expect(GENERATE_IDLE_MS).toBe(150_000);
+  it('a chat has no time limit (a slow machine loads and reads as long as it takes); a model list keeps its limit (60 s)', async () => {
     expect(IDLE_MS).toBe(60_000);
-    // scaled down: the list limit 60 ms, the generation limit 400 ms, a model that takes 150 ms to say anything
+    // scaled down: the list limit 60 ms, no generation limit, a model that takes 150 ms to say anything
     const slow = setup({
       idleMs: 60,
-      generateIdleMs: 400,
       fetch: (_url, init) =>
         new Promise<Response>((resolve, reject) => {
           const t = setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 150);

@@ -4,6 +4,7 @@ import { db } from '../db/db';
 import { kvGet, kvSet } from '../db/kv';
 import type { AgentMessage, Brain, CalendarEvent, ChatMessage, EmailSummary, InboxItem, ServerTrack, ToolCall, ToolSpec, VoiceProvider } from '../types';
 import { api, ApiError, request } from './client';
+import { SERVER_IDLE_MS, watched, type OnActivity } from '../ai/stream';
 
 export interface AiProxyRequest {
   brainId: string;
@@ -61,11 +62,106 @@ export async function onceMore<T>(fn: () => Promise<T>, signal: AbortSignal | un
 }
 const RETRY_AFTER_MS = 400;
 
+/** A streamed answer from the server, whole (core/ai/stream.ts StreamedChat, the server's side of it). */
+export interface AiStreamed {
+  text: string;
+  model?: string;
+  toolCalls?: ToolCall[];
+  reasoning: string;
+  reasoningTokens?: number;
+  thoughtMs?: number;
+}
+
+/**
+ * Reads the server's streamed answer (application/x-ndjson, server/src/routes/ai.js): one JSON object per line,
+ * {t: reasoning|text|tool|ping|done|error}. An older server answers JSON in one piece: that is read too.
+ */
+export async function readServerStream(res: Response, activity: OnActivity | undefined, touch: () => void, onData: () => void = () => undefined): Promise<AiStreamed> {
+  const type = res.headers.get('content-type') ?? '';
+  if (!/ndjson/i.test(type)) {
+    const j = (await res.json()) as { text?: string; model?: string; toolCalls?: ToolCall[] };
+    return { text: j.text ?? '', model: j.model, toolCalls: j.toolCalls, reasoning: '' };
+  }
+  let reasoning = '';
+  let done: AiStreamed | undefined;
+  const line = (raw: string) => {
+    if (!raw.trim()) return;
+    let m: { t?: string; d?: string; reset?: boolean; name?: string; status?: number; code?: string; message?: string } & Partial<AiStreamed>;
+    try {
+      m = JSON.parse(raw) as typeof m;
+    } catch {
+      return;
+    }
+    if (m.t === 'reasoning' && m.d) {
+      reasoning += m.d;
+      onData();
+      activity?.({ kind: 'reasoning', text: m.d });
+    } else if (m.t === 'text') {
+      onData();
+      activity?.({ kind: 'text', text: m.d ?? '', ...(m.reset ? { reset: true } : {}) });
+    } else if (m.t === 'tool' && m.name) {
+      onData();
+      activity?.({ kind: 'tool', name: m.name });
+    } else if (m.t === 'done') {
+      done = { text: m.text ?? '', model: m.model, toolCalls: m.toolCalls, reasoning, reasoningTokens: m.reasoningTokens, thoughtMs: m.thoughtMs };
+    } else if (m.t === 'error') {
+      throw new ApiError(m.status ?? 502, m.code ?? 'upstream_error', m.message ?? 'The model stopped with an error');
+    }
+  };
+  if (!res.body) {
+    for (const l of (await res.text()).split('\n')) line(l);
+  } else {
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let pending = '';
+    for (;;) {
+      const { done: end, value } = await reader.read();
+      if (end) break;
+      touch();
+      pending += dec.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = pending.indexOf('\n')) >= 0) {
+        line(pending.slice(0, nl));
+        pending = pending.slice(nl + 1);
+      }
+    }
+    line(pending);
+  }
+  if (!done) throw new ApiError(502, 'upstream_error', 'The answer stopped before it was complete');
+  return done;
+}
+
 export const aiProxy = {
+  /** One answer in one piece (the radio's breaks). No limit of its own: the caller's signal ends it. */
   async chat(req: AiProxyRequest, opts: { signal?: AbortSignal; brain?: Brain } = {}) {
     needSession('this brain');
     const brain = await inlineProvider('brain', req.brainId, opts.brain);
-    return onceMore(() => request<{ text: string; model?: string; toolCalls?: ToolCall[] }>('POST', '/api/ai/chat', { ...req, brain }, { timeoutMs: 100_000, signal: opts.signal }), opts.signal);
+    return onceMore(() => request<{ text: string; model?: string; toolCalls?: ToolCall[] }>('POST', '/api/ai/chat', { ...req, brain }, { timeoutMs: 0, signal: opts.signal }), opts.signal);
+  },
+  /**
+   * One answer, streamed: what the model does goes to `activity` as it happens. The server writes a keep-alive line
+   * while the model is silent, so a server that sends nothing for SERVER_IDLE_MS is gone; there is no other limit.
+   */
+  async chatStream(req: AiProxyRequest, opts: { signal?: AbortSignal; brain?: Brain; activity?: OnActivity } = {}): Promise<AiStreamed> {
+    needSession('this brain');
+    const brain = await inlineProvider('brain', req.brainId, opts.brain);
+    let streamed = false;
+    const once = () =>
+      watched(SERVER_IDLE_MS, opts.signal, 'The Host-Caster server', async (signal, touch) => {
+        const res = await request<Response>('POST', '/api/ai/chat', { ...req, brain, stream: true }, { raw: true, timeoutMs: 0, signal, stream: true });
+        touch();
+        return readServerStream(res, opts.activity, touch, () => (streamed = true));
+      });
+    try {
+      return await once();
+    } catch (err) {
+      // a server that could not be reached or a hiccup before anything came: once more, like chat()
+      const again = !streamed && err instanceof ApiError && (err.code === 'offline' || err.status === 502 || err.status === 503 || err.status === 504);
+      if (!again || opts.signal?.aborted) throw err;
+      await new Promise((r) => setTimeout(r, RETRY_AFTER_MS));
+      if (opts.signal?.aborted) throw err;
+      return once();
+    }
   },
   async models(brainId: string, given?: Brain) {
     needSession('this brain');

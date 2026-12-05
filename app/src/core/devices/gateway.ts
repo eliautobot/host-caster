@@ -3,9 +3,9 @@
 // on; a provider in THIS device's own synced records placed on this device (runsOn) with a local address; a path its
 // kind uses, with the method it uses. The URL is built from the provider's own base URL (never from the request) and
 // the key is added here (the request never carries one). At most 4 at once per device (busy), a body up to 25 MB, an
-// answer up to 50 MB. A chat, speech or transcription may wait GENERATE_IDLE_MS for the model's first byte (answers
-// are not streamed, and a model that loads cold takes a while); a model list IDLE_MS; then it ends (timeout). The
-// requesting device has no limit of its own (its caller's applies), and its cancel stops the call here. Not an open
+// answer up to 50 MB, passed on as it streams. A chat, speech or transcription has no time limit here (the model is on
+// this device or its network: a slow machine may take minutes to load it and read the prompt); a model list ends
+// after IDLE_MS without a byte (timeout). The requesting device's cancel stops the call here. Not an open
 // proxy.
 // ChatGPT plan brains (desktop app only, planChat): a FETCH to PLAN_CHAT_PATH for a ChatGPT plan brain of this
 // device's own records placed on this computer goes to the local helper as one chat (system, messages, tools, json)
@@ -21,8 +21,6 @@ export const MAX_FETCHES_PER_PEER = 4;
 export const MAX_ANSWER_BYTES = 50 * 1024 * 1024;
 /** a model list (GET) without a byte from the model this long ends (timeout) */
 export const IDLE_MS = 60_000;
-/** a chat, speech or transcription (POST): the model may load cold first and answers in one piece at the end */
-export const GENERATE_IDLE_MS = 150_000;
 const REFUSE_CLOSE_MS = 200;
 /** the desktop helper's own failure (it could not reach the address), core/native PROXY_ERROR_HEADER */
 const PROXY_ERROR_HEADER = 'x-hc-proxy-error';
@@ -62,7 +60,7 @@ export interface GatewaySource {
   planChat?(chat: PlanHelperChat, signal: AbortSignal): Promise<Response>;
   /** model lists (default IDLE_MS) */
   idleMs?: number;
-  /** chats, speech, transcriptions (default GENERATE_IDLE_MS) */
+  /** chats, speech, transcriptions (default: no limit) */
   generateIdleMs?: number;
   maxAnswer?: number;
 }
@@ -222,12 +220,13 @@ export class ModelGateway {
     const ctl = new AbortController();
     const stop = () => ctl.abort();
     out.signal.addEventListener('abort', stop);
-    // a generation may wait for a model that loads cold; a list answers quickly or not at all
-    const idleMs = request.method === 'POST' ? (this.src.generateIdleMs ?? GENERATE_IDLE_MS) : (this.src.idleMs ?? IDLE_MS);
+    // a generation takes as long as the model needs (no limit); a list answers quickly or not at all
+    const idleMs = request.method === 'POST' ? this.src.generateIdleMs : (this.src.idleMs ?? IDLE_MS);
     let idle: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
     const arm = () => {
       clearTimeout(idle);
+      if (!idleMs) return;
       idle = setTimeout(() => {
         timedOut = true;
         ctl.abort();

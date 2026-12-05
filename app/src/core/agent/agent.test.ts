@@ -120,27 +120,35 @@ describe('agent loop', () => {
     expect(r.text).toBe('Dana asked you to bring the vendor numbers.');
   });
 
-  it('a model step that hangs at the provider is asked once more (a remote brain); a local model is never cut short', async () => {
+  it('a conversation has no time limit: a slow model step is never cut short or asked again; its words and reasoning stream through', async () => {
     const remote = { ...brain, id: 'b-remote', preset: undefined, baseUrl: 'https://api.example.com/v1', model: 'm' } as Brain;
-    const hang = (_req: unknown, opts?: { signal?: AbortSignal }) =>
-      new Promise((_, rej) => opts?.signal?.addEventListener('abort', () => rej(new Error('The provider took too long to answer'))));
-    steps.push(hang, () => ({ text: 'Here you go.', toolCalls: [] }));
-    const t0 = Date.now();
-    const r = await runAgent({ ...task(), brain: remote, tools: ['calendar_event'], stepMs: 150, deadline: Date.now() + 8000, answer: 'text' });
-    expect(r.text).toBe('Here you go.');
-    expect(Date.now() - t0).toBeLessThan(2000);
-    // a local model (a cold load takes its time): the same wait is not cut short
-    steps.length = 0;
-    let waited = 0;
-    steps.push(async () => {
-      const s0 = Date.now();
-      await new Promise((ok) => setTimeout(ok, 400));
-      waited = Date.now() - s0;
-      return { text: 'Slow but fine.', toolCalls: [] };
+    const seen: unknown[] = [];
+    let timeoutMs: number | undefined = -1;
+    steps.push(async (_req, opts) => {
+      timeoutMs = (opts as { timeoutMs?: number } | undefined)?.timeoutMs;
+      (opts as { activity?: (a: unknown) => void } | undefined)?.activity?.({ kind: 'reasoning', text: 'Hmm.' });
+      await new Promise((ok) => setTimeout(ok, 300));
+      return { text: 'Slow but fine.', toolCalls: [], thought: { text: 'Hmm.', ms: 300 } };
     });
-    const local = await runAgent({ ...task(), brain: { ...brain, id: 'b-local2' }, tools: ['calendar_event'], stepMs: 150, deadline: Date.now() + 8000, answer: 'text' });
-    expect(local.text).toBe('Slow but fine.');
-    expect(waited).toBeGreaterThanOrEqual(390);
+    const { deadline: _d, ...noDeadline } = task();
+    const r = await runAgent({ ...noDeadline, brain: remote, tools: ['calendar_event'], answer: 'text', activity: (a) => seen.push(a) });
+    expect(r.text).toBe('Slow but fine.');
+    expect(r.thought).toEqual({ text: 'Hmm.', ms: 300 });
+    expect(seen).toEqual([{ kind: 'reasoning', text: 'Hmm.' }]);
+    // no limit of its own (0: none); a stalled cloud provider is ended by the stream's watchdog (core/ai/stream.ts)
+    expect(timeoutMs).toBe(0);
+  });
+
+  it("the model's own words with its tool calls are passed on before the tools run (never a lookup written as JSON)", async () => {
+    const interim: string[] = [];
+    steps.push(
+      () => ({ text: 'Let me look at your calendar.', toolCalls: [{ id: 'a', name: 'calendar_event', args: { query: 'today' } }] }),
+      () => ({ text: '{"tool": "calendar_event", "args": {"query": "x"}}', toolCalls: [] }),
+      () => ({ text: 'You are free all day.', toolCalls: [] }),
+    );
+    const r = await runAgent({ ...task(), brain: { ...brain, id: 'b-int' }, tools: ['calendar_event'], answer: 'text', onInterim: (t) => interim.push(t) });
+    expect(r.text).toBe('You are free all day.');
+    expect(interim).toEqual(['Let me look at your calendar.']);
   });
 
   it('caps: lookups per task, the last step answers without tools, unknown tools refused', async () => {
@@ -173,6 +181,12 @@ describe('agent loop', () => {
     expect(readAction('{"tool":"weather","args":{"day":"friday"}}')).toEqual({ tool: 'weather', args: { day: 'friday' } });
     expect(readAction('{"done":"yes"}')).toEqual({ done: 'yes' });
     expect(readAction('Plain answer.')).toEqual({ done: 'Plain answer.' });
+    // the way tool calls look elsewhere, written as text by a small model: a lookup, never the answer
+    expect(readAction('{"name":"my_list","arguments":{"status":"open"}}')).toEqual({ tool: 'my_list', args: { status: 'open' } });
+    expect(readAction('{"name":"my_list","arguments":"{\\"status\\":\\"open\\"}"}')).toEqual({ tool: 'my_list', args: { status: 'open' } });
+    expect(readAction('{"function":{"name":"weather","parameters":{}}}')).toEqual({ tool: 'weather', args: {} });
+    // a JSON answer that merely has a name is still an answer
+    expect(readAction('{"name":"Maya","mood":"happy"}')).toEqual({ done: { name: 'Maya', mood: 'happy' } });
     const f = flatten('Q', [{ role: 'tool', toolCallId: 'x', name: 'weather', content: '{"high":20}' }]);
     expect(f[0]!.content).toContain('- weather: {"high":20}');
   });

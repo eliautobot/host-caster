@@ -1,11 +1,16 @@
 // Responses API calls on a ChatGPT plan token: the model catalog and one streamed response read to the end.
 // The plan route wants store false + stream true, instructions instead of system messages, and none of temperature,
-// top_p, max_output_tokens, user, metadata ... Success is response.completed, nothing less.
+// top_p, max_output_tokens, user, metadata ... Success is response.completed, nothing less. No total time limit: the
+// answer may take as long as the model thinks; only a stream that sends nothing at all for CLOUD_IDLE_MS ends.
+// Self-contained on purpose: the desktop app's local helper runs this file with only the few server files it stages
+// (desktop/scripts/stage.mjs).
 import { fromResponsesOutput } from '../ai/wire.js';
 import { HttpError } from '../errors.js';
 import { bodyShape, chatgptError, responsesError, upstreamCode } from './errors.js';
 
 const MAX_TEXT = 1024 * 1024;
+/** not one byte from ChatGPT for this long: the stream stalled (the window of ai/stream.js timing.cloudIdleMs) */
+export const CLOUD_IDLE_MS = 120_000;
 
 async function readJson(res) {
   const text = await res.text().catch(() => '');
@@ -48,11 +53,12 @@ export async function listModels(apiBase, accessToken) {
     .map((m) => ({ slug: m.slug, displayName: typeof m.display_name === 'string' && m.display_name.trim() ? m.display_name : m.slug }));
 }
 
-/** Server-sent events from a fetch body: yields parsed `data:` JSON objects. */
-async function* sseEvents(body) {
+/** Server-sent events from a fetch body: yields parsed `data:` JSON objects; every chunk that comes calls `alive`. */
+async function* sseEvents(body, alive) {
   const decoder = new TextDecoder();
   let buf = '';
   for await (const chunk of body) {
+    alive();
     buf += decoder.decode(chunk, { stream: true });
     let idx;
     while ((idx = buf.search(/\r?\n\r?\n/)) >= 0) {
@@ -78,10 +84,14 @@ async function* sseEvents(body) {
  * @param {string} apiBase
  * @param {string} accessToken
  * @param {{ model: string, instructions: string, input: { role: 'user'|'assistant'|'developer', content: string }[],
- *   reasoning?: { effort: string }, text?: object }} req
+ *   reasoning?: { effort: string, summary?: string }, text?: object }} req
+ * @param {{ signal?: AbortSignal, onEvent?: (e: object) => void, idleMs?: number }} [opts]
+ *   signal: the app stopped waiting (whenGone): the request, or the answer streaming in, stops at once.
+ *   onEvent: the app's stream: reply pieces ({ t: 'text' }), reasoning summary pieces ({ t: 'reasoning' }) and the
+ *   tools called ({ t: 'tool' }) as they come.
  * @returns {Promise<{ text: string, model: string, usage?: object }>}
  */
-export async function streamResponse(apiBase, accessToken, req, timeoutMs = 90000, gone) {
+export async function streamResponse(apiBase, accessToken, req, { signal: gone, onEvent, idleMs = CLOUD_IDLE_MS } = {}) {
   const body = {
     model: req.model,
     instructions: req.instructions,
@@ -92,60 +102,108 @@ export async function streamResponse(apiBase, accessToken, req, timeoutMs = 9000
     ...(req.reasoning ? { reasoning: req.reasoning } : {}),
     ...(req.text ? { text: req.text } : {}),
   };
-  // `gone`: the app stopped waiting (whenGone): the request, or the answer streaming in, stops at once
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const signal = gone ? AbortSignal.any([timeout, gone]) : timeout;
-  const cancelled = () => gone?.aborted && !timeout.aborted;
-  const res = await send(
-    `${apiBase}/responses`,
-    {
-      method: 'POST',
-      headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json', accept: 'text/event-stream' },
-      body: JSON.stringify(body),
-      signal,
-    },
-    timeoutMs,
-  ).catch((err) => {
-    throw cancelled() ? clientGone() : err;
-  });
-  const requestId = requestIdOf(res);
-  if (!res.ok) {
-    const errBody = await readJson(res);
-    throw failure(responsesError(res.status, errBody), { status: res.status, code: upstreamCode(errBody), shape: bodyShape(errBody), requestId });
-  }
-  const type = res.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
-  if (!res.body || (type && type !== 'text/event-stream')) {
-    await res.body?.cancel().catch(() => undefined);
-    throw failure(chatgptError.failed('ChatGPT did not answer with a response stream.'), { status: res.status, requestId });
-  }
-  let text = '';
-  let completed;
-  try {
-    for await (const event of sseEvents(res.body)) {
-      if (event?.type === 'response.output_text.delta' && typeof event.delta === 'string') {
-        text += event.delta;
-        if (text.length > MAX_TEXT) throw chatgptError.failed('ChatGPT answered with far too much text.');
-      } else if (event?.type === 'response.failed' || event?.type === 'error') {
-        const detail = event.type === 'response.failed' ? event.response : event;
-        throw failure(responsesError(0, detail), { status: res.status, code: upstreamCode(detail), shape: bodyShape(detail), requestId });
-      } else if (event?.type === 'response.incomplete') {
-        throw failure(chatgptError.failed('ChatGPT stopped before the answer was complete. Try again.'), { status: res.status, requestId });
-      } else if (event?.type === 'response.completed') {
-        completed = event.response ?? {};
-        break;
-      }
+  if (gone?.aborted) throw clientGone();
+  // no total time limit: a watchdog ends the request only after idleMs without one byte; `gone` (whenGone) at once
+  const ctl = new AbortController();
+  let timer;
+  let stalledOut = false;
+  const alive = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      stalledOut = true;
+      ctl.abort();
+    }, idleMs);
+  };
+  const onGone = () => ctl.abort();
+  gone?.addEventListener('abort', onGone, { once: true });
+  /** why it stopped when the request broke: the app left, a stall (the app's stream knows it by its code), or `other` */
+  const why = (other) => {
+    if (gone?.aborted) return clientGone();
+    if (stalledOut) {
+      const err = onEvent
+        ? new HttpError(504, 'timeout', `ChatGPT stopped answering (nothing came for ${Math.round(idleMs / 1000)} seconds). Try again.`)
+        : chatgptError.failed('ChatGPT took too long to answer.');
+      return failure(err, { status: 0 });
     }
-  } catch (err) {
-    if (cancelled()) throw clientGone();
-    if (err?.statusCode) throw err;
-    throw failure(chatgptError.failed('The ChatGPT connection was interrupted. Try again.'), { status: res.status, requestId });
+    return other;
+  };
+  alive();
+  try {
+    let res;
+    try {
+      res = await fetch(`${apiBase}/responses`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json', accept: 'text/event-stream' },
+        body: JSON.stringify(body),
+        redirect: 'error',
+        signal: ctl.signal,
+      });
+    } catch {
+      throw why(failure(chatgptError.unavailable(), { status: 0 }));
+    }
+    alive();
+    const requestId = requestIdOf(res);
+    if (!res.ok) {
+      const errBody = await readJson(res);
+      throw failure(responsesError(res.status, errBody), { status: res.status, code: upstreamCode(errBody), shape: bodyShape(errBody), requestId });
+    }
+    const type = res.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+    if (!res.body || (type && type !== 'text/event-stream')) {
+      await res.body?.cancel().catch(() => undefined);
+      throw failure(chatgptError.failed('ChatGPT did not answer with a response stream.'), { status: res.status, requestId });
+    }
+    let completed;
+    let text;
+    try {
+      ({ completed, text } = await readEvents(res, req, { onEvent, alive, requestId }));
+    } catch (err) {
+      const stopped = why(undefined);
+      if (stopped) throw stopped;
+      if (err?.statusCode) throw err;
+      throw failure(chatgptError.failed('The ChatGPT connection was interrupted. Try again.'), { status: res.status, requestId });
+    } finally {
+      res.body.cancel?.().catch?.(() => undefined);
+    }
+    if (!completed) throw failure(chatgptError.failed('The ChatGPT answer ended before it was complete. Try again.'), { status: res.status, requestId });
+    if (!text) text = outputText(completed);
+    const toolCalls = req.tools?.length ? fromResponsesOutput(completed.output) : [];
+    return { text: text.trim(), ...(toolCalls.length ? { toolCalls } : {}), model: completed.model ?? req.model, ...(completed.usage ? { usage: completed.usage } : {}) };
   } finally {
-    res.body.cancel?.().catch?.(() => undefined);
+    clearTimeout(timer);
+    gone?.removeEventListener('abort', onGone);
   }
-  if (!completed) throw failure(chatgptError.failed('The ChatGPT answer ended before it was complete. Try again.'), { status: res.status, requestId });
-  if (!text) text = outputText(completed);
-  const toolCalls = req.tools?.length ? fromResponsesOutput(completed.output) : [];
-  return { text: text.trim(), ...(toolCalls.length ? { toolCalls } : {}), model: completed.model ?? req.model, ...(completed.usage ? { usage: completed.usage } : {}) };
+}
+
+/**
+ * Reads the event stream through its terminal event: the reply text (each delta to onEvent too), the reasoning summary
+ * and the tools called (to onEvent). Returns the completed response, or none when the stream ended without one.
+ */
+async function readEvents(res, req, { onEvent, alive, requestId }) {
+  let text = '';
+  const parts = new Set();
+  for await (const event of sseEvents(res.body, alive)) {
+    if (event?.type === 'response.output_text.delta' && typeof event.delta === 'string') {
+      text += event.delta;
+      if (text.length > MAX_TEXT) throw chatgptError.failed('ChatGPT answered with far too much text.');
+      if (event.delta) onEvent?.({ t: 'text', d: event.delta });
+    } else if ((event?.type === 'response.reasoning_summary_text.delta' || event?.type === 'response.reasoning_text.delta') && typeof event.delta === 'string') {
+      // the model's reasoning as it shows it (a summary of it on ChatGPT); parts after the first start a paragraph
+      const part = `${event.item_id ?? ''}:${event.summary_index ?? event.content_index ?? 0}`;
+      const gap = !parts.has(part) && parts.size > 0 ? '\n\n' : '';
+      parts.add(part);
+      if (event.delta) onEvent?.({ t: 'reasoning', d: gap + event.delta });
+    } else if (event?.type === 'response.output_item.added' && event.item?.type === 'function_call' && event.item.name) {
+      if (req.tools?.length) onEvent?.({ t: 'tool', name: String(event.item.name) });
+    } else if (event?.type === 'response.failed' || event?.type === 'error') {
+      const detail = event.type === 'response.failed' ? event.response : event;
+      throw failure(responsesError(0, detail), { status: res.status, code: upstreamCode(detail), shape: bodyShape(detail), requestId });
+    } else if (event?.type === 'response.incomplete') {
+      throw failure(chatgptError.failed('ChatGPT stopped before the answer was complete. Try again.'), { status: res.status, requestId });
+    } else if (event?.type === 'response.completed') {
+      return { completed: event.response ?? {}, text };
+    }
+  }
+  return { completed: undefined, text };
 }
 
 /** Text from a completed response object (when no deltas were streamed). */

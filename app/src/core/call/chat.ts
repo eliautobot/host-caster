@@ -11,6 +11,7 @@ import { focusTurnLine } from '../radio/focusLines';
 import { onFocusOffer } from '../radio/focusStore';
 import { answerFocusOffer } from '../radio/focusTake';
 import type { CallLine, FocusOfferView } from './session';
+import { applyActivity, newLiveTurn, reasonedMs, type LiveTurn } from './liveTurn';
 
 export interface ChatMessage {
   id: number;
@@ -24,6 +25,8 @@ export interface ChatMessage {
   actionId?: string;
   /** the AI did not answer properly */
   notice?: string;
+  /** the model reasoned for this answer: its words when it showed them, and for how long (ms) */
+  thought?: { text: string; ms?: number };
   /** what the hosts now remember ("remember that ...") */
   remembered?: string;
   /** the hosts offered the whole library for an artist or album: Yes/No buttons under the message */
@@ -36,12 +39,8 @@ export interface ChatState {
   unread: number;
   open: boolean;
   busy: boolean;
-  /** a lookup is running for the answer being written */
-  lookingUp: boolean;
-  /** "Waking up gemma-4-26b on Windows PC…": the hosts' model is loading for the answer being written */
-  waking?: string;
-  /** the hosts' brain is thinking about the answer (since this time; a thinking model), until the reply arrives */
-  thinkingSince?: number;
+  /** what the hosts' brain is doing for the answer being written, as it happens (core/call/liveTurn.ts) */
+  live?: LiveTurn;
   /** the next breaks may bring up the chat */
   onAir: boolean;
   /** first host message after a send: ms from send to its first words (measured) */
@@ -61,12 +60,10 @@ async function brainSignature(stationId: string): Promise<string> {
   const brains = await Promise.all([...new Set(hosts.map((h) => h?.brainId).filter((x): x is string => Boolean(x)))].map((b) => getBrain(b)));
   return [station.updatedAt, ...hosts.map((h) => `${h?.id}:${h?.updatedAt}:${h?.brainId ?? ''}`), ...brains.map((x) => `${x?.id}:${x?.updatedAt}`)].join('|');
 }
-/** the reply appears in pieces this far apart (a few words at a time) */
-const REVEAL_MS = 35;
 
 class HostChat {
   private emitter = createEmitter<{ state: ChatState }>();
-  private _state: ChatState = { messages: [], unread: 0, open: false, busy: false, lookingUp: false, onAir: false };
+  private _state: ChatState = { messages: [], unread: 0, open: false, busy: false, onAir: false };
   private seq = 0;
   private brain?: { station: string; sig: string; at: number; p: Promise<HostsBrain> };
   private loaded?: Promise<void>;
@@ -133,7 +130,7 @@ class HostChat {
 
   clear(): void {
     this.controller?.abort();
-    this.set({ messages: [], unread: 0, busy: false, lookingUp: false, waking: undefined, thinkingSince: undefined });
+    this.set({ messages: [], unread: 0, busy: false, live: undefined });
     this.save();
   }
 
@@ -181,34 +178,61 @@ class HostChat {
     while (this._state.busy) await new Promise((r) => setTimeout(r, 150));
     const typing = this.add({ who: 'host', text: '', pending: true });
     const controller = (this.controller = new AbortController());
-    this.set({ busy: true, lookingUp: false, waking: undefined, thinkingSince: undefined });
+    this.set({ busy: true, live: newLiveTurn() });
     try {
       const hosts = await this.hosts();
       this.patch(typing.id, { hostId: hosts.lead.id });
       const reply = await hosts.reply(said, history, {
         signal: controller.signal,
-        onLookup: () => this.set({ lookingUp: true }),
-        onWaking: (text) => this.set({ waking: text }),
-        onThinking: (since) => this.set({ thinkingSince: since }),
+        onLookup: () => undefined,
+        // what the model does, as it does it: the bubble shows it (its reasoning, the tool it uses, its reply)
+        activity: (a) => {
+          if (this.controller === controller && this._state.live) this.set({ live: applyActivity(this._state.live, a) });
+        },
+        onLoading: (text) => {
+          const live = this._state.live;
+          if (this.controller === controller && live && !live.text && !live.reasoning) this.set({ live: { ...live, loading: text } });
+        },
       });
       if (controller.signal.aborted) return;
-      this.set({ lastReplyMs: Date.now() - t0, lookingUp: false, waking: undefined, thinkingSince: undefined });
-      const lines = reply.lines.length ? reply.lines : [{ hostId: hosts.lead.id, text: 'Sorry, I lost my train of thought there. Can you say that again?' }];
+      this.set({ lastReplyMs: Date.now() - t0, live: undefined });
+      // no words (the AI failed): what really happened is the notice, no made-up host line
+      const lines = reply.lines.length ? reply.lines : [{ hostId: hosts.lead.id, text: '' }];
       for (const [i, l] of lines.entries()) {
         const msg = i === 0 ? typing : this.add({ who: 'host', hostId: l.hostId, text: '', pending: true });
-        if (i === 0) this.patch(msg.id, { hostId: l.hostId });
-        await this.reveal(msg.id, l.text, controller.signal);
+        const first = i === 0;
         const last = i === lines.length - 1;
-        this.patch(msg.id, { text: l.text, pending: false, ...(last && reply.actionId ? { actionId: reply.actionId } : {}), ...(last && reply.offer ? { offer: reply.offer } : {}), ...(last && reply.notice ? { notice: reply.notice } : {}), ...(last && reply.remembered ? { remembered: reply.remembered } : {}) });
-        if (!this._state.open) this.set({ unread: this._state.unread + 1 });
+        this.patch(msg.id, {
+          hostId: l.hostId,
+          text: l.text,
+          pending: false,
+          ...(first && reply.thought ? { thought: reply.thought } : {}),
+          ...(last && reply.actionId ? { actionId: reply.actionId } : {}),
+          ...(last && reply.offer ? { offer: reply.offer } : {}),
+          ...(last && reply.notice ? { notice: reply.notice } : {}),
+          ...(last && reply.remembered ? { remembered: reply.remembered } : {}),
+        });
+        if (!this._state.open && l.text) this.set({ unread: this._state.unread + 1 });
       }
     } catch (err) {
       if (controller.signal.aborted) return;
-      this.patch(typing.id, { pending: false, text: "Sorry, I can't answer right now.", notice: err instanceof Error ? err.message : String(err) });
+      this.patch(typing.id, { pending: false, text: '', notice: `Your hosts' AI did not answer (${err instanceof Error ? err.message : String(err)}).` });
     } finally {
-      if (this.controller === controller) this.set({ busy: false, lookingUp: false, waking: undefined, thinkingSince: undefined });
+      if (this.controller === controller) this.set({ busy: false, live: undefined });
       this.save();
     }
+  }
+
+  /** Stop: the answer being written ends where it is (what the model already wrote stays, marked stopped). */
+  stop(): void {
+    const controller = this.controller;
+    if (!controller || !this._state.busy) return;
+    const live = this._state.live;
+    controller.abort();
+    const pending = [...this._state.messages].reverse().find((m) => m.pending);
+    if (pending) this.patch(pending.id, { pending: false, text: live?.text.trim() ?? '', notice: 'Stopped.', ...(live?.reasoning ? { thought: { text: live.reasoning, ms: reasonedMs(live) } } : {}) });
+    this.set({ busy: false, live: undefined });
+    this.save();
   }
 
   /** The Yes/No buttons under the hosts' offer of the whole library: the host answers in the thread. */
@@ -224,16 +248,6 @@ class HostChat {
   private offerEnded(id: string, answer: 'yes' | 'no' | 'gone') {
     const msg = this._state.messages.find((m) => m.offer?.id === id);
     if (msg?.offer && !msg.offer.answer) this.patch(msg.id, { offer: { ...msg.offer, answer } });
-  }
-
-  /** The answer comes in a few words at a time, starting at once. */
-  private async reveal(id: number, text: string, signal: AbortSignal): Promise<void> {
-    const words = text.split(/(\s+)/);
-    for (let n = 2; n < words.length; n += 6) {
-      if (signal.aborted) return;
-      this.patch(id, { text: words.slice(0, n).join('') });
-      await new Promise((r) => setTimeout(r, REVEAL_MS));
-    }
   }
 }
 
