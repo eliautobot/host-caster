@@ -41,6 +41,7 @@ export const settingsPages: SettingsPageDef[] = [
     group: 'You', screen: lazy(() => import('./Memory')) },
   { id: 'brains', title: 'Brains', description: 'AI models your hosts think with', icon: BrainCircuit, group: 'Radio',
     screen: lazy(() => import('./Brains')) },
+  { id: 'decisions', title: 'Decision models', description: 'Who should reply on air', icon: BrainCircuit, group: 'Radio', screen: lazy(() => import('./Decisions')) },
   { id: 'voices', title: 'Voices', description: 'Speech engines and voices', icon: AudioLines, group: 'Radio',
     screen: lazy(() => import('./Voices')) },
   // calls: what turns the listener's words into text, per device (core/stt, core/call/recordedEars.ts)

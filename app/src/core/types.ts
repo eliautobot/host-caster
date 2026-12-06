@@ -298,6 +298,8 @@ export interface SttProvider extends BaseRecord {
 }
 
 export interface VoiceOption {
+  provider?: string;
+  languages?: string[];
   id: string;
   name: string;
   language?: string;
@@ -380,6 +382,11 @@ export interface Dossier {
 // On-air log
 
 export interface BreakLine {
+  addressedTo?: string;
+  deferred?: boolean;
+  answersThread?: string;
+  answered?: boolean;
+  showCue?: import('./radio/showMemory').ShowCue;
   hostId: string;
   text: string;
   /** the Your list items this line brings up (ids only; core/radio/lineItems.ts): quick answers show while it is said */
@@ -788,6 +795,7 @@ export interface HeadsUp {
 }
 
 export interface ContextPacket {
+  showBrief?: import('./radio/showMemory').ShowBrief;
   now: { iso: string; local: string; partOfDay: PartOfDay; weekday: string };
   listener: { name: string; callMe: string; about: string; interests: string[]; avoid: string[] };
   songBefore?: TrackSummary;
@@ -977,7 +985,7 @@ export interface PlanInfo {
   price: string;
   interval: 'month';
   /** premium = the premium voices (the Premium plan); older servers leave it out */
-  includes: { brain: boolean; voices: boolean; premium?: boolean };
+  includes: { brain: boolean; voices: boolean; premium?: boolean; decisions?: boolean };
 }
 
 /** GET /api/config in the online edition */

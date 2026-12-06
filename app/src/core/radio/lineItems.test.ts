@@ -109,7 +109,7 @@ describe('line tags (which line brings up which Your list item)', () => {
     const plan = planBreak(station(), p, [], { now: NOW, rand: () => 0 });
     const hs = hosts(2).map((h) => ({ ...h, brainId: brain.id }));
     answers.push('{"lines":[{"host":"Maya","text":"Your electric bill is due today. [L1]"},{"host":"Jules","text":"Here is Dreams by Fleetwood Mac."}]}');
-    const one = await writeBreak({ station: station(), hosts: hs, brains: new Map([[brain.id, brain]]), plan, packet: p });
+    const one = await writeBreak({ station: station(), hosts: [hs[0]!], brains: new Map([[brain.id, brain]]), plan, packet: p });
     expect(one.lines[0]).toMatchObject({ text: 'Your electric bill is due today.', items: ['bill1'] });
     const other: Brain = { ...brain, id: 'b2' };
     const mixed = [{ ...hs[0]!, brainId: brain.id }, { ...hs[1]!, brainId: other.id }];

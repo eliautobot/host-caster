@@ -10,7 +10,7 @@ import { Badge, Button, Link, cx } from '../components';
 import { PlanLinkButton, PlanLinkText, usePlanLink } from './PlanLink';
 import './online.css';
 
-export const METER_NAME: Record<MeterCategory, string> = { brain: 'Host-Caster AI', voice: 'Host-Caster Voices', premium: 'Premium voices' };
+export const METER_NAME: Record<MeterCategory, string> = { brain: 'Host-Caster AI', voice: 'Host-Caster Voices', premium: 'Premium voices', lite: 'Backup voices', decision: 'Host-Caster Decisions (Jev)' };
 
 export const planName = (status: BillingStatus | undefined, id: PlanId | null | undefined): string =>
   (id && status?.plans.find((p) => p.id === id)?.name) || (id ? id : 'Free');
@@ -21,8 +21,9 @@ export const dateText = (ms: number | undefined): string =>
 function features(p: PlanInfo, premiumOffered: boolean): { on: boolean; text: string }[] {
   return [
     { on: p.includes.brain, text: p.includes.brain ? 'Host-Caster AI brain included' : 'Bring your own AI brain' },
-    { on: p.includes.voices, text: p.includes.voices ? 'Host-Caster Voices: 36 in 21 languages' : 'Bring your own voices' },
-    ...(premiumOffered ? [{ on: Boolean(p.includes.premium), text: '21 premium ElevenLabs voices' }] : []),
+    { on: p.includes.voices, text: p.includes.voices ? 'Host-Caster Voices: 44 in 21 languages' : 'Bring your own voices' },
+    ...(premiumOffered ? [{ on: Boolean(p.includes.premium), text: '21 premium ElevenLabs voices for the lead host' }] : []),
+    ...(p.includes.decisions ? [{ on: true, text: 'Jev decision model for host conversations' }] : []),
     { on: true, text: 'Every device: web, Android, iPhone' },
     { on: true, text: 'Cancel anytime' },
   ];
@@ -89,7 +90,7 @@ export function Meter({ category, meter }: { category: MeterCategory; meter: Usa
         ? category === 'premium'
           ? 'Used up: standard voices stand in'
           : 'Used up until your renewal'
-        : `${hoursText(meter.hoursLeft)} left`;
+        : category === 'decision' ? 'Monthly allowance' : `${hoursText(meter.hoursLeft)} left`;
   return (
     <div className={cx('aw-usage', `aw-usage--${meter.state}`)} data-meter={category}>
       <div className="aw-usage__head">
@@ -110,7 +111,7 @@ export function Meter({ category, meter }: { category: MeterCategory; meter: Usa
 }
 
 export function Meters({ status }: { status: BillingStatus }) {
-  const order: MeterCategory[] = ['brain', 'voice', 'premium'];
+  const order: MeterCategory[] = ['brain', 'voice', 'premium', 'lite', 'decision'];
   return (
     <div className="aw-usages">
       {order.map((c) => {
@@ -127,6 +128,7 @@ export function IncludedNotice({ kind }: { kind: 'brain' | 'voices' }) {
   const included = kind === 'brain' ? status?.includes.brain : status?.includes.voices;
   const meter = kind === 'brain' ? status?.meters.brain : status?.meters.voice;
   const premium = kind === 'voices' ? status?.meters.premium : undefined;
+  const lite = kind === 'voices' ? status?.meters.lite : undefined;
   const link = usePlanLink();
   // voices on a plan without the premium ones: say what Premium adds (only when this server sells it; the phone apps
   // name no price and link to the website)
@@ -146,7 +148,12 @@ export function IncludedNotice({ kind }: { kind: 'brain' | 'voices' }) {
               <Gauge aria-hidden />
               <span>
                 {meter.state === 'reached' ? 'This month is used up. ' : `${hoursText(meter.hoursLeft)} of listening left this month`}
-                {premium ? `, premium voices ${hoursText(premium.hoursLeft)}.` : '.'} The scripted fallback and this device's voice fill in when it runs out.
+                {premium ? `, premium voices ${hoursText(premium.hoursLeft)}.` : '.'}{' '}
+                {kind === 'voices' && lite && lite.state !== 'reached'
+                  ? `Backup voices take over when it runs out (${hoursText(lite.hoursLeft)}), then this device's voice.`
+                  : kind === 'voices'
+                    ? "This device's voice fills in when it runs out."
+                    : 'The scripted fallback fills in when it runs out.'}
               </span>
             </p>
           )}
@@ -154,7 +161,7 @@ export function IncludedNotice({ kind }: { kind: 'brain' | 'voices' }) {
             <p className="aw-included__line aw-included__line--off" data-premium-upsell>
               <Sparkles aria-hidden />
               <span>
-                <strong>Premium voices.</strong> 21 ElevenLabs voices come with the {premiumPlan.name} plan
+                <strong>Premium voices.</strong> The lead host can use 21 ElevenLabs voices with the {premiumPlan.name} plan
                 {sellsPlans ? ` (${premiumPlan.price} a month).` : '.'}{' '}
                 {sellsPlans ? (
                   <Link to="/settings/plan" className="aw-textlink">
@@ -209,23 +216,29 @@ export function IncludedNotice({ kind }: { kind: 'brain' | 'voices' }) {
 export function UsageBanner() {
   const status = usePlan((s) => s.status);
   if (!status?.plan) return null;
-  const meters = (['brain', 'voice', 'premium'] as MeterCategory[]).map((c) => [c, status.meters[c]] as const).filter(([, m]) => m && m.state !== 'off');
-  const reached = meters.filter(([, m]) => m!.state === 'reached');
-  const near = meters.filter(([, m]) => m!.state === 'near');
+  const meters = (['brain', 'voice', 'premium', 'lite', 'decision'] as MeterCategory[]).map((c) => [c, status.meters[c]] as const).filter(([, m]) => m && m.state !== 'off');
+  // the backup voices are only a note while they stand in, never a warning of their own
+  const reached = meters.filter(([c, m]) => m!.state === 'reached' && c !== 'lite');
+  const near = meters.filter(([c, m]) => m!.state === 'near' && c !== 'lite');
   if (!status.paused && !reached.length && !near.length) return null;
   const list = (items: typeof meters) => items.map(([c]) => METER_NAME[c]).join(' and ');
   const until = dateText(status.renewsAt) || 'your renewal';
-  // used-up premium voices are not a stop: hosts speak with their standard stand-in voices
-  const stopped = reached.filter(([c]) => c !== 'premium');
-  const premiumOnly = !stopped.length && reached.length > 0;
+  // used-up premium voices are not a stop (the standard voices speak), nor are used-up standard voices while the
+  // backup voices last
+  const liteLeft = Boolean(status.meters.lite && status.meters.lite.state !== 'reached' && status.meters.lite.state !== 'off');
+  const stopped = reached.filter(([c]) => c !== 'premium' && !(c === 'voice' && liteLeft));
+  const backup = !stopped.length && reached.some(([c]) => c === 'voice');
+  const premiumOnly = !stopped.length && !backup && reached.length > 0;
   const text = status.paused
     ? 'Host-Caster AI is taking a short break for everyone today. The scripted fallback and this device’s voice fill in; the music keeps playing.'
     : stopped.length
-      ? `You used this month’s ${list(reached)}. The scripted fallback and this device’s voice fill in until ${until}.`
-      : premiumOnly
-        ? `You used this month’s premium voices. Your hosts speak with their standard Host-Caster voice until ${until}.`
-        : `You used 80% of this month’s ${list(near)}.`;
-  const kind = stopped.length ? 'reached' : status.paused ? 'paused' : premiumOnly ? 'premium-reached' : 'near';
+      ? `You used this month’s ${list(stopped)}. ${stopped.some(([c]) => c === 'brain') ? 'The scripted fallback' : 'This device’s voice'}${stopped.length > 1 ? ' and this device’s voice fill' : ' fills'} in until ${until}.`
+      : backup
+        ? `You used this month’s Host-Caster Voices. Your hosts speak with a backup voice until ${until}.`
+        : premiumOnly
+          ? `You used this month’s premium voices. Your hosts speak with their standard Host-Caster voice until ${until}.`
+          : `You used 80% of this month’s ${list(near)}.`;
+  const kind = stopped.length ? 'reached' : status.paused ? 'paused' : backup ? 'backup' : premiumOnly ? 'premium-reached' : 'near';
   return (
     <div className={cx('aw-usage-banner', (stopped.length || status.paused) && 'aw-usage-banner--reached')} role="status" data-usage-banner={kind}>
       <TriangleAlert aria-hidden />

@@ -12,6 +12,7 @@ import { runAction } from '../actions';
 import { Button, EmptyState, StationArt, TextArea, TextField, toast } from '../components';
 import { Page } from '../layout/Page';
 import { FieldGrid, FormSection, SaveBar, Swatches } from '../radio/form';
+import { ShowMemory } from '../radio/station/ShowMemory';
 import { StationFeeds } from '../radio/station/StationFeeds';
 import { StationHosts } from '../radio/station/StationHosts';
 import { StationSources } from '../radio/station/StationSources';
@@ -64,6 +65,7 @@ export default function StationEdit({ params }: ScreenProps) {
   const hostsReady = useHosts((s) => s.ready);
   const r = useRadio();
   const [draft, setDraft] = useState<StationDraft>();
+  const [showMemory,setShowMemory]=useState(false);
   const [dirty, setDirty] = useState(false);
 
   useEffect(() => {
@@ -143,7 +145,9 @@ export default function StationEdit({ params }: ScreenProps) {
             On-air history
           </Button>
         )}
+        {!isNew && <Button variant="ghost" onClick={()=>setShowMemory(true)}>Show Memory</Button>}
       </div>
+      {!isNew && <ShowMemory station={station.id} open={showMemory} close={()=>setShowMemory(false)}/>}
 
       <FormSection title="On the dial" description="How the station looks in your list and on the lock screen.">
         <FieldGrid>

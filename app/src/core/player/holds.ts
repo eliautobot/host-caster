@@ -56,6 +56,10 @@ export class HoldRunner {
     return Boolean(this.current);
   }
 
+  get aborted(): boolean {
+    return this.current?.controller.signal.aborted ?? false;
+  }
+
   add(fn: HoldFn, opts: HoldOptions = {}): void {
     const maxMs = opts.maxMs && opts.maxMs > 0 ? clamp(opts.maxMs, 50, 600_000) : this.maxMs;
     const idleMs = opts.idleMs && opts.idleMs > 0 ? clamp(opts.idleMs, 20, maxMs) : Math.min(this.idleMs, maxMs);

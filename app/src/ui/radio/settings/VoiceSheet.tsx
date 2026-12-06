@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { voiceLanguageLabel } from '@/core/voice/languageLabel';
 import { Cloud, HardDrive, ListRestart, Play, Sparkles, Trash2 } from 'lucide-react';
 import { isOnline } from '@/core/api';
 import { usePlan } from '@/state/plan';
@@ -8,6 +9,7 @@ import { STARTER_HOSTS } from '@/core/db';
 import type { Draft, Host, VoiceOption, VoiceProvider } from '@/core/types';
 import { HOSTCASTER_VOICES_PRESET, getVoicePreset, listVoices, playStandalone, synthesize, VOICE_PRESETS, type VoicePreset } from '@/core/voice';
 import { useBrains } from '@/state/brains';
+import { useActiveStation } from '@/state/stations';
 import { useHosts } from '@/state/hosts';
 import { runAction } from '../../actions';
 import { Button, IconButton, Select, Sheet, TextField, toast } from '../../components';
@@ -25,11 +27,12 @@ function fromPreset(p: VoicePreset): VoiceDraft {
   return { name: p.name, kind: p.kind, baseUrl: p.baseUrl, model: p.model, apiKey: '', transport: 'device', preset: p.id };
 }
 
-const voiceLabel = (v: VoiceOption) => [v.name, v.language, v.premium ? 'Premium' : ''].filter(Boolean).join(' · ');
+const voiceLabel = (v: VoiceOption) => [v.name, voiceLanguageLabel(v), v.premium ? 'Premium' : ''].filter(Boolean).join(' · ');
 
 /** Add or edit a speech engine: preset, address, key, model, list voices, play a sample, save. */
 export function VoiceSheet({ open, onClose, provider }: { open: boolean; onClose: () => void; provider?: VoiceProvider }) {
   const { saveVoice, removeVoice, voices: allVoices } = useBrains();
+  const station = useActiveStation();
   const hosts = useHosts((s) => s.hosts);
   const [draft, setDraft] = useState<VoiceDraft | undefined>(provider);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
@@ -79,10 +82,10 @@ export function VoiceSheet({ open, onClose, provider }: { open: boolean; onClose
     setBusy('play');
     setStatus(undefined);
     try {
-      const base: Host = hosts[0] ?? { ...STARTER_HOSTS[0]!, createdAt: 0, updatedAt: 0 };
+      const base: Host = hosts.find(h => h.id === station?.hostIds[0]) ?? hosts[0] ?? { ...STARTER_HOSTS[0]!, createdAt: 0, updatedAt: 0 };
       const host: Host = { ...base, voice: { ...base.voice, voiceProviderId: provider?.id ?? 'draft', voiceId } };
       const t0 = Date.now();
-      const blob = await synthesize(asProvider(), host, `Hi, this is ${draft?.name ?? 'your new voice'} on Host-Caster. Sounds good, right?`);
+      const blob = await synthesize(asProvider(), host, `Hi, this is ${draft?.name ?? 'your new voice'} on Host-Caster. Sounds good, right?`, { stationId: station?.id });
       setStatus({ ok: true, text: `Works. Spoke in ${((Date.now() - t0) / 1000).toFixed(1)} s.` });
       await playStandalone({ kind: 'audio', blob });
     } catch (err) {

@@ -172,7 +172,7 @@ export const aiProxy = {
 
 export const ttsProxy = {
   async speak(
-    req: { voiceProviderId: string; voiceId: string; text: string; speed?: number; instructions?: string },
+    req: { standardOnly?: boolean; stationId?: string; hostId?: string; voiceProviderId: string; voiceId: string; text: string; speed?: number; instructions?: string },
     opts: { signal?: AbortSignal; provider?: VoiceProvider } = {},
   ): Promise<Blob> {
     needSession('this voice');
@@ -184,7 +184,7 @@ export const ttsProxy = {
     needSession('this voice');
     const voice = await inlineProvider('voice', voiceProviderId, given);
     return request<{
-      voices: { id: string; name: string; gender?: string; language?: string; premium?: boolean; replaces?: unknown[]; standIn?: { id?: unknown; name?: unknown } }[];
+      voices: { id: string; name: string; provider?: string; gender?: string; language?: string; languages?: string[]; premium?: boolean; replaces?: unknown[]; standIn?: { id?: unknown; name?: unknown } }[];
     }>('POST', '/api/tts/voices', {
       voiceProviderId,
       voice,

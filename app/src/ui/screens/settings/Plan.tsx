@@ -183,7 +183,7 @@ export default function Plan() {
           </Actions>
         ) : (
           <p className="aw-acct-desc">
-            Add Host-Caster AI, Host-Caster Voices or both{plans.some((p) => p.includes.premium) ? ', or go Premium for 21 ElevenLabs voices on top' : ''}. Monthly, cancel anytime.
+            Add Host-Caster AI, Host-Caster Voices or both{plans.some((p) => p.includes.premium) ? ', or go Premium for 21 ElevenLabs voices for the lead host' : ''}. Monthly, cancel anytime.
           </p>
         )}
       </SectionCard>
@@ -192,7 +192,8 @@ export default function Plan() {
         <SectionCard icon={Gauge} title="This month" status={status.paused ? 'Included AI is paused for everyone today. It is back tomorrow.' : `Refills on ${dateText(status.renewsAt)}`}>
           <Meters status={status} />
           <Hint>
-            Hours are approximate: they assume the hosts talk after most songs. When something runs out, the scripted fallback and this device’s voice fill in and the music keeps playing.
+            Hours are approximate, from real listening with hosts that talk after most songs. When Host-Caster Voices run out, backup voices speak until
+            the refill, then this device’s voice; when Host-Caster AI runs out, the scripted fallback writes the breaks. The music keeps playing.
             {status.includes.premium ? ' When the premium voices run out, your hosts speak with their standard Host-Caster voices until the refill.' : ''}
           </Hint>
         </SectionCard>

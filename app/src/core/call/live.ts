@@ -82,7 +82,7 @@ class LiveCall {
       const session = new CallSession({
         brain,
         ears,
-        mouth: hostsMouth(brain.hosts, { onVoiced: (ms) => this.set({ voicedMs: [...this._state.voicedMs, ms].slice(-200) }) }),
+        mouth: hostsMouth(brain.hosts, { stationId: station.id, onVoiced: (ms) => this.set({ voicedMs: [...this._state.voicedMs, ms].slice(-200) }) }),
         music: { hold: () => held, resume: () => music.resume() },
         ring: () => ringing,
         now: () => Date.now(),

@@ -270,6 +270,12 @@ export async function aiRoutes(app) {
     return reply;
   });
 
+  app.post('/api/ai/decision', { bodyLimit: 32000 }, async (req, reply) => {
+    const user = requireUser(req);
+    if (!app.included) throw new HttpError(503,'included_off','Bundled decisions need Host-Caster Online.');
+    return app.included.decide(user.id,req.body,whenGone(reply));
+  });
+
   app.post('/api/ai/models', async (req) => {
     const user = requireUser(req);
     const brain = resolveBrain(app, user.id, req.body);

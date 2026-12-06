@@ -17,7 +17,7 @@ async function setup(t, env = { ALLOW_PRIVATE_FETCH: 'true' }) {
     { id: 'ko', name: 'Kokoro', kind: 'openai-compatible', baseUrl: `${fake.base}/tts/v1`, model: 'kokoro', transport: 'server' },
     { id: 'el', name: 'ElevenLabs', kind: 'elevenlabs', baseUrl: `${fake.base}/eleven`, transport: 'server', apiKey: 'el-good' },
   ];
-  const res = await u.call('PUT', '/api/sync', { rev: 0, doc: { hosts: [], stations: [], playlists: [], brains, voices } });
+  const res = await u.call('PUT', '/api/sync', { rev: 0, doc: { hosts: [{id:'host'}, {id:'co'}], stations: [{id:'fm',hostIds:['host','co']}], playlists: [], brains, voices } });
   assert.equal(res.statusCode, 200);
   return { app, fake, ...u };
 }
@@ -190,7 +190,10 @@ test('TTS proxy: OpenAI-compatible audio (drops unsupported fields), ElevenLabs,
   const speech = JSON.parse(fake.log.filter((r) => r.path === '/tts/v1/audio/speech').at(-1).body);
   assert.equal(speech.speed, 1.1);
 
-  const el = await call('POST', '/api/tts', { voiceProviderId: 'el', voiceId: 'v1', text: 'Hi' });
+  const elReq = { voiceProviderId: 'el', voiceId: 'v1', text: 'Hi', stationId: 'fm' };
+  assert.equal((await call('POST', '/api/tts', {...elReq, hostId:'co'})).json().error.code, 'lead_voice_only');
+  assert.ok(!fake.log.some(r => r.path.startsWith('/eleven/v1/text-to-speech')));
+  const el = await call('POST', '/api/tts', {...elReq, hostId:'host'});
   assert.equal(el.body, 'EL-v1');
   assert.equal(fake.log.find((r) => r.path.startsWith('/eleven/v1/text-to-speech')).query.output_format, 'mp3_44100_128');
 

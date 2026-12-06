@@ -30,6 +30,7 @@ async function blobToBase64(blob: Blob): Promise<string> {
   return btoa(bin);
 }
 
+let clipGeneration=0;
 export const audioFocus = {
   /**
    * Before a host speaks over ANOTHER app's music (any-app mode): Android requests transient focus with
@@ -67,13 +68,16 @@ export const audioFocus = {
    * played by the WebView (<audio>) takes full audio focus on Android and that app stops instead of ducking.
    * Resolves true when done; false when not available (web), so the caller can fall back to player.playVoice.
    */
-  async playClip(clip: Blob, opts: { volume?: number } = {}): Promise<boolean> {
+  async playClip(clip: Blob, opts: { volume?: number; onCompleted?: ()=>void } = {}): Promise<boolean> {
     if (!ready()) return false;
     const ext = EXT[clip.type.split(';')[0]!.trim().toLowerCase()] ?? 'mp3';
+    const generation=++clipGeneration;
     await HostCasterAudio.playClip({ base64: await blobToBase64(clip), ext, volume: opts.volume ?? 1 });
+    if(generation===clipGeneration) opts.onCompleted?.();
     return true;
   },
   async stopClip(): Promise<void> {
+    clipGeneration++;
     if (!ready()) return;
     await HostCasterAudio.stopClip().catch(() => {});
   },

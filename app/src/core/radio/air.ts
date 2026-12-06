@@ -9,6 +9,7 @@ import { identChime } from './chime';
 import { deviceStandIn, type PreparedBreak } from './prepare';
 import { speak } from '../voice/voice';
 import { clipLengthMs, DRIFT_MS, fillTime, noteVoiceMs, relativeAt, SINGLE_LINE_WAIT_MS, TIME_TOLERANCE_MS, voiceMs } from './airtime';
+import { atOrigin, atDestination, aboutHandoff, stillNext, type SongBoundary } from './songBoundary';
 import { spokenTime } from './speakable';
 
 /** a voice this fast (this device's voice, or one measured this quick) says the time line again at its turn */
@@ -23,8 +24,11 @@ export type AirMode = 'hold' | 'over' | 'anyapp';
 export interface AirHooks {
   onLine(line: BreakLine, index: number): void;
   /** the line was said (quick answers start their hide timer here) */
+  onConfirmed?(line: BreakLine, index: number): void;
   onLineEnd?(line: BreakLine, index: number): void;
   signal?: AbortSignal;
+  slot?: SongBoundary;
+  onStale?(): void;
   /** play the station ident first */
   chime?: boolean;
 }
@@ -48,15 +52,15 @@ const sleep = (ms: number, signal?: AbortSignal) =>
  * duck (a WebView clip would take full focus and stop that app). Device speech is not on the player's voice
  * channel: keep the break alive while it talks.
  */
-async function playWithActivity(clip: VoiceClip, lang: string | undefined, mode: AirMode): Promise<void> {
+async function playWithActivity(clip: VoiceClip, lang: string | undefined, mode: AirMode, onCompleted?: ()=>void): Promise<void> {
   if (clip.kind === 'audio') {
-    if (mode === 'anyapp' && (await audioFocus.playClip(clip.blob))) return;
-    return playClip(clip, lang);
+    if (mode === 'anyapp' && (await audioFocus.playClip(clip.blob,{onCompleted}))) return;
+    return playClip(clip, lang, onCompleted);
   }
   const beat = setInterval(() => player.markActivity(), 2000);
   player.markActivity();
   try {
-    await playClip(clip, lang);
+    await playClip(clip, lang, onCompleted);
   } finally {
     clearInterval(beat);
   }
@@ -112,7 +116,7 @@ export async function retimeAtAir(b: PreparedBreak, startedAt: number, leadInMs:
     const host = hostOf(i);
     const t0 = Date.now();
     // a voice that fails gives this device's voice, like every other line (prepare.ts)
-    return speak(host, text, { timeoutMs: Math.max(3000, starts[i]! - Date.now() + 2000) }).then(
+    return speak(host, text, { stationId: b.station.id, timeoutMs: Math.max(3000, starts[i]! - Date.now() + 2000) }).then(
       (clip) => (noteVoiceMs(host, Date.now() - t0), clip),
       () => speak(deviceStandIn(host), text).catch(() => undefined),
     );
@@ -156,7 +160,7 @@ async function lineFor(b: PreparedBreak, i: number, retimed: Promise<Map<number,
     if (fast && host) {
       const at = Date.now() + (voiceMs(host) ?? 0);
       const text = relativeAt(fillTime(tl.template, at), tl.rel, at);
-      const clip = await within(speak(host, text, { timeoutMs: REVOICE_MS * 2 }).catch(() => undefined), REVOICE_MS + 100);
+      const clip = await within(speak(host, text, { stationId: b.station.id, timeoutMs: REVOICE_MS * 2 }).catch(() => undefined), REVOICE_MS + 100);
       if (clip) return { text, clip };
     }
     console.info(`[hostcaster] time line said without the time ${JSON.stringify({ off: r ? Date.now() - r.at : null, fast, voiceMs: host ? voiceMs(host) : null, standIn: Boolean(b.standInFor?.voice) })}`);
@@ -171,6 +175,17 @@ export async function airBreak(b: PreparedBreak, mode: AirMode, hooks: AirHooks)
   const { station, lines, clips } = b;
   const duck = Math.max(0, Math.min(1, station.duckLevel ?? 0.18));
   const signal = hooks.signal;
+  if (signal?.aborted) return;
+  const slot = hooks.slot;
+  let overIntro = mode === 'over';
+  let handingOff = false;
+  let startingIntro = false;
+  const live = () => !slot || (overIntro ? atDestination(slot, player) : atOrigin(slot, player)) ||
+    (startingIntro && atDestination(slot, player));
+  const usable = () => live() && (!slot || !handingOff || overIntro || startingIntro || stillNext(slot, player));
+  const check = () => { if (!usable()) hooks.onStale?.(); };
+  if (!live()) { hooks.onStale?.(); return; }
+  const off = slot ? player.on('state', check) : undefined;
   const byId = new Map(b.hosts.map((h) => [h.id, h]));
   const stop = () => {
     player.stopVoice();
@@ -195,20 +210,54 @@ export async function airBreak(b: PreparedBreak, mode: AirMode, hooks: AirHooks)
     const introAt = mode === 'hold' && station.talkOverIntro && b.plan.intro ? lines.length - 1 : -1;
     for (let i = 0; i < lines.length; i++) {
       if (signal?.aborted) return;
-      if (i === introAt) await player.introNext(duck);
+      const dependent = !!slot && aboutHandoff(lines[i]!.text, i === lines.length - 1, slot);
+      // A late recording may keep its banter over the right track, but not its future-tense intro.
+      const omit = () => dependent && (mode === 'over' || !stillNext(slot!, player));
+      if (omit()) { lines[i] = { ...lines[i]!, text: '' }; continue; }
+      handingOff = dependent;
+      // Start the music on schedule, even if the final voice clip is still loading.
+      if (i === introAt) {
+        startingIntro = true;
+        await player.introNext(duck);
+        overIntro = true;
+        startingIntro = false;
+        check();
+        if (signal?.aborted) return;
+      }
       const pick = await lineFor(b, i, retimed);
       if (pick === null) {
         // nothing left to say without the time: the line is left out (and out of the log)
         lines[i] = { ...lines[i]!, text: '' };
+        handingOff = false;
         continue;
       }
       if (pick) lines[i] = { ...lines[i]!, text: pick.text };
       const line = lines[i]!;
       const host = byId.get(line.hostId) ?? b.hosts[0];
-      const clip = await clipFor(pick ? pick.clip : clips[i]!, host ? () => speak(deviceStandIn(host), line.text) : undefined, b);
+      const source = pick ? pick.clip : clips[i]!;
+      // If this clip missed the start of the song, don't play a delayed “up next”
+      // or wait for a substitute voice. The track is already starting on its own.
+      if (slot && i === introAt && !(await settled(source))) {
+        lines[i] = { ...line, text: '' };
+        handingOff = false;
+        continue;
+      }
+      const clip = await clipFor(source, host ? () => speak(deviceStandIn(host), line.text) : undefined, b);
       if (signal?.aborted) return;
+      if (slot && i === introAt && player.state.status === 'loading') {
+        // Never name a service track over its intro until the adapter accepts it.
+        await new Promise<void>(resolve => {
+          const offState = player.on('state', () => { if (player.state.status !== 'loading' || !usable()) finish(); });
+          const finish = () => { offState(); signal?.removeEventListener('abort', finish); resolve(); };
+          signal?.addEventListener('abort', finish, { once: true });
+        });
+      }
+      if (i !== introAt && omit()) { lines[i] = { ...line, text: '' }; handingOff = false; continue; }
+      if (signal?.aborted || !usable()) return;
       hooks.onLine(line, i);
-      await playWithActivity(clip, host?.language, mode);
+      await playWithActivity(clip, host?.language, mode, () => { if (!signal?.aborted) hooks.onConfirmed?.(line,i); });
+      handingOff = false;
+      if (signal?.aborted) return;
       hooks.onLineEnd?.(line, i);
       if (i < lines.length - 1) await sleep(lines[i + 1]!.hostId === line.hostId ? 150 : 260, signal);
     }
@@ -218,6 +267,7 @@ export async function airBreak(b: PreparedBreak, mode: AirMode, hooks: AirHooks)
     const service = ['youtube', 'spotify'].includes(s.queue[s.index + 1]?.source ?? '');
     await sleep(mode === 'hold' && introAt < 0 ? (service ? 0 : 250) : 120, signal);
   } finally {
+    off?.();
     signal?.removeEventListener('abort', stop);
     if (mode === 'over') player.unduck(900);
     if (mode === 'anyapp') await audioFocus.release().catch(() => undefined);

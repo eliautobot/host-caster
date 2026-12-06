@@ -72,9 +72,9 @@ function OptionList<V extends string>({ options, value, onChange, label }: { opt
 /** The Host-Caster Voices choice, by plan: what is included now, or which plans include it. */
 function voicesText(plan: BillingStatus | undefined, plansOffered: boolean): string {
   const premiumPlan = plan?.plans.find((p) => p.includes.premium);
-  if (plan?.includes.premium) return 'Included with your plan: 21 premium ElevenLabs voices, plus 36 natural voices in 21 languages.';
+  if (plan?.includes.premium) return 'Included with your plan: 21 premium ElevenLabs voices for the lead host, plus 44 natural voices in 21 languages.';
   if (plan?.includes.voices) {
-    return `Included with your plan. Natural voices in 21 languages.${premiumPlan && plansOffered ? ` Premium ElevenLabs voices come with ${premiumPlan.name}.` : ''}`;
+    return `Included with your plan. Natural voices in 21 languages.${premiumPlan && plansOffered ? ` Lead-host ElevenLabs voices come with ${premiumPlan.name}.` : ''}`;
   }
   return `Included with the ${premiumPlan ? 'Voices, Everything and Premium plans' : 'Voices or Everything plan'}. Natural voices in 21 languages.`;
 }

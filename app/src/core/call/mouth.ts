@@ -15,6 +15,7 @@ const SENTENCE_TIMEOUT_MS = 9000;
 const AHEAD = 2;
 
 export interface MouthOptions {
+  stationId?: string;
   /** measured: a sentence's voice took this long (ms) */
   onVoiced?: (ms: number) => void;
 }
@@ -30,7 +31,7 @@ export function hostsMouth(hosts: Host[], opts: MouthOptions = {}): Mouth {
     if (!p) {
       const host = byId.get(hostId) ?? hosts[0]!;
       const t0 = Date.now();
-      p = speak(host, text, { timeoutMs: SENTENCE_TIMEOUT_MS })
+      p = speak(host, text, { stationId: opts.stationId, timeoutMs: SENTENCE_TIMEOUT_MS })
         .then((c) => {
           opts.onVoiced?.(Date.now() - t0);
           return c;

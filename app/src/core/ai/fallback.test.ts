@@ -208,3 +208,19 @@ describe('per-device choices', () => {
     expect(cloudCalls.at(-1)).toBe('https://api.openai.com/v1/audio/speech');
   });
 });
+
+it('a saved ElevenLabs voice is station-specific, including when reached as a fallback', async () => {
+  const [station] = await db.stations.toArray();
+  const base = STARTER_HOSTS[0]!;
+  const h: Host = { ...base, id: 'host', createdAt: T, updatedAt: T, voice: {...base.voice, voiceProviderId: 'el', voiceId: 'chosen'} };
+  await db.voices.put({...cloudVoice, id:'el', kind:'elevenlabs', baseUrl:'https://example.invalid'});
+  await db.stations.bulkPut([{...station!, id:'one', hostIds:['host','other']}, {...station!, id:'two', hostIds:['other','host']}]);
+  const line = 'Say all of these words.';
+  expect(await speak(h,line,{stationId:'two'})).toMatchObject({kind:'device', text:line, voiceId:''});
+  expect(cloudCalls).toHaveLength(0);
+  expect((await speak(h,line,{stationId:'one'})).kind).toBe('audio');
+  expect(cloudCalls).toHaveLength(1);
+  await db.voices.put({...kokoro, fallbackId:'el'});
+  expect(await speak({...h, voice:{...h.voice,voiceProviderId:'kokoro'}},line,{stationId:'two'})).toMatchObject({kind:'device',text:line});
+  expect(cloudCalls).toHaveLength(1);
+});

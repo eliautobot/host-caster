@@ -16,7 +16,7 @@ export interface VoicePreset {
 
 /** Host-Caster Voices (online edition only): the service's curated voices, included with a plan. */
 export const HOSTCASTER_VOICES_PRESET: VoicePreset = {
-  id: 'hostcaster', name: 'Host-Caster Voices', kind: 'hostcaster', baseUrl: '', model: '', keyRequired: false, defaultVoice: 'voxtral-sheila',
+  id: 'hostcaster', name: 'Host-Caster Voices', kind: 'hostcaster', baseUrl: '', model: '', keyRequired: false, defaultVoice: 'qwen-betty',
   note: 'Included with the Voices, Everything and Premium plans. The Premium plan adds 21 ElevenLabs voices with their own monthly allowance.',
 };
 

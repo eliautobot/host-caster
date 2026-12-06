@@ -25,6 +25,7 @@ import { stationHost } from './notionWrite';
 import type { SongRequest } from './requests';
 import type { FocusTurn } from './focusLines';
 import { writeBreak, writeMode, type WriteMode, type WrittenBreak } from './writer';
+import { publicShow, readShow, selectShow } from './showMemory';
 import { tagLines } from './lineItems';
 import { noteVoiceMs, planAirTime, type RelativeTime, type TimeLine } from './airtime';
 
@@ -196,6 +197,10 @@ async function prepareWith(input: PrepareInput, t0: number, hosts: Host[], brain
   // what the hosts remember: the patterns steer the plan, then the cards and the journal for its topics
   packet.memory = { facts: [], recently: [], ids: [], quieter: await quieterNow(airAt).catch(() => []) };
   const plan = planBreak(station, packet, packet.recentBreaks, { kind: input.kind, callIn: input.callIn, hostCount: hosts.length, request: input.request, focus: input.focus, notion: input.notion, followUp, memory: input.memory, action: input.action, now: airAt });
+  if (publicShow(plan)) {
+    const entries = await readShow(station.id).catch(() => []);
+    packet.showBrief = selectShow(entries, hosts.map(h=>h.id), airAt, [packet.songBefore?.title, packet.songBefore?.artist, packet.songAfter?.title, packet.songAfter?.artist, station.name].filter(Boolean).join(' '));
+  }
   packet.memory = await memoryBrief(packet, { keys: plan.items.map((i) => i.key), callIn: input.callIn, opening: plan.kind === 'opening', now: airAt }).catch(() => packet.memory);
   // Your list: a reminder whose time came, a follow-up, something due soon, the morning rundown (bounded per hour)
   try {
@@ -275,7 +280,7 @@ async function prepareWith(input: PrepareInput, t0: number, hosts: Host[], brain
     const host = byId.get(line.hostId) ?? hosts[0]!;
     try {
       const t = Date.now();
-      const clip = await speak(host, line.text, { signal, timeoutMs: voiceBudget });
+      const clip = await speak(host, line.text, { stationId: station.id, signal, timeoutMs: voiceBudget });
       noteVoiceMs(host, Date.now() - t);
       return clip;
     } catch (err) {

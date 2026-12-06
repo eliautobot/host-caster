@@ -52,7 +52,8 @@ function baseHeadersHook() {
 }
 
 const CORS_HEADERS = 'authorization, content-type, x-hostcaster, range, accept, mcp-protocol-version, mcp-session-id';
-const CORS_EXPOSE = 'content-range, content-length, accept-ranges, content-type';
+/** x-hostcaster-*: which Host-Caster voice spoke a line, the one it stood in for, and why the backup voice spoke */
+const CORS_EXPOSE = 'content-range, content-length, accept-ranges, content-type, x-hostcaster-voice, x-hostcaster-stand-in, x-hostcaster-fallback';
 
 /**
  * Cross-origin calls come from the native apps (capacitor://localhost, https://localhost) with a bearer token.

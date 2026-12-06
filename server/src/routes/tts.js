@@ -1,5 +1,6 @@
 // POST /api/tts (audio bytes) and /api/tts/voices for OpenAI, ElevenLabs and OpenAI-compatible speech servers
 // (Kokoro, Chatterbox, Qwen3-TTS, Orpheus, openedai-speech ...). Keys come from the user's secrets.
+import { isStationLead } from './stationLead.js';
 import { whenGone } from '../gone.js';
 import { requireUser } from '../auth/session.js';
 import { HttpError } from '../errors.js';
@@ -104,6 +105,9 @@ export async function ttsRoutes(app) {
     if (text.length > 4000) throw new HttpError(400, 'invalid_request', 'text is too long (4000 characters max)');
     const speakReq = {
       text,
+      stationId: req.body?.stationId,
+      hostId: req.body?.hostId,
+      standardOnly: req.body?.standardOnly === true,
       voiceId: String(req.body?.voiceId ?? ''),
       speed: Number(req.body?.speed ?? 1) || 1,
       instructions: typeof req.body?.instructions === 'string' ? req.body.instructions : undefined,
@@ -112,14 +116,18 @@ export async function ttsRoutes(app) {
       // online edition: Host-Caster Voices, included with the plan
       if (!app.included) throw new HttpError(400, 'unsupported_voice', 'Host-Caster Voices are only on the Host-Caster online service');
       const out = await app.included.speak(user.id, speakReq, { signal: whenGone(reply) });
-      // the voice that spoke (a premium voice off the Premium plan speaks as its standard stand-in)
+      // the voice that spoke (a premium voice off the Premium plan speaks as its standard stand-in) and, when it was the
+      // backup (Kokoro) voice, why: 'budget' (the standard month is used up) or 'outage' (the voice's provider failed)
       reply.header('x-hostcaster-voice', out.voiceId);
       if (out.standIn) reply.header('x-hostcaster-stand-in', out.standIn);
+      if (out.fallback) reply.header('x-hostcaster-fallback', out.fallback);
       return reply.type(out.contentType).header('cache-control', 'no-store').send(out.audio);
     }
     if (!['openai', 'elevenlabs', 'openai-compatible'].includes(voice.kind)) {
       throw new HttpError(400, 'unsupported_voice', 'This voice does not run on the server');
     }
+    if ((voice.kind === 'elevenlabs' || /^elevenlabs\//i.test(voice.model ?? '')) && !isStationLead(app, user.id, speakReq.stationId, speakReq.hostId))
+      throw new HttpError(403, 'lead_voice_only', 'Only the station’s lead host can use ElevenLabs.');
     const base = baseOf(app, voice);
     const res = voice.kind === 'elevenlabs' ? await speakEleven(ctx, base, voice, speakReq) : await speakOpenAi(ctx, base, voice, speakReq);
     const type = String(res.headers['content-type'] ?? 'audio/mpeg');

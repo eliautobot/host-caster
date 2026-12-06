@@ -4,6 +4,7 @@ import { isRoutableUrl, type AudioGraph } from './graph';
 export class VoiceChannel {
   private routedEl?: HTMLAudioElement;
   private directEl?: HTMLAudioElement;
+  private version = 0;
   private stopCurrent?: () => void;
   /** a clip is playing right now */
   playing = false;
@@ -16,8 +17,9 @@ export class VoiceChannel {
   ) {}
 
   /** Plays `src` and resolves when it ends (or is stopped). Rejects when the clip cannot play. */
-  async play(src: Blob | string): Promise<void> {
+  async play(src: Blob | string, onCompleted?: () => void): Promise<void> {
     this.stop();
+    const version = this.version;
     const url = typeof src === 'string' ? src : URL.createObjectURL(src);
     const owned = typeof src !== 'string';
     const routable = Boolean(this.graph?.supported) && isRoutableUrl(url);
@@ -35,6 +37,10 @@ export class VoiceChannel {
       el = this.directEl ??= new Audio();
       el.volume = Math.max(0, Math.min(1, this.level()));
     }
+    if (this.version !== version) {
+      if (owned) URL.revokeObjectURL(url);
+      return;
+    }
     el.setAttribute('playsinline', '');
 
     try {
@@ -42,11 +48,13 @@ export class VoiceChannel {
         const cleanup = () => {
           el.removeEventListener('ended', onEnd);
           el.removeEventListener('error', onErr);
+          if (this.version !== version) return;
           this.stopCurrent = undefined;
           this.setPlaying(false);
         };
         const onEnd = () => {
           cleanup();
+          onCompleted?.();
           resolve();
         };
         const onErr = () => {
@@ -74,6 +82,7 @@ export class VoiceChannel {
 
   stop(): void {
     this.stopCurrent?.();
+    this.version++;
   }
 
   private setPlaying(on: boolean) {

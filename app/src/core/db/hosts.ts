@@ -50,5 +50,5 @@ export async function saveStation(station: Draft<Station> | Station): Promise<St
 }
 
 export function deleteStation(id: string): Promise<void> {
-  return db.stations.delete(id);
+  return db.transaction('rw',db.stations,db.kv, async()=>{ await db.stations.delete(id); await db.kv.delete('show-memory:'+id); });
 }

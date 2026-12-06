@@ -74,6 +74,12 @@ export class Player {
   private loadedId?: string;
   private startedId?: string;
   private token = 0;
+  /** A selected queue occurrence, not a song ID: jumping away and back is a different visit. */
+  private visit = 0;
+  get playbackVisit(): number { return this.visit; }
+  get followingTrack(): Track | undefined {
+    return this.q.items[Q.nextIndex(this.q.items.length, this.q.index, this.repeat, true)];
+  }
   private nearendFired = false;
   private crossfadeMs = 0;
   private fading?: PlayerAdapter;
@@ -210,11 +216,16 @@ export class Player {
 
   /** Next track. During a break, the first press skips the break. */
   async next(): Promise<void> {
-    if (this.holds.running) {
+    if (this.holds.running && !this.holds.aborted) {
+      const between = this.holds.between;
       this.holds.abort('skip');
       this.emitter.emit('breakskip', undefined);
+      // Once the intro started, the first press dismisses only the voice. Otherwise
+      // advance synchronously; another Next in this same tick belongs to the NEW song.
+      if (between) await this.advance(false);
       return;
     }
+    this.holds.clear();
     const s = this._state;
     if (s.track && !s.live) this.emitter.emit('userskip', { track: s.track, positionMs: s.positionMs, durationMs: s.durationMs });
     await this.advance(false);
@@ -278,14 +289,14 @@ export class Player {
   }
 
   /** Play a voice clip over the music; resolves when it finishes (or is stopped). */
-  async playVoice(src: Blob | string): Promise<void> {
+  async playVoice(src: Blob | string, onCompleted?: () => void): Promise<void> {
     this.voiceChannel ??= new VoiceChannel(
       this.graph,
       () => this.holds.activity(),
       () => (this.mixer.muted ? 0 : this.mixer.volume),
     );
     this.holds.activity();
-    await this.voiceChannel.play(src);
+    await this.voiceChannel.play(src,onCompleted);
   }
 
   /**
@@ -622,6 +633,7 @@ export class Player {
       opts = { ...opts, autoplay: false, wait: true };
     }
     const token = ++this.token;
+    this.visit++;
     this.q = { ...this.q, index };
     this.finishFade();
     const adapter = this.adapterFor(track);
@@ -784,6 +796,7 @@ export class Player {
     this.loadedId = next.id;
     this.startedId = undefined;
     this.nearendFired = false;
+    this.visit++;
     this.q = { ...this.q, index: i };
     this.set({ track: next, index: i, positionMs: 0, durationMs: next.durationMs, live: false });
     this.mixer.attach(other);
@@ -810,6 +823,8 @@ export class Player {
   }
 
   private endOfQueue() {
+    this.visit++;
+    this.token++;
     this.active?.pause();
     this.loadedId = undefined;
     this.q = { ...this.q, index: 0 };
@@ -820,6 +835,7 @@ export class Player {
   }
 
   private stopAll() {
+    this.visit++;
     this.token++;
     this.active?.pause();
     this.active?.unload?.();

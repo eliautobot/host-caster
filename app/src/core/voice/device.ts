@@ -71,11 +71,11 @@ const NATIVE_SPEECH_SLACK_MS = 8000;
 const STUCK = Symbol('stuck');
 
 /** Speaks `text` live; resolves when done (or after a safety timeout so a stuck engine never stalls the show). */
-export async function speakOnDevice(opts: { text: string; voiceId: string; rate: number; pitch: number; lang?: string }): Promise<void> {
+export async function speakOnDevice(opts: { text: string; voiceId: string; rate: number; pitch: number; lang?: string; onCompleted?: ()=>void }): Promise<void> {
   if (isNative) {
     // an engine that never reports the line done (its service went away while the app slept) must not hold the break
     // or every break after it: give up after the line's length with room to spare, and stop the engine
-    const said = nativeTts.speak({ text: opts.text, voiceId: opts.voiceId || undefined, language: opts.lang, rate: opts.rate, pitch: opts.pitch });
+    const said = nativeTts.speak({ text: opts.text, voiceId: opts.voiceId || undefined, language: opts.lang, rate: opts.rate, pitch: opts.pitch, onCompleted:opts.onCompleted });
     const words = opts.text.split(/\s+/).filter(Boolean).length;
     const limit = (words / (2.6 * Math.max(0.5, Math.min(2, opts.rate || 1)))) * 1000 + NATIVE_SPEECH_SLACK_MS;
     if ((await settleWithin(said, limit, STUCK)) === STUCK) await nativeTts.stop().catch(() => undefined);
@@ -83,8 +83,9 @@ export async function speakOnDevice(opts: { text: string; voiceId: string; rate:
   }
   const s = synth();
   if (!s) throw new Error('This browser cannot speak');
-  const voice = await pickVoice(opts.voiceId, opts.lang ?? 'en');
   const token = cancelled;
+  const voice = await pickVoice(opts.voiceId, opts.lang ?? 'en');
+  let complete = true;
   for (const part of chunkSentences(opts.text)) {
     if (token !== cancelled) return;
     await new Promise<void>((resolve) => {
@@ -94,14 +95,16 @@ export async function speakOnDevice(opts: { text: string; voiceId: string; rate:
       u.rate = Math.max(0.5, Math.min(2, opts.rate || 1));
       u.pitch = Math.max(0, Math.min(2, opts.pitch || 1));
       const words = part.split(/\s+/).length;
-      const safety = setTimeout(resolve, (words / (2.6 * u.rate)) * 1000 + 4000);
-      u.onend = u.onerror = () => {
+      const safety = setTimeout(() => { complete=false; resolve(); }, (words / (2.6 * u.rate)) * 1000 + 4000);
+      u.onerror = () => { complete=false; clearTimeout(safety); resolve(); };
+      u.onend = () => {
         clearTimeout(safety);
         resolve();
       };
       s.speak(u);
     });
   }
+  if (complete && token===cancelled) opts.onCompleted?.();
 }
 
 export function stopDeviceSpeech(): void {

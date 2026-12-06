@@ -5,7 +5,7 @@ import { chosenVoiceId, thisDevice } from '../ai/choices';
 import { fallbackIdFor, markFellBack } from '../ai/fallback';
 import { getSettings } from '../db/profile';
 import { api, ttsProxy } from '../api';
-import { getVoiceProvider } from '../db';
+import { getStation, getVoiceProvider } from '../db';
 import { player } from '../player';
 import { DEVICE_VOICE_ID, type Host, type VoiceClip, type VoiceOption, type VoiceProvider } from '../types';
 import { listDeviceVoices, speakOnDevice, stopDeviceSpeech } from './device';
@@ -15,12 +15,18 @@ import { speechText, voiceInstructions } from './style';
 const ELEVEN_DEFAULT_VOICE = '21m00Tcm4TlvDq8ikWAM'; // "Rachel", a premade voice every account has
 
 export interface SpeakOptions {
+  stationId?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
 
 function deviceClip(host: Host, text: string): VoiceClip {
   return { kind: 'device', text, voiceId: host.voice.voiceId, rate: host.voice.speed || 1, pitch: host.voice.pitch || 1 };
+}
+
+const isEleven = (p: VoiceProvider) => p.kind === 'elevenlabs' || /^elevenlabs\//i.test(p.model ?? '');
+class LeadVoiceOnly extends ProviderError {
+  constructor() { super('Only the station’s lead host can use ElevenLabs.'); }
 }
 
 const baseOf = (p: VoiceProvider) =>
@@ -30,6 +36,11 @@ const clamp = (x: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, x
 
 /** Synthesizes one line in the host's voice with a given provider. */
 export async function synthesize(provider: VoiceProvider, host: Host, text: string, opts: SpeakOptions = {}): Promise<Blob> {
+  const scoped = provider.kind === 'hostcaster' || isEleven(provider);
+  const stationId = scoped ? opts.stationId ?? (await getSettings()).activeStationId : undefined;
+  const localLead = Boolean(scoped && stationId && (await getStation(stationId))?.hostIds[0] === host.id);
+  if (isEleven(provider) && !localLead)
+    throw new LeadVoiceOnly();
   const input = speechText(text);
   const fo = { signal: opts.signal, timeoutMs: opts.timeoutMs ?? 40_000 };
   const speed = host.voice.speed || 1;
@@ -38,7 +49,7 @@ export async function synthesize(provider: VoiceProvider, host: Host, text: stri
   if ((provider.transport === 'server' && !routesItself('voice', provider)) || provider.kind === 'hostcaster') {
     if (!api.available) throw new ProviderError(`${provider.name} runs through your Host-Caster server, which is not reachable`);
     return ttsProxy.speak(
-      { voiceProviderId: provider.id, voiceId: host.voice.voiceId, text: input, speed, instructions: voiceInstructions(host) },
+      { ...(scoped ? { stationId, hostId: host.id, ...(localLead ? {} : { standardOnly: true }) } : {}), voiceProviderId: provider.id, voiceId: host.voice.voiceId, text: input, speed, instructions: voiceInstructions(host) },
       { signal: mergeSignal(fo), provider },
     );
   }
@@ -98,19 +109,25 @@ export async function speak(host: Host, text: string, opts: SpeakOptions = {}): 
   try {
     return { kind: 'audio', blob: await synthesize(provider, voiced, text, opts) };
   } catch (err) {
+    if (err instanceof LeadVoiceOnly) return deviceClip(speakingFor(host, original, DEVICE_VOICE_ID), speechText(text));
     const fb = fallbackIdFor(provider, err);
     if (!fb) throw err;
     markFellBack('voice', provider.id);
     const other = fb === DEVICE_VOICE_ID ? undefined : await getVoiceProvider(fb);
     if (!other || other.kind === 'device') return deviceClip(speakingFor(host, original, DEVICE_VOICE_ID), speechText(text));
-    return { kind: 'audio', blob: await synthesize(other, speakingFor(voiced, provider, other), text, opts) };
+    try {
+      return { kind: 'audio', blob: await synthesize(other, speakingFor(voiced, provider, other), text, opts) };
+    } catch (err) {
+      if (err instanceof LeadVoiceOnly) return deviceClip(speakingFor(host, original, DEVICE_VOICE_ID), speechText(text));
+      throw err;
+    }
   }
 }
 
 /** Plays a clip over the music (audio through the player's voice gain; device clips spoken live). */
-export async function playClip(clip: VoiceClip, lang?: string): Promise<void> {
-  if (clip.kind === 'audio') return player.playVoice(clip.blob);
-  return speakOnDevice({ text: clip.text, voiceId: clip.voiceId, rate: clip.rate, pitch: clip.pitch, lang });
+export async function playClip(clip: VoiceClip, lang?: string, onCompleted?: () => void): Promise<void> {
+  if (clip.kind === 'audio') return player.playVoice(clip.blob,onCompleted);
+  return speakOnDevice({ text: clip.text, voiceId: clip.voiceId, rate: clip.rate, pitch: clip.pitch, lang, onCompleted });
 }
 
 let preview: HTMLAudioElement | undefined;
@@ -148,7 +165,9 @@ export async function listVoices(provider: VoiceProvider | typeof DEVICE_VOICE_I
     return (await ttsProxy.voices(provider.id, provider)).voices.map((v) => ({
       id: v.id,
       name: v.name,
+      provider: v.provider,
       language: v.language,
+      languages: Array.isArray(v.languages) ? v.languages.filter((x) => typeof x === 'string') : undefined,
       gender: v.gender === 'female' || v.gender === 'male' || v.gender === 'neutral' ? v.gender : undefined,
       ...(v.premium ? { premium: true } : {}),
       ...(Array.isArray(v.replaces) && v.replaces.length ? { replaces: v.replaces.filter((r): r is string => typeof r === 'string') } : {}),
@@ -193,9 +212,9 @@ const PREVIEW_LINES = [
 ];
 
 /** Speaks a short line in the host's voice and style, on its own (no music needed). */
-export async function previewVoice(host: Host, text?: string): Promise<void> {
+export async function previewVoice(host: Host, text?: string, stationId?: string): Promise<void> {
   const line = text ?? PREVIEW_LINES[Math.floor(Math.random() * PREVIEW_LINES.length)]!(host);
-  const clip = await speak(host, line);
+  const clip = await speak(host, line, { stationId });
   await playStandalone(clip, host.language);
 }
 

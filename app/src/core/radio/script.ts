@@ -1,5 +1,6 @@
 // Turns model output into clean, speakable break lines mapped to hosts. Tolerant: JSON in any common shape, code
 // fences, prose around it, or plain "Name: text" lines.
+import { takeShowCue } from './showMemory';
 import { extractJson } from '../ai/json';
 import type { BreakLine, Host } from '../types';
 import { refIds, takeTags } from './lineItems';
@@ -128,15 +129,18 @@ export function parseScript(raw: string, hosts: Host[], maxLines = 10, ids: read
     const host = (who && matchHost(who, hosts)) || hosts[next % hosts.length]!;
     const tags = takeTags(text, ids);
     const items = [...new Set([...tags.items, ...fields])];
-    const clean = cleanLine(tags.text, names);
+    const show = takeShowCue(tags.text);
+    const clean = cleanLine(show.text, names);
     // a line in any script counts (Cyrillic, Greek, Arabic, CJK...): only a line with no letter or digit at all goes
     if (!clean || !hasWordChar(clean)) return;
     // the same host twice in a row: join into one line
     const prev = out[out.length - 1];
     if (prev && prev.hostId === host.id && hosts.length > 1) {
+      if (show.cue) prev.showCue = show.cue;
+      if (show.answered && show.cue!=='reply') prev.answered=true;
       prev.text = `${prev.text} ${clean}`;
       if (items.length) prev.items = [...new Set([...(prev.items ?? []), ...items])];
-    } else out.push({ hostId: host.id, text: clean, ...(items.length ? { items } : {}) });
+    } else out.push({ hostId: host.id, text: clean, ...(show.answered && show.cue!=='reply'?{answered:true}:{}), ...(show.cue ? {showCue: show.cue} : {}), ...(items.length ? { items } : {}) });
     next = hosts.indexOf(host) + 1;
   };
 
@@ -194,19 +198,26 @@ export function dropEcho(text: string, transcript: string[]): string {
 }
 
 /** One line from turn-by-turn generation. */
-export function parseTurn(raw: string, speaker: Host, hosts: Host[], transcript: string[] = []): string {
+export function parseTurn(raw: string, speaker: Host, hosts: Host[], transcript: string[] = [], onCue?: (c: NonNullable<BreakLine["showCue"]>)=>void, onReply?:()=>void): string {
   const j = extractJson(raw);
   let text = raw;
   if (j && typeof j === 'object') {
     const o = j as Record<string, unknown>;
+    const claimed=o.host??o.speaker??o.name;
+    if(typeof claimed==='string' && matchHost(claimed,hosts)?.id!==speaker.id) throw new Error('The model wrote for another host.');
     const lines = rawLines(j);
-    const first = lines?.find((l) => matchHost(String(l.host ?? l.speaker ?? ''), hosts)?.id === speaker.id) ?? lines?.[0];
+    const first = lines?.find((l) => matchHost(String(l.host ?? l.speaker ?? ''), hosts)?.id === speaker.id) ?? lines?.find(l=>!l.host&&!l.speaker&&!l.name);
+    if(lines?.length && !first)throw new Error('The model wrote for another host.');
     text = String(o.text ?? o.line ?? first?.text ?? first?.line ?? raw);
   }
   // models sometimes continue with the other host's turn: keep only the speaker's part
   const others = hosts.filter((h) => h.id !== speaker.id).map((h) => escapeRe(h.name));
+  if(others.length && new RegExp('^\\s*\\**(?:'+others.join('|')+')\\**\\s*:', 'iu').test(text))throw new Error('The model wrote for another host.');
   if (others.length) text = text.split(new RegExp(`\\n\\s*\\**(?:${others.join('|')})\\**\\s*:`, 'i'))[0]!;
-  const clean = dropEcho(cleanLine(text, hosts.map((h) => h.name)), transcript);
+  const show = takeShowCue(text);
+  if (show.cue) onCue?.(show.cue);
+  if (show.answered) onReply?.();
+  const clean = dropEcho(cleanLine(show.text, hosts.map((h) => h.name)), transcript);
   if (!clean || !hasWordChar(clean)) throw new Error(`${speaker.name}'s brain returned nothing to say`);
   return clean;
 }

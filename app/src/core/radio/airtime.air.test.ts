@@ -38,10 +38,11 @@ vi.mock('../voice/voice', () => ({
     return { kind: 'device', text, voiceId: '', rate: 1, pitch: 1 };
   },
   // a clip plays as long as it takes to say
-  playClip: async (clip: VoiceClip) => {
+  playClip: async (clip: VoiceClip, _lang?: string, onCompleted?:()=>void) => {
     const text = clip.kind === 'device' ? clip.text : '';
     said.push({ text, at: Date.now() });
     await new Promise((r) => setTimeout(r, estimateSpeechMs(text) * playScale));
+    onCompleted?.();
   },
 }));
 
@@ -184,6 +185,17 @@ describe('the time-teller on air (fake clock)', () => {
     // the host comes in over the ident ~0.5 s after the duck; the music comes back after the line
     expect(said[0]!.at - mixer[0]!.at).toBeGreaterThanOrEqual(400);
     expect(mixer[1]!.at).toBeGreaterThanOrEqual(said[0]!.at + estimateSpeechMs(text));
+  });
+
+  it('confirms only the first finished line when the station is stopped during the second', async () => {
+    const lines=[{hostId:maya.id,text:'Jules, what do you hear?'},{hostId:jules.id,text:'Listen to the drums.'}];
+    const b={...written(lines),lines,clips:lines.map(l=>device(l.text)),timeLine:undefined,relative:undefined};
+    const controller=new AbortController(), heard:string[]=[];
+    const done=airBreak(b,'over',{signal:controller.signal,chime:false,onConfirmed:l=>heard.push(l.text),onLine:(_,i)=>{
+      if(i===1) setTimeout(()=>controller.abort(),10);
+    }});
+    await vi.runAllTimersAsync(); await done;
+    expect(heard).toEqual([lines[0]!.text]);
   });
 
   it("this device's voice: lines far shorter than measured, the time line is said again for its real moment", async () => {

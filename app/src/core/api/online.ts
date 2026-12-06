@@ -7,7 +7,8 @@ import { api, request } from './client';
 import { auth, usesBearer } from './auth';
 
 export type PlanId = PlanInfo['id'];
-export type MeterCategory = 'brain' | 'voice' | 'premium';
+/** lite = the backup voices: they speak when Host-Caster Voices are used up for the month (or out for a moment) */
+export type MeterCategory = 'brain' | 'voice' | 'premium' | 'lite' | 'decision';
 
 export interface UsageMeter {
   included: boolean;

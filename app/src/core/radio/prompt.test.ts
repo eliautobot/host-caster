@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { hosts, NOW, packet, pastBreak, settled, station } from './fixtures';
+import { FUN_FACTS } from './facts';
 import { planBreak } from './planner';
 import { buildScriptPrompt, buildTurnPrompt, factsSheet, scriptMaxTokens } from './prompt';
 
@@ -100,4 +101,17 @@ describe('prompt builder', () => {
   it('budgets tokens by length', () => {
     expect(scriptMaxTokens(2, 'short')).toBeLessThan(scriptMaxTokens(8, 'long'));
   });
+});
+
+it('offers original trivia only in planned slots and never supplies a fallback fact to either AI writer', () => {
+  const st = station(), hs = hosts(2), ctx = packet();
+  const base = plan(ctx);
+  for (const enabled of [false, true]) {
+    const pl = { ...base, items: enabled ? [{ segment: 'funFacts' as const, key: 'fact:2' }] : [] };
+    for (const prompt of [buildScriptPrompt(st, hs, pl, ctx), buildTurnPrompt(st, hs, hs[0]!, pl, ctx, [], 0)]) {
+      expect(prompt.user.includes('Optional music trivia')).toBe(enabled);
+      expect(prompt.system.includes('only exception')).toBe(enabled);
+      for (const fact of FUN_FACTS) expect(prompt.user).not.toContain(fact);
+    }
+  }
 });

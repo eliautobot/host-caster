@@ -15,6 +15,7 @@ export interface DeviceVoice {
 }
 
 export interface SpeakOptions {
+  onCompleted?: ()=>void;
   text: string;
   voiceId?: string;
   /** BCP-47, used when no voice is picked (default: the voice's language, else en-US) */
@@ -34,6 +35,7 @@ interface RawVoice {
   localService: boolean;
 }
 
+let speechVersion = 0;
 let voiceCache: RawVoice[] | undefined;
 const pending = new Set<() => void>();
 
@@ -102,6 +104,7 @@ export const nativeTts = {
   async speak(opts: SpeakOptions): Promise<void> {
     const text = opts.text.trim();
     if (!text) return;
+    const version = ++speechVersion;
     let voice = -1;
     let language = opts.language;
     if (opts.voiceId) {
@@ -116,6 +119,7 @@ export const nativeTts = {
         language = list[i]!.lang;
       }
     }
+    if (version !== speechVersion) return;
     // a new utterance flushes the old one; the engine then never reports it done, so settle it here
     settlePending();
     await new Promise<void>((resolve, reject) => {
@@ -124,7 +128,7 @@ export const nativeTts = {
         resolve();
       };
       pending.add(done);
-      whenReady(() =>
+      whenReady(() => version !== speechVersion ? Promise.resolve() :
         TextToSpeech.speak({
           text,
           lang: language || 'en-US',
@@ -135,7 +139,7 @@ export const nativeTts = {
           category: 'playback',
           queueStrategy: QueueStrategy.Flush,
         }),
-      ).then(done, (err: unknown) => {
+      ).then(() => { if(pending.has(done)) opts.onCompleted?.(); done(); }, (err: unknown) => {
         pending.delete(done);
         reject(err instanceof Error ? err : new Error(String((err as { message?: string })?.message ?? err)));
       });
@@ -143,6 +147,7 @@ export const nativeTts = {
   },
 
   async stop(): Promise<void> {
+    speechVersion++;
     settlePending();
     await TextToSpeech.stop().catch(() => {});
   },

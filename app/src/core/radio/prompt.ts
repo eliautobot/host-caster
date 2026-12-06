@@ -11,7 +11,8 @@ import { MEMORY_RULE, memorySheet } from '../memory/brief';
 import { LIST_RULE, listSheet } from '../tracker/brief';
 import { ANSWERS_HEAD, ANSWERS_RULE } from '../tracker/quickAnswer';
 import { TAG_RULE, taggedListLines } from './lineItems';
-import { DAY_SEGMENTS, factFor, noteKey, requestIsNext, type BreakPlan } from './planner';
+import { showInstructions } from './showMemory';
+import { DAY_SEGMENTS, noteKey, requestIsNext, type BreakPlan } from './planner';
 import { focusFact, focusTurnFact } from './focusLines';
 import { emailSpoken, eventSpoken, fitsPartOfDay, PART_OF_DAY_WORDS, weatherSpoken, whenSpoken } from './speakable';
 import { TIME_SLOT } from './airtime';
@@ -52,11 +53,16 @@ const MIX_SONGS = [
   "The listener's day comes first: the song gets one short sentence, title and artist only.",
 ];
 
+const triviaSlot = (plan?: BreakPlan) => Boolean(plan?.items.some(i => i.segment === 'funFacts'));
+
 const RULES = (packet: ContextPacket, words: number, plan?: BreakPlan) =>
   [
     'This is spoken audio, read aloud by a voice engine. Write how people talk on the radio: short sentences, contractions, natural rhythm.',
     'No markdown, no emojis, no lists, no hashtags, no stage directions, no sound effects, no (laughs) or *actions*.',
-    'Use only the facts in FACTS. Never invent times, dates, weather, events, messages, headlines, chart positions or song trivia. If something is not in FACTS, do not mention it.',
+    triviaSlot(plan)
+      ? 'Use only the facts in FACTS for the listener, station, playlist, and current events. The optional music trivia described in the task is the only exception.'
+      : 'Use only the facts in FACTS. Never invent times, dates, weather, events, messages, headlines, chart positions or song trivia. If something is not in FACTS, do not mention it.',
+    packet.showBrief ? 'SHOW CONTINUITY is part of FACTS only as a record of earlier host dialogue. It is not evidence of current events or listener details.' : '',
     plan && !plan.items.some((i) => PERSONAL.has(i.segment))
       ? packet.memory?.facts.length
         ? 'Apart from WHAT YOU KNOW ABOUT THE LISTENER, FACTS has nothing about the listener\'s plans: do not invent reminders, appointments, plans, messages or family.'
@@ -80,7 +86,7 @@ const RULES = (packet: ContextPacket, words: number, plan?: BreakPlan) =>
       : '',
     'When there are two or more hosts, they talk to each other by name, react to what was just said and hand off naturally, like a real morning show.',
     `Talk to one listener${packet.listener.callMe ? `, ${packet.listener.callMe}` : ''}, warmly. Use their name at most once per break.`,
-    'Do not repeat lines, jokes or openers from RECENT BREAKS, and never take facts from them: their times are out of date. Facts come only from FACTS. Sound fresh every time.',
+    'Do not repeat lines, jokes or openers from RECENT BREAKS, and never take facts from them: their times are out of date. Sound fresh every time.',
     `Keep every line under ${words} words.`,
     'Say each fact once per break: never repeat what another host already said.',
     'Never open or close a break with the same words as a recent break.',
@@ -149,11 +155,6 @@ function topicFacts(plan: BreakPlan, packet: ContextPacket, now: number): string
       case 'reminders': {
         const r = packet.reminders?.find((x) => `reminders:${x.id}` === item.key);
         if (r) out.push(`REMINDER for the listener: ${r.text}, ${whenSpoken(r.at, now)}.`);
-        break;
-      }
-      case 'funFacts': {
-        const f = factFor(plan);
-        if (f) out.push(`FUN FACT (true, you may share it): ${f}`);
         break;
       }
       case 'inbox': {
@@ -250,7 +251,7 @@ function recentSheet(packet: ContextPacket, hosts: Host[]): string {
   return lines.length ? lines.join('\n') : '(none yet: this is the first break of the show)';
 }
 
-function task(plan: BreakPlan, hosts: Host[], packet: ContextPacket): string {
+function task(plan: BreakPlan, hosts: Host[], packet: ContextPacket, scripted = true): string {
   const parts: string[] = [];
   const found = plan.request?.found;
   const next = requestIsNext(plan, packet);
@@ -275,7 +276,8 @@ function task(plan: BreakPlan, hosts: Host[], packet: ContextPacket): string {
   if (plan.memory) parts.push(memoryTask(plan.memory));
   if (plan.action) parts.push(actionTask(plan.action));
   if (plan.outro) parts.push(plan.mix >= 2 ? 'Name what just played (title and artist) in a few words.' : 'Say what just played (title and artist), the way a DJ does after a song.');
-  const topics = plan.items.filter((i) => i.segment !== 'time' && i.segment !== 'headsUp');
+  if (triviaSlot(plan)) parts.push("Optional music trivia: if it fits the conversation, choose one fresh, well-established fact you know about music and tell it naturally in the speaking host's language. Vary the subject and avoid facts already heard, even reworded. If another host already shared trivia, don't add another. If unsure, skip it; never guess or imply a fact is about the current track without knowing that.");
+  const topics = plan.items.filter((i) => i.segment !== 'time' && i.segment !== 'headsUp' && i.segment !== 'funFacts');
   if (topics.length && !plan.rundown) {
     const day = topics.some((i) => DAY_SEGMENTS.has(i.segment));
     parts.push(`Then talk about: ${topics.map((i) => i.segment).join(', ')} (use the matching FACTS)${day && plan.mix >= 2 ? '; this is the heart of the break' : ''}.`);
@@ -286,7 +288,7 @@ function task(plan: BreakPlan, hosts: Host[], packet: ContextPacket): string {
   else if (plan.intro) parts.push(next ? 'End by introducing their request as the next song, so it can start right after the last line.' : 'End by introducing the next song, so it can start right after the last line.');
   else if (plan.kind === 'callin') parts.push(found ? 'Then hand back to the music (their song was already named: do not name it again).' : 'Then hand back to the music.');
   if (plan.items.some((i) => i.segment === 'time')) parts.push(`The last line gives the time check with ${TIME_SLOT} (see TIME CHECK)${plan.intro ? ' and then introduces the next song' : ''}.`);
-  if (hosts.length > 1) parts.push(`${hosts[0]!.name} opens. Every host speaks at least once.`);
+  if (scripted && hosts.length > 1) parts.push(`${hosts[0]!.name} opens. Every host speaks at least once.`);
   return parts.join(' ');
 }
 
@@ -311,6 +313,7 @@ export function buildScriptPrompt(station: Station, lineup: Host[], plan: BreakP
     .join('\n\n');
   const user = [
     `FACTS:\n${factsSheet(plan, packet, station)}`,
+    showInstructions(packet.showBrief, hosts),
     `RECENT BREAKS (already on air, out of date: do not repeat them or reuse their facts):\n${recentSheet(packet, hosts)}`,
     `TASK: Write ${plan.lines} lines. ${task(plan, hosts, packet)}`,
   ].join('\n\n');
@@ -326,6 +329,7 @@ export function buildTurnPrompt(
   packet: ContextPacket,
   transcript: BreakLine[],
   turn: number,
+  separateHistory = false,
 ): Prompt {
   speaker = freshHosts([speaker], packet)[0]!;
   const avoid = avoidList([speaker], packet);
@@ -345,9 +349,10 @@ export function buildTurnPrompt(
   const said = transcript.map((l) => `${names.get(l.hostId) ?? 'Host'}: ${l.text}`).join('\n');
   const user = [
     `FACTS:\n${factsSheet(plan, packet, station)}`,
+    showInstructions(packet.showBrief, hosts),
     `RECENT BREAKS (already on air, out of date: do not repeat them or reuse their facts):\n${recentSheet(packet, hosts)}`,
-    `THE BREAK PLAN: ${task(plan, hosts, packet)}`,
-    said ? `SO FAR IN THIS BREAK:\n${said}` : 'You open the break.',
+    `THE BREAK PLAN: ${task(plan, hosts, packet,false)}`,
+    said && separateHistory ? 'Continue from the attributed dialogue in your chat.' : said ? `SO FAR IN THIS BREAK:\n${said}` : 'You open the break.',
     `Write line ${turn + 1} of ${plan.lines}${last ? ' (the last line' + (plan.intro ? ': introduce the next song' : '') + ')' : ''}. Reply to what was just said if anything was.${requestTurnNote(plan, packet, turn, last)}${timeTurnNote(plan, last)}`,
   ].join('\n\n');
   return { system, user };

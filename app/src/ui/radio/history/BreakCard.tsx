@@ -61,7 +61,7 @@ export function BreakCard({ brk, hosts, station, showStation, compact, onOpen }:
         const host = byId.get(line.hostId) ?? hosts[0];
         if (!host) break;
         setPlaying(i);
-        const clip = await speak(host, line.text);
+        const clip = await speak(host, line.text, { stationId: brk.stationId });
         if (cancel.current) break;
         await playStandalone(clip, host.language);
       }

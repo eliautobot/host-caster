@@ -1,11 +1,11 @@
 // Puts the plan's included AI to work: makes the "Host-Caster AI" brain and the "Host-Caster Voices" engine (once) and
 // gives them to the chosen hosts. Used by onboarding and the plan page after a new plan.
-import { listBrains, listHosts, listVoices, saveBrain, saveHost, saveVoiceProvider } from '@/core/db';
+import { listBrains, listHosts, listStations, listVoices, saveBrain, saveHost, saveVoiceProvider } from '@/core/db';
 import { realBrainId } from '@/core/ai';
 import type { Brain, Host, VoiceProvider } from '@/core/types';
 
 /** Voices handed out in host order (warm female lead, then male, ...). */
-export const INCLUDED_VOICE_ORDER = ['voxtral-sheila', 'voxtral-james', 'voxtral-mary', 'voxtral-david'];
+export const INCLUDED_VOICE_ORDER = ['qwen-betty', 'qwen-brian', 'qwen-luna', 'qwen-eric'];
 /** The same order in premium voices (Premium plan); each one's stand-in is the standard voice at the same place. */
 export const PREMIUM_VOICE_ORDER = ['eleven-sarah', 'eleven-brian', 'eleven-lily', 'eleven-george'];
 
@@ -26,7 +26,7 @@ export async function ensureHostCasterVoices(): Promise<VoiceProvider> {
  * brain or voice engine keep it unless `force`. premium = the plan has premium voices: hosts get those.
  */
 export async function applyIncluded(opts: { brain?: boolean; voices?: boolean; premium?: boolean; hostIds?: string[]; force?: boolean }): Promise<Host[]> {
-  const order = opts.premium ? PREMIUM_VOICE_ORDER : INCLUDED_VOICE_ORDER;
+  const leads = new Set(opts.voices && opts.premium ? (await listStations()).map(station => station.hostIds[0]) : []);
   const hosts = (await listHosts()).filter((h) => !opts.hostIds?.length || opts.hostIds.includes(h.id));
   const brain = opts.brain ? await ensureHostCasterBrain() : undefined;
   const voices = opts.voices ? await ensureHostCasterVoices() : undefined;
@@ -38,7 +38,7 @@ export async function applyIncluded(opts: { brain?: boolean; voices?: boolean; p
     const id = realBrainId(h.brainId);
     if (brain && (opts.force || !id || !known.has(id))) next.brainId = brain.id;
     if (voices && (opts.force || !h.voice.voiceProviderId || h.voice.voiceProviderId === 'device')) {
-      next.voice = { ...next.voice, voiceProviderId: voices.id, voiceId: order[i % order.length]! };
+      next.voice = { ...next.voice, voiceProviderId: voices.id, voiceId: leads.has(h.id) ? PREMIUM_VOICE_ORDER[i % PREMIUM_VOICE_ORDER.length]! : INCLUDED_VOICE_ORDER[i % INCLUDED_VOICE_ORDER.length]! };
     }
     i++;
     if (next.brainId !== h.brainId || next.voice.voiceProviderId !== h.voice.voiceProviderId || next.voice.voiceId !== h.voice.voiceId) changed.push(await saveHost(next));

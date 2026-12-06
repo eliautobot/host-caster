@@ -29,6 +29,12 @@ vi.mock('../voice/voice', () => ({
   }),
 }));
 
+// This is an audio pipeline timing test; give it a deterministic five-line prepared script.
+vi.mock('./writer',async (orig)=>({...await orig<typeof import('./writer')>(),writeBreak:async (input:import('./writer').WriteInput)=>{
+  const {generate}=await import('../ai/generate');
+  await generate(brains.cloud!,{system:'',messages:[],maxTokens:1},{timeoutMs:input.timeoutMs});
+  return {mode:'turns',lines:Array.from({length:5},(_,i)=>({hostId:lineup[i%2]!.id,text:'Line '+(i+1)+' about Midnight City.'}))};
+}}));
 const { prepareBreak, warmUpBrains } = await import('./prepare');
 const { generate } = await import('../ai/generate');
 

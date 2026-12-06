@@ -1,3 +1,4 @@
+import { privateOverlap, publicShow, rememberAired } from './showMemory';
 // core/radio: drives a station on top of `player`. Decides breaks, prepares them before the song ends (context,
 // script, voice), airs them between songs. Never leaves silence: anything late or failed is skipped.
 import { reportNowPlaying } from '../api';
@@ -10,6 +11,7 @@ import { claim, headsUpWatch, listHeadsUps, markAired, pendingHeadsUps, release,
 import { deliveryFor, isAcknowledgement, scriptedSay } from '../agent/changes';
 import { createEmitter } from '../util/emitter';
 import { airBreak, type AirMode } from './air';
+import { atOrigin, atDestination, type SongBoundary } from './songBoundary';
 import { planTopicKeys, shouldBreakAfter, type BreakKind } from './planner';
 import { skippedNotice, standInNotice } from './notice';
 import { deviceStandIn, loadLineup, prepareBreak, warmUpBrains, type PreparedBreak } from './prepare';
@@ -63,6 +65,7 @@ const HOLD_LINES = [
 ];
 
 interface Pending {
+  slot?: SongBoundary;
   trackId: string;
   promise: Promise<PreparedBreak | undefined>;
   ready?: PreparedBreak;
@@ -253,6 +256,7 @@ class Radio {
 
   stop(): void {
     this.session++;
+    this.airing?.abort();
     // off air: no quick answers left on screen
     clearCards();
     this.away.stop();
@@ -380,7 +384,7 @@ class Radio {
     const host = (await loadLineup(station))[0];
     if (!host) return;
     const text = HOLD_LINES[Math.floor(Math.random() * HOLD_LINES.length)]!;
-    const clip = await speak(host, text, { timeoutMs: 6000 }).catch(() => speak(deviceStandIn(host), text));
+    const clip = await speak(host, text, { stationId: station.id, timeoutMs: 6000 }).catch(() => speak(deviceStandIn(host), text));
     const session = this.session;
     const mini = {
       station,
@@ -409,6 +413,7 @@ class Radio {
   /** Skips the break on air (or the one being prepared). */
   skipBreak(): void {
     this.noteSkippedBreak();
+    this.airing?.abort();
     this.pending?.controller.abort();
     this.pending = undefined;
     player.stopVoice();
@@ -425,6 +430,11 @@ class Radio {
     this.offs.push(
       player.on('trackstart', (t) => live() && this.onTrackStart(t)),
       player.on('nearend', (t) => live() && this.onNearEnd(t)),
+      player.on('userskip', () => {
+        if (!live()) return;
+        this.pending?.controller.abort();
+        this.pending = undefined;
+      }),
       player.on('breakskip', () => live() && this.noteSkippedBreak()),
       // Your devices: songs of a device that went offline left (or did not start); the station takes them back later
       player.on('leftout', () => live() && this.away.offline()),
@@ -440,6 +450,11 @@ class Radio {
   private onTrackStart(track: Track) {
     const station = this.station;
     if (!station) return;
+    const p = this.pending;
+    if (p?.slot && !atOrigin(p.slot, player) && !(p.late && atDestination(p.slot, player))) {
+      p.controller.abort();
+      this.pending = undefined;
+    }
     const first = !this.current;
     if (!first && !this.airedSinceTrack) this.songsSinceBreak++;
     this.airedSinceTrack = false;
@@ -454,8 +469,8 @@ class Radio {
     if (!due || !station.hostIds.length) return;
     const dur = track.durationMs || player.state.durationMs;
     const wait = dur > 0 ? Math.max(0, dur - this.prepLead()) : 0;
-    const id = track.id;
-    this.later(() => this.current?.id === id && this.startPrep(track), wait);
+    const visit = player.playbackVisit;
+    this.later(() => player.playbackVisit === visit && this.current?.id === track.id && this.startPrep(track), wait);
   }
 
   private onNearEnd(track: Track) {
@@ -472,18 +487,14 @@ class Radio {
     this.prepTimes = [...this.prepTimes, ms].slice(-5);
   }
 
-  private nextTrack(): Track | undefined {
-    const s = player.state;
-    return s.queue[s.index + 1];
-  }
-
   /** Starts writing the break that follows `track` and books its slot after the song. */
   private startPrep(track: Track) {
     const station = this.station;
-    if (!station || this.pending?.trackId === track.id || this.coveredTrackId === track.id) return;
+    if (!station || player.state.track?.id !== track.id || this.pending?.trackId === track.id || this.coveredTrackId === track.id) return;
     const kind: BreakKind = this.openingDone ? 'regular' : 'opening';
     const controller = new AbortController();
     const entry: Pending = { trackId: track.id, done: false, late: false, controller, promise: Promise.resolve(undefined) };
+    const visit = player.playbackVisit;
     const s0 = player.state;
     const left = s0.track?.id === track.id ? (s0.durationMs || track.durationMs) - s0.positionMs : track.durationMs;
     const deadline = left > 0 ? Date.now() + left : undefined;
@@ -499,8 +510,10 @@ class Radio {
       const action = inbox?.action;
       // songs that cannot play here (checked ahead by the player) leave the queue before the host names one
       await player.aheadReady(4000);
+      if (controller.signal.aborted || player.playbackVisit !== visit) return undefined;
       const q = player.state;
-      return this.prepare(station, kind, undefined, controller, track, this.nextTrack(), q.queue.slice(q.index + 1, q.index + 4), ask?.request, deadline, notion, undefined, undefined, action, undefined, ask?.focus);
+      entry.slot = { visit, from: track.id, to: player.followingTrack };
+      return this.prepare(station, kind, undefined, controller, track, entry.slot.to, q.queue.slice(q.index + 1, q.index + 4), ask?.request, deadline, notion, undefined, undefined, action, undefined, ask?.focus);
     })().then((b) => {
       entry.done = true;
       entry.ready = b;
@@ -527,22 +540,33 @@ class Radio {
     if (entry !== this.pending || !this._state.onAir) return;
     let ready = entry.ready;
     if (!entry.done) {
-      ready = await Promise.race([entry.promise, new Promise<undefined>((r) => setTimeout(r, HOLD_GRACE_MS))]);
+      const cancel = () => {
+        entry.controller.abort();
+        if (this.pending === entry) this.pending = undefined;
+      };
+      if (signal.aborted) { cancel(); return; }
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        ready = await settleWithin(untilAborted(entry.promise, signal), HOLD_GRACE_MS, undefined).catch(() => undefined);
+      } finally {
+        signal.removeEventListener('abort', cancel);
+      }
     }
+    if (signal.aborted || entry !== this.pending) return;
     if (!ready) {
       // not ready: the next song starts now; the break may still air over its intro
       entry.late = !entry.done;
       return;
     }
     this.pending = undefined;
-    await this.air(ready, 'hold', signal);
+    await this.air(ready, 'hold', signal, { slot: entry.slot });
   }
 
   private async airLate(entry: Pending, b: PreparedBreak) {
     if (entry !== this.pending) return;
     this.pending = undefined;
     if (Date.now() - this.nextStartAt > LATE_AIR_MS || player.state.status !== 'playing') return;
-    await this.air(b, 'over');
+    if (entry.slot && atDestination(entry.slot, player)) await this.air(b, 'over', entry.controller.signal, { slot: entry.slot });
   }
 
   private scheduleStreamBreak(station: Station) {
@@ -618,7 +642,7 @@ class Radio {
     const text = h.say ?? scriptedSay(h, at);
     const clip = loadLineup(station).then(([lead]) => {
       if (!lead) throw new Error('This station has no hosts');
-      return speak(lead, text, { timeoutMs: 20_000 }).catch(() => speak(deviceStandIn(lead), text));
+      return speak(lead, text, { stationId: station.id, timeoutMs: 20_000 }).catch(() => speak(deviceStandIn(lead), text));
     });
     clip.catch(() => undefined);
     this.headsUpLines.set(h.id, { text, clip });
@@ -631,7 +655,8 @@ class Radio {
     const s = player.state;
     const left = (s.durationMs || cur.durationMs) - s.positionMs;
     this.set({ nextBreakIn: 1 });
-    this.later(() => this.current?.id === cur.id && this.startPrep(cur), Math.max(0, left - this.prepLead()));
+    const visit = player.playbackVisit;
+    this.later(() => player.playbackVisit === visit && this.current?.id === cur.id && this.startPrep(cur), Math.max(0, left - this.prepLead()));
   }
 
   /** "Quick heads-up: your 2 o'clock was just cancelled": the lead host over the ducked music, then the song goes on. */
@@ -643,7 +668,7 @@ class Radio {
       if (!host) return;
       const ahead = this.headsUpLines.get(h.id);
       const text = ahead?.text ?? h.say ?? scriptedSay(h, Date.now());
-      const clip = await (ahead?.clip ?? speak(host, text, { timeoutMs: 15_000 })).catch(() => speak(deviceStandIn(host), text));
+      const clip = await (ahead?.clip ?? speak(host, text, { stationId: station.id, timeoutMs: 15_000 })).catch(() => speak(deviceStandIn(host), text));
       // paused meanwhile: it waits for the music
       if (!this.isPlaying() || station !== this.station) return;
       const b: PreparedBreak = {
@@ -674,7 +699,7 @@ class Radio {
     const add = waiting.map((h) => {
       const ahead = this.headsUpLines.get(h.id);
       const text = ahead?.text ?? h.say ?? scriptedSay(h, now);
-      const clip = ahead?.clip ?? speak(lead, text, { timeoutMs: 15_000 }).catch(() => speak(deviceStandIn(lead), text));
+      const clip = ahead?.clip ?? speak(lead, text, { stationId: b.station.id, timeoutMs: 15_000 }).catch(() => speak(deviceStandIn(lead), text));
       return { h, text, clip };
     });
     const n = add.length;
@@ -789,13 +814,18 @@ class Radio {
   }
 
   /** One break on air at a time. */
-  private air(b: PreparedBreak, mode: AirMode, signal?: AbortSignal, opts: { chime?: boolean } = {}): Promise<void> {
+  private air(b: PreparedBreak, mode: AirMode, signal?: AbortSignal, opts: { chime?: boolean; slot?: SongBoundary } = {}): Promise<void> {
+    const session = this.session;
+    const slot = opts.slot;
+    const eligible = () => session === this.session && !signal?.aborted && this._state.onAir && !this.inCall &&
+      (!slot || (mode === 'hold' ? atOrigin(slot, player) : atDestination(slot, player) && Date.now() - this.nextStartAt <= LATE_AIR_MS));
     const run = async () => {
-      const session = this.session;
-      if (session !== this.session || !this._state.onAir || this.inCall) return;
+      if (!eligible()) return;
       await this.addHeadsUpLines(b).catch(() => undefined);
+      if (!eligible()) return;
       const airing = (this.airing = new AbortController());
-      signal?.addEventListener('abort', () => airing.abort(), { once: true });
+      const abort = () => airing.abort();
+      signal?.addEventListener('abort', abort, { once: true });
       // breaks air one at a time: one that never ends (a voice that never reports done) would hold every later break
       const cap = setTimeout(() => airing.abort(new Error('The break ran too long')), AIR_MAX_MS);
       this.set({ phase: 'talking', script: b.lines, lineIndex: undefined, notice: undefined, noticeLink: undefined });
@@ -804,13 +834,14 @@ class Radio {
       else if (b.plan.kind !== 'headsup') this.countBreak(b);
       const now = Date.now();
       this.onAirSegments = b.plan.items.map((i) => i.segment);
-      this.onAirBreak = { id: `on-air-${now}`, createdAt: now, updatedAt: now, stationId: b.station.id, at: now, lines: b.lines, topics: planTopicKeys(b.plan), songBefore: b.songBefore, songAfter: b.songAfter };
+      this.onAirBreak = { id: `on-air-${now}`, createdAt: now, updatedAt: now, stationId: b.station.id, at: now, lines: [], topics: planTopicKeys(b.plan), songBefore: b.songBefore, songAfter: b.songAfter };
       let aired: Promise<void> | undefined;
       // quick answers: a break stopped before its last line was said takes its cards away
       let saidAll = false;
       try {
         aired = airBreak(b, mode, {
           signal: airing.signal,
+          slot, onStale: abort,
           chime: opts.chime !== false,
           onLine: (line: BreakLine, i: number) => {
             if (session !== this.session) return;
@@ -818,6 +849,12 @@ class Radio {
             this.emitter.emit('line', line);
             if (i === 0) this.report(line.hostId);
             if (line.items?.length) void quickLineStarted(line);
+          },
+          onConfirmed: (line, i) => {
+            if (session !== this.session || airing.signal.aborted || !this.onAirBreak) return;
+            this.onAirBreak.lines.push({...line});
+            void rememberAired({station:b.station.id, show:this.onAirBreak.id, index:i, at:Date.now(), cast:b.hosts,
+              line, publicTalk:publicShow(b.plan) && !privateOverlap(line.text,b.packet), brief:b.packet.showBrief}).catch(()=>undefined);
           },
           onLineEnd: (line: BreakLine, i: number) => {
             if (session !== this.session) return;
@@ -827,6 +864,8 @@ class Radio {
         });
         await untilAborted(aired, airing.signal);
         if (session !== this.session || airing.signal.aborted) return;
+        if (!b.lines.some(line => line.text)) return;
+        if (slot && atOrigin(slot, player) && player.followingTrack?.id !== slot.to?.id) b.songAfter = undefined;
         await this.record(b);
         this.journalBreak(b);
         if (b.plan.kind !== 'headsup') void maybeNotionRecap(b.station).catch(() => undefined);
@@ -836,6 +875,8 @@ class Radio {
         else if (aired) await settleWithin(aired.catch(() => undefined), AIR_SETTLE_MS, undefined);
       } finally {
         clearTimeout(cap);
+        signal?.removeEventListener('abort', abort);
+        if (this.airing === airing) this.airing = undefined;
         this.onAirBreak = undefined;
         quickBreakOver(airing.signal.aborted && !saidAll);
         if (session === this.session) {
