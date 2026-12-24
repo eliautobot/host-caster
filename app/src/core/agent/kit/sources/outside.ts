@@ -2,6 +2,13 @@
 // changes never run from the model: the tool sends the payload to the actions engine (the server checks it again and
 // writes the summary), the reply ends with code's exact read-back, and only the listener's yes or tap runs it
 // (approval.ts). "Allowed without asking" (auto, level 2) confirms at once, only in a listener turn.
+import { SERVICES } from '../../../api/connected';
+import { policyOf } from '../policy';
+import { taskChoice, calendarChoice } from '../../../actions/serviceChoice';
+import { notion } from '../../../api/notion';
+import { linkedRequest, taskPolicy, isTaskChange, type TaskOp, type TaskEdit } from '../../../actions/taskPolicy';
+import type { TrackedItem } from '../../../types';
+import { lastListAsk } from '../../../tracker/brief';
 import { confirmBy, doneLine, failedLine, invites, linkItem, problemLine } from '../../../actions/callin';
 import { allItems } from '../../../tracker/store';
 import { propose } from '../../../actions/engine';
@@ -19,7 +26,7 @@ import { tidyWhat } from '../../../tracker/commands';
 import { isoWithOffset, wallAt, zonedToUtc } from '../../../actions/when';
 import { eventTime, dueOrRemind, whenCtx } from '../when';
 import { findList, findTask, forgetGoogleTasks, googleTasks, pick } from './gtasks';
-import { ASKED_NOT_ORDERED, askedNotOrdered, contentWords, FIX, grounded, mentioned, needGoogle, needServer, NOT_GROUNDED, NOT_NAMED, str, tooManyAsks } from './needs';
+import { ASKED_NOT_ORDERED, askedNotOrdered, contentWords, FIX, grounded, mentioned, needConnected, needGoogle, needServer, NOT_GROUNDED, NOT_NAMED, str, tooManyAsks } from './needs';
 
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required });
 const s = (description: string) => ({ type: 'string', description });
@@ -38,7 +45,7 @@ export function ranRun(final: ActionRecord | undefined, fallback: ActionRecord):
     ok: done,
     content: { status: done ? 'done' : (final?.status ?? 'not_reached'), said: done ? doneLine(a) : failedLine(final) },
     what: `${done ? 'Done' : 'Not done'}: ${a.summary.slice(0, 50)}`,
-    effect: { kind: 'ran', action: final ?? { ...fallback, status: 'failed' } },
+    effect: { kind: 'ran', action: final ?? { ...fallback, status: 'failed', error: { code: 'unknown_outcome', message: failedLine(undefined) } } },
   };
 }
 
@@ -46,7 +53,49 @@ export function ranRun(final: ActionRecord | undefined, fallback: ActionRecord):
  * Proposes one action (or runs it when the listener allowed it without asking). `older`: what to do when the server
  * does not know the action type yet (an older self-hosted server).
  */
-async function offer(type: ServerActionType, payload: Record<string, unknown>, run: RunInfo, policy: Policy, older?: () => Promise<ToolRun>): Promise<ToolRun> {
+const handledTasks = new WeakMap<RunInfo['effects'], Set<string>>();
+
+function duplicate(run: RunInfo, key: string) {
+  const seen = handledTasks.get(run.effects) ?? new Set<string>();
+  if (seen.has(key)) return true;
+  seen.add(key);
+  handledTasks.set(run.effects, seen);
+  return false;
+}
+function duplicateResult(): ToolRun {
+  return { ok: true, content: { status: 'already_requested' }, what: 'Same request' };
+}
+
+export async function offer(type: ServerActionType, payload: Record<string, unknown>, run: RunInfo, policy: Policy, older?: () => Promise<ToolRun>, original?: string): Promise<ToolRun> {
+  if (policy === 'off') return fail('This action is switched off.', 'Not allowed');
+  const task = isTaskChange(type) || (type === 'notion.add' && payload.kind === 'todo');
+  if (task) {
+    const choice = taskChoice(run.said, type.endsWith('.add') ? run.env.connections.defaults : undefined);
+    const service = type.startsWith('task.') ? 'google' : type.split('.')[0];
+    if (choice && choice !== service) return fail('Use the requested service. Nothing changed.', 'Wrong task service');
+    if (type.endsWith('.add') && choice && !taskChoice(run.said)) policy = 'ask';
+  }
+  if ((task && type.endsWith('.add')) || type.startsWith('outlook.')) {
+    const key = JSON.stringify([type, payload.accountId, payload.listId, payload.eventId, payload.title ?? payload.text, payload.start, payload.due]);
+    if (duplicate(run, key)) return duplicateResult();
+  }
+  if (isTaskChange(type) && payload.taskId) {
+    if (/\b(?:dismiss|snooze|stop reminding|hide|just (?:here|on my list)|only on my list)\b/i.test(run.said)) return fail('That is a local request. Use list_dismiss or snooze instead.', 'No service change');
+    if (type.endsWith('.delete') && !/\b(?:delete|trash|erase|remove)\b/i.test(run.heard)) return fail('Ask whether to delete the original. Dismiss only hides it.', 'Not deleted');
+    if (askedNotOrdered(run, String(payload.title ?? ''))) return fail(ASKED_NOT_ORDERED, 'Not an order');
+    // Tools in one step run concurrently. Claim an identity before the first await,
+    // including when one call uses list_complete and the other a provider name.
+    const key = JSON.stringify([type.split('.')[0], payload.accountId, payload.listId ?? payload.parentId, payload.taskId]);
+    if (duplicate(run, key)) return duplicateResult();
+    // When intent, reference, or the proposed value needs clarification,
+    // require a read-back even if this action normally runs immediately.
+    const op = type.split('.')[1];
+    const explicit = op === 'complete' ? /\b(done|complete[d]?|mark|tick|finished|check off|i (?:sent|paid|bought|did))\b/i :
+      op === 'reopen' ? /\b(reopen|incomplete|unfinished|uncheck)\b/i :
+      op === 'move' ? /\bmove\b/i : /\b(rename|reschedule|change|move|update|due|postpone|push)\b/i;
+    if (!explicit.test(run.said) || !mentioned(original ?? String(payload.title ?? ''), run.said) || op === 'delete' ||
+        /\b(?:not|never|don['’]?t|instead|only here)\b/i.test(run.said) || (payload.notes && !grounded(String(payload.notes), run.said))) policy = 'ask';
+  }
   if (tooManyAsks(run)) return fail('One thing at a time: ask about the rest after the listener answers the read-back.', 'Waiting (one at a time)');
   const r = await propose(type, payload, { origin: originOf(run), said: run.said });
   if (!r.ok && r.problem === 'not-allowed' && older) return older();
@@ -69,8 +118,12 @@ async function offer(type: ServerActionType, payload: Record<string, unknown>, r
 /** The Your list item a Google task action is about: its mirror (complete), or the open item with the same words (add). */
 async function listItemFor(type: ServerActionType, payload: Record<string, unknown>): Promise<string | undefined> {
   const items = await allItems();
-  if (type === 'task.add') return items.find((i) => i.status === 'open' && !i.gtask && i.what.toLowerCase() === String(payload.title ?? '').toLowerCase())?.id;
-  if (type === 'task.complete') return items.find((i) => i.gtask?.taskId === payload.taskId)?.id;
+  if (type === 'task.add') {
+    const candidates = items.filter((i) => i.status === 'open' && !i.gtask && !i.notionTask && !i.connectedTask &&
+      (i.source.type === 'you' || i.source.type === 'ai-app') && i.what.toLowerCase() === String(payload.title ?? '').toLowerCase());
+    return candidates.length === 1 ? candidates[0]!.id : undefined;
+  }
+  if (type === 'task.complete') return items.find((i) => i.gtask?.taskId === payload.taskId && i.gtask?.listId === payload.listId)?.id;
   return undefined;
 }
 
@@ -86,8 +139,13 @@ function googleTool(
     kind: 'outside-write',
     available: (env) => needGoogle(env, service),
     async run(args, run) {
+      if (service === 'calendar' && type !== 'invite.respond' &&
+          calendarChoice(run.said, type === 'calendar.add' ? run.env.connections.defaults : undefined) === 'outlook')
+        return fail('Use the corresponding outlook tool, not Google Calendar.', 'Wrong calendar');
       const p = await build(args, run);
-      return isRun(p) ? p : offer(type, p, run, run.policy);
+      if (isRun(p)) return p;
+      const original = type === 'task.edit' ? String(p.expectedTitle) : undefined;
+      return offer(type, p, run, run.policy, undefined, original);
     },
   };
 }
@@ -177,7 +235,7 @@ const taskTools: AgentTool[] = [
     async (args, run) => {
       const t = await taskRef(args.task, run);
       if (isRun(t)) return t;
-      const out: Record<string, unknown> = { listId: t.listId, taskId: t.taskId };
+      const out: Record<string, unknown> = { listId: t.listId, taskId: t.taskId, expectedTitle: t.title };
       if (str(args.title, 200)) {
         const title = cleanTitle(str(args.title, 200), run.heard, 'task');
         if (!title) return fail(NOT_GROUNDED, 'Google Tasks (not changed)');
@@ -192,7 +250,7 @@ const taskTools: AgentTool[] = [
       }
       const notes = str(args.notes, 500);
       if (notes) out.notes = notes;
-      if (Object.keys(out).length === 2) return fail('Say what to change: the title, the due day or the notes.', 'Google Tasks (nothing to change)');
+      if (Object.keys(out).length === 3) return fail('Say what to change: the title, the due day or the notes.', 'Google Tasks (nothing to change)');
       return out;
     },
   ),
@@ -214,11 +272,12 @@ const taskTools: AgentTool[] = [
     {
       name: 'google_task_delete',
       title: 'Delete a Google task',
-      keywords: ['delete', 'remove', 'dismiss', 'take off', 'drop', 'task', 'clear'],
+      policies: ['ask', 'off'],
+      keywords: ['delete', 'remove', 'trash', 'task'],
       core: true,
       service: 'tasks',
       type: 'task.delete',
-      description: 'Delete a Google task (asks first; Undo puts back a copy).',
+      description: 'Delete the original Google task only on an explicit delete request. Never for dismiss. Asks first.',
       parameters: obj({ task: taskArg }, ['task']),
       level: 2,
     },
@@ -244,6 +303,16 @@ const taskTools: AgentTool[] = [
       if (!to) return fail('Say which list to move it to.', 'Google Tasks (which list?)');
       if (to === t.listId) return fail('It is already in that list.', 'Google Tasks (same list)');
       return { ...t, toListId: to };
+    },
+  ),
+  googleTool(
+    { name: 'google_task_reopen', core: true, title: 'Reopen a Google task', keywords: ['reopen', 'undo', 'incomplete'], service: 'tasks',
+      type: 'task.reopen', description: 'Reopen a completed Google task.', parameters: obj({ task: taskArg }, ['task']), level: 2 },
+    async (args, run) => {
+      const { tasks } = await googleTasks();
+      const f = pick(str(args.task), tasks.filter((t) => t.status === 'completed'), (t) => t.id, (t) => t.title);
+      if (!('one' in f) || !mentioned(f.one.title, run.heard)) return fail(NOT_NAMED, 'Which completed task?');
+      return { taskId: f.one.id, listId: f.one.listId, title: f.one.title };
     },
   ),
 ];
@@ -280,7 +349,7 @@ const whenArgs = {
   minutes: { type: 'number', description: 'how long, in minutes; optional (default 60)' },
 };
 
-function timeOf(args: Record<string, unknown>): { allDay: boolean; start: string; end: string; timeZone: string } | ToolRun {
+export function timeOf(args: Record<string, unknown>): { allDay: boolean; start: string; end: string; timeZone: string } | ToolRun {
   const w = eventTime(str(args.start, 80), str(args.end, 80) || undefined, typeof args.minutes === 'number' ? args.minutes : undefined, whenCtx());
   if (!w.ok) return fail(`${w.message} Nothing changed; ask for the day and time.`, 'Calendar (time?)');
   return { allDay: w.when.allDay, start: w.when.start, end: w.when.end, timeZone: w.when.tz };
@@ -488,6 +557,113 @@ const notionAdd: AgentTool = {
   },
 };
 
+const needNotionTasks: AgentTool['available'] = (env) => {
+  const server = needServer(env);
+  if (!server.ok) return server;
+  return !env.server?.notionLinked ? off('not-connected', FIX.notion)
+    : env.server.notionTasks ? OK : off('switched-off', 'Settings, Connections, Notion: choose a page or database and enable Manage existing tasks');
+};
+
+// A list command is one operation, not a local write plus a suggestion to
+// the model. Check the outside tool's own permission, not list_complete's.
+export async function offerLinked(item: TrackedItem, op: TaskOp, run: RunInfo, edit?: TaskEdit): Promise<ToolRun> {
+  const { type, payload } = linkedRequest(item, op, edit);
+  const policy = taskPolicy(type, run.env.connections);
+  const access = item.connectedTask ? needConnected(run.env, item.connectedTask.provider, true) : item.gtask ? needGoogle(run.env, 'tasks') : await needNotionTasks(run.env);
+  const service = item.connectedTask ? SERVICES[item.connectedTask.provider] : item.gtask ? 'Google Tasks' : 'Notion';
+  if (policy === 'off' || !access.ok) {
+    const line = `I can't change that in ${service}. ${!access.ok ? access.fix : 'Enable this action in Settings, Connections, What your hosts can do'}. I left it unchanged.`;
+    return { ...fail(line, 'Task access off'), effect: { kind: 'said', line, fact: line } };
+  }
+  const contextual = op === 'complete' && run.env.turn === 'call-in' && (await lastListAsk())?.itemId === item.id &&
+    /^(?:yes|yeah|yep|done|all done|i (?:already )?(?:did|finished|completed)(?: it| that)?|mark (?:it|that) (?:as )?done)[.! ]*$/i.test(run.said.trim());
+  if (!contextual) {
+    if (!mentioned(item.what, run.heard)) return fail(NOT_NAMED, 'Task not named');
+    const candidates = (await allItems()).filter((i) => i.status !== 'dismissed' && i.id !== item.id && i.status === item.status);
+    if (ambiguousTask(item.what, item.source.label, candidates.map((i) => ({ title: i.what, page: i.source.label })), run)) {
+      return fail('More than one item fits. Ask which task, list or page.', 'Which task?');
+    }
+  }
+  return offer(type, payload, run, contextual || item.flags?.careful || item.connectedTask?.recurring || item.connectedTask?.partial ? 'ask' : policy, undefined, item.what);
+}
+
+// Even a valid ID is just the model's choice. Resolve ties using the listener's words.
+export function ambiguousTask(title: string, page: string, others: { title: string; page: string }[], run: RunInfo) {
+  const words = new Set(contentWords(run.said));
+  const score = (name: string) => contentWords(name).filter((w) => words.has(w)).length;
+  const fit = score(title);
+  const names = (s: string) => mentioned(s, run.said) ||
+    (/^(google tasks|notion):/i.test(s) && run.said.toLowerCase().includes(s.split(':')[0]!.toLowerCase()));
+  return others.some((x) => (x.title.toLowerCase() === title.toLowerCase() || (fit > 0 && score(x.title) >= fit)) &&
+    !(names(page) && !names(x.page)));
+}
+
+async function notionTasks() {
+  const { taskSources } = await notion.context();
+  return (taskSources ?? []).flatMap((s) => s.tasks.map((t) => ({ ...t, parentId: s.parentId, page: s.title })));
+}
+
+const readTasks: AgentTool = {
+  name: 'notion_tasks', kind: 'read', group: 'Notion', title: 'Read Notion tasks',
+  description: 'Find actual Notion checkboxes and task rows on chosen pages. Returns task IDs, page, due date and done state.',
+  parameters: obj({ query: s('task or page words'), done: { type: 'boolean', description: 'show completed instead' } }, []),
+  keywords: ['notion', 'tasks', 'todo', 'checkbox'],
+  available: (env) => env.connections.lookups?.enabled === false ? off('switched-off', FIX.lookups) : env.server?.notion ? OK : off('not-connected', FIX.notion),
+  async run(args) {
+    const query = str(args.query, 120).toLowerCase();
+    const tasks = (await notionTasks()).filter((t) => t.done === (args.done === true) && `${t.title} ${t.page}`.toLowerCase().includes(query)).slice(0, 25);
+    return { ok: true, content: { tasks }, what: `Notion: ${tasks.length} tasks` };
+  },
+};
+
+function notionTool(op: TaskOp, title: string): AgentTool {
+  return {
+    name: `notion_task_${op}`, kind: 'outside-write', group: 'Notion', level: 2, title,
+    ...(op === 'delete' ? { policies: ['ask', 'off'] as Policy[] } : {}),
+    description: `${title} on its original page or database. ${op === 'delete' ? 'Only for explicit deletion, never dismissal.' : ''}`,
+    parameters: obj({ task: s('taskId from notion_tasks or task words'), ...(op === 'edit' ? { title: s('new title'), due: s('new due day, or none to remove') } : {}) }, ['task']),
+    keywords: ['notion', 'task', 'todo', op, ...(op === 'edit' ? ['reschedule', 'rename', 'date'] : [])],
+    available: needNotionTasks,
+    async run(args, run) {
+      const tasks = (await notionTasks()).filter((t) => t.done === (op === 'reopen'));
+      const f = pick(str(args.task), tasks, (t) => t.taskId, (t) => t.title);
+      if (!('one' in f)) return fail('No unique matching Notion task. Ask for its name and page.', 'Which Notion task?');
+      const t = f.one;
+      if (!mentioned(t.title, run.heard)) return fail(NOT_NAMED, 'Notion task not named');
+      if (ambiguousTask(t.title, t.page, tasks.filter((x) => x !== t), run)) return fail('Ask which Notion page. Nothing changed.', 'Which page?');
+      const payload: Record<string, unknown> = { taskId: t.taskId, parentId: t.parentId, title: t.title };
+      if (op === 'edit') {
+        if (str(args.title)) {
+          const next = cleanTitle(str(args.title, 160), run.heard, 'task');
+          if (!next) return fail(NOT_GROUNDED, 'Notion (title)');
+          payload.newTitle = next;
+        }
+        const w = str(args.due, 80);
+        if (/^(none|remove|clear)$/i.test(w)) payload.due = null;
+        else if (w) {
+          const day = dueArg(w);
+          if (isRun(day)) return day;
+          payload.due = day.due;
+        }
+      }
+      return offer(`notion.${op}`, payload, run, run.policy);
+    },
+  };
+}
+
+// list_add cannot bypass an outside tool's own access or policy. Do not create
+// a second local item if an external destination is unavailable or refused.
+export async function routeTaskAdd(service: 'notion' | 'google', title: string, due: unknown, run: RunInfo): Promise<ToolRun> {
+  const tool = service === 'notion' ? notionAdd : taskTools.find((t) => t.name === 'google_task_add')!;
+  const access = await tool.available(run.env);
+  const policy = policyOf(tool, run.env.connections);
+  if (!access.ok || policy === 'off') return fail(!access.ok ? access.fix : 'Turn on this action in Settings.', 'No task added');
+  if (service === 'notion' && due) return fail('Cannot set a due date on this Notion page.', 'No task added');
+  return tool.run(service === 'notion' ? { text: title, kind: 'todo' } : { title, due }, { ...run, policy: 'ask' });
+}
+
 export function outsideTools(): AgentTool[] {
-  return [...taskTools, ...calendarTools, notionAdd];
+  return [...taskTools, ...calendarTools, notionAdd, readTasks,
+    notionTool('complete', 'Complete a Notion task'), notionTool('reopen', 'Reopen a Notion task'),
+    notionTool('edit', 'Rename or reschedule a Notion task'), notionTool('delete', 'Delete a Notion task')];
 }

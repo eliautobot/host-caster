@@ -7,6 +7,8 @@ import type { ActionRecord } from '../../actions/types';
 import { recentChanges } from './changes';
 import { latestAsked, rememberAsked } from './approval';
 import type { Brain } from '../../types';
+import { lastListAsk } from '../../tracker/brief';
+import { openItems } from '../../tracker/store';
 import { speakable } from '../../tracker/safety';
 import type { OnActivity } from '../../ai/stream';
 import { runAgent, type AgentCall, type KitTool } from '../loop';
@@ -202,6 +204,12 @@ export function talkedNotProposed(text: string, effects: Effect[], box: Pick<Too
 const NOT_PROPOSED_NOTE = (said: string) =>
   `[NOTE FROM THE APP: your answer was "${said.slice(0, 200)}" but you did not call the tool, so no question was read back and nothing can happen. Call the tool for that change NOW: it only prepares the question, the app reads it back and waits for the listener's yes. Do not ask for confirmation in your own words.]`;
 
+// A host reply is not a receipt. Avoid speaking speculative success even in
+// the interim turn, where the outside tool has not had a chance to run yet.
+const TASK_CLAIM = /^(?:ok(?:ay)?[,! ]+)?(?:done|all set|taken care of|sorted|consider it done)\b|\b(?:i|we)(?:['’]ve| have)? (?:just |already )?(?:completed|ticked|checked|marked|deleted|changed|updated|removed|dismissed|rescheduled|renamed|moved|reopened|added|taken care of|set|started|scheduled|opened|launched)\b|\b(?:has been|is now|was) (?:marked|deleted|completed|removed|updated|rescheduled|reopened|added|set|started|scheduled|opened|launched)\b|\b(?:timer|alarm|navigation) (?:is |has )?(?:running|set|started)\b/i;
+const PHONE_TOPIC = /\b(?:alarms?|timers?|navigate|navigation|directions|waze|maps)\b/i;
+const TASK_TOPIC = /\b(?:tasks?|notion|todoist|microsoft|outlook|to-do|mark|tick|dismiss|delete|reschedule|reopen|complete)\b/i;
+
 export async function agentTurn(input: TurnInput): Promise<TurnResult> {
   const startedAt = Date.now();
   const env = await loadEnv({ turn: input.turn, ctx: input.ctx, hasBrain: true, music: input.music });
@@ -216,6 +224,23 @@ export async function agentTurn(input: TurnInput): Promise<TurnResult> {
   const plan = planTools(box, { keep });
   const ends: RunEnd[] = [];
   const kit = kitTools(box, { env, said: input.said, heard: input.heard, startedAt, waitingIds, effects, signal: input.signal }, plan, ends);
+  // A short reply to the last actually aired question has a trusted item id.
+  // Do not resolve a pronoun by fuzzy title, or treat this as consent to an
+  // unrelated pending action. The external action still gets its own read-back.
+  if (input.turn === 'call-in' && !waitingIds.length && !input.signal?.aborted) {
+    const words = input.said.trim().replace(/[.!]+$/, '');
+    const which = /^(?:yes|yeah|yep|done|all done|i (?:already )?(?:did|finished|completed)(?: it| that)?|mark (?:it|that) (?:as )?done)$/i.test(words)
+      ? 'list_complete' : /^(?:dismiss|hide) (?:it|that)(?: one)?$/i.test(words) ? 'list_dismiss' : undefined;
+    const ask = which && await lastListAsk().catch(() => undefined);
+    const tool = which && kit.find((t) => t.spec.name === which);
+    if (ask && tool && (await openItems()).some((i) => i.id === ask.itemId && !i.flags?.careful)) {
+      const args = { item: ask.itemId };
+      const out = await tool.run(args, { step: 1, seenResults: false, load: () => undefined });
+      await rememberAsked(effects.flatMap((e) => e.kind === 'asked' ? [e.action.id] : []), startedAt).catch(() => undefined);
+      const text = ends[0]?.said ?? (effects.length ? '' : 'I could not change that task. Please name it so I can check.');
+      return { text, effects, calls: [{ name: tool.spec.name, args, ...out }], box, plan };
+    }
+  }
   // loaded once, kept for the conversation (append only: the same tools in the same order turn after turn)
   const remember = (names: string[]) => {
     for (const n of names) if (plan.later.has(n) && !keep.includes(n)) keep.push(n);
@@ -264,7 +289,7 @@ export async function agentTurn(input: TurnInput): Promise<TurnResult> {
       maxTokens: input.maxTokens,
       onLookup: (name) => input.onLookup?.(name),
       ...(input.activity ? { activity: input.activity } : {}),
-      ...(input.onInterim ? { onInterim: input.onInterim } : {}),
+      ...(input.onInterim ? { onInterim: (line: string) => { if (!PHONE_TOPIC.test(input.said) && !TASK_CLAIM.test(line.trim())) input.onInterim?.(line); } } : {}),
       stopAfter,
     });
   let res = await run(user);
@@ -290,7 +315,16 @@ export async function agentTurn(input: TurnInput): Promise<TurnResult> {
   });
   if (turnTrace.length > 50) turnTrace.shift();
   // ended on code's words with nothing from the model: the finished changes speak for themselves
-  const text = res.text.trim() ? res.text : last.map((e) => e.said ?? '').filter(Boolean).join(' ');
+  const exact = last.map((e) => e.said ?? '').filter(Boolean).join(' ');
+  let text = res.text.trim() ? res.text : exact;
+  const taskCall = res.calls.some((c) => /^(?:google_task_|notion_task_|list_|microsoft_task_|todoist_task_|outlook_|android_)/.test(c.name));
+  const taskEffect = effects.some((e) => (e.kind === 'asked' || e.kind === 'ran') && /^(?:task|notion|todoist|microsoft|outlook)\./.test(e.action.type));
+  if (res.calls.some((c) => c.name.startsWith('android_')) && effects.some((e) => e.kind === 'said')) text = exact;
+  if ((taskCall || taskEffect || PHONE_TOPIC.test(input.said) || TASK_TOPIC.test(input.said)) && TASK_CLAIM.test(text.trim())) {
+    if (taskEffect || effects.some((e) => e.kind === 'said')) text = exact;
+    else if (!effects.length) text = PHONE_TOPIC.test(input.said) ? 'I could not verify that on your phone.' : 'I could not verify a task change. Please tell me the task name and service.';
+    else if (exact) text = exact;
+  }
   return { text, ...(res.thought ? { thought: res.thought } : {}), effects, calls: res.calls, box, plan };
 }
 

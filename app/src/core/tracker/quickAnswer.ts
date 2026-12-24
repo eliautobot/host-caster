@@ -1,13 +1,15 @@
-// What a quick answer does (quick.ts shows the cards). Only Your list changes, never anything outside the app: no
-// email reply, no invitation answer, no Google Tasks change. Done, Yes, Replied and Going tick the item off (Yes the
+// A linked task's Done/Yes uses the same service confirmation as Your list.
+// No email reply or invitation answer. Done, Yes, Replied and Going tick the item off (Yes the
 // same as a spoken yes); Snooze leaves it until tomorrow morning or nearer its due time; Not sure for a few hours; No
 // (not done yet) keeps it, snoozed like Snooze; Dismiss and Not needed take it off. The last answer can be undone
 // (the item comes back exactly as it was, and so does its card). The answers go into the next break's facts, so the
 // hosts never ask again and may say a word about it.
+import { linked } from '../actions/taskPolicy';
+import type { ActionRecord } from '../actions/types';
 import { db } from '../db/db';
 import type { TrackedItem } from '../types';
 import { clearListAsk, lastListAsk, restoreListAsk } from './brief';
-import { BUTTONS, markAnswered, quickState, restoreCard, setUndo, UNDO_MS, type QuickAnswer, type QuickCard } from './quick';
+import { BUTTONS, markAnswered, quickState, retireCard, restoreCard, setUndo, UNDO_MS, type QuickAnswer, type QuickCard } from './quick';
 import { dismiss, dueMs, markDone, restoreItem, snooze, updateItem } from './store';
 
 /** Not sure: the hosts leave it this long (or until nearer its due time) */
@@ -94,15 +96,26 @@ async function apply(item: TrackedItem, a: QuickAnswer, now: number): Promise<nu
 }
 
 /** The listener tapped an answer on a card. False = no such card (already answered, gone) or it did not save. */
-export async function answerQuick(itemId: string, a: QuickAnswer, now = Date.now()): Promise<boolean> {
+const answering = new Set<string>();
+export async function answerQuick(itemId: string, a: QuickAnswer, now = Date.now(), onAction?: (a: ActionRecord) => void, onError?: (message: string) => void): Promise<boolean> {
   const card = quickState().cards.find((c) => c.itemId === itemId && !c.answered);
   if (!card || !BUTTONS[card.set].some((b) => b.answer === a)) return false;
   // at once, before any wait: a second tap finds it answered
-  markAnswered(itemId, a);
+  if (answering.has(itemId)) return false;
+  answering.add(itemId);
   try {
     const before = await db.tracker.get(itemId);
     if (!before) throw new Error('That item is not on Your list any more');
     const ask = await lastListAsk(now).catch(() => undefined);
+    if (linked(before) && (a === 'done' || a === 'yes')) {
+      const { requestTask } = await import('../actions/callin');
+      const result = await requestTask(before, 'complete');
+      if (ask?.itemId === itemId) await clearListAsk();
+      onAction?.(result);
+      retireCard(itemId);
+      return true;
+    }
+    markAnswered(itemId, a);
     const until = await apply(before, a, now);
     const asked = ask?.itemId === itemId ? ask : undefined;
     if (asked) await clearListAsk();
@@ -113,9 +126,11 @@ export async function answerQuick(itemId: string, a: QuickAnswer, now = Date.now
     setUndo({ itemId, what: before.what, answer: a, label: ANSWERED_LABEL[a], until: now + UNDO_MS, ...(until ? { snoozedUntil: until } : {}) });
     return true;
   } catch (err) {
-    console.warn('[hostcaster] quick answer failed', err);
+    onError?.(err instanceof Error ? err.message : 'Could not save this answer.');
     markAnswered(itemId, undefined);
     return false;
+  } finally {
+    answering.delete(itemId);
   }
 }
 

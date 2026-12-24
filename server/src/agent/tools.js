@@ -1,3 +1,4 @@
+import { status as connectedStatus } from '../integrations/connected/auth.js';
 // What the hosts can look up on the server, where the data lives: Google Calendar and Gmail (the user's own sign-in),
 // IMAP, the Notion pages the user allowed, a linked web page (through the egress guard) and web search. Read-only.
 // Every result is small plain data (the app hands it to the model as JSON); each call says in a few words what was
@@ -72,8 +73,13 @@ export function serverTools(app, userId) {
   const link = getLink(app, userId);
   const notion = Boolean(link?.settings?.read?.length);
   return {
+    connected: Object.fromEntries(['microsoft', 'todoist'].map((p) => {
+      const { configured, connected, tasks, calendar, writeTasks, writeCalendar } = connectedStatus(app, userId, p);
+      return [p, { configured, connected, tasks, calendar, writeTasks, writeCalendar }];
+    })),
     // Notion linked, and "Hosts may add notes when I ask" on (the hosts' notion_add tool)
     notionLinked: Boolean(link),
+    notionTasks: Boolean(link?.settings.tasksOn && link.settings.read.length),
     notionWrite: Boolean(link) && link.settings?.writesOn !== false,
     calendar: hasGoogle(app, userId, 'calendar'),
     gmail: hasGoogle(app, userId, 'gmail'),

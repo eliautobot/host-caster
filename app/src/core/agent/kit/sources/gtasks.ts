@@ -1,14 +1,16 @@
 // The listener's Google Tasks for the tools (read through the server, kept 20 s so a turn that reads and then
 // changes a task asks Google once), and finding a task or a list by id or by the listener's words.
+import { api } from '../../../api/client';
 import { trackerApi, type GoogleTask } from '../../../tracker/api';
 import { contentWords } from './needs';
 
-let cache: { at: number; value: { lists: { id: string; title: string }[]; tasks: GoogleTask[] } } | undefined;
+let cache: { account: string; at: number; value: { lists: { id: string; title: string }[]; tasks: GoogleTask[] } } | undefined;
 
 export async function googleTasks(maxAgeMs = 20_000): Promise<{ lists: { id: string; title: string }[]; tasks: GoogleTask[] }> {
-  if (cache && Date.now() - cache.at < maxAgeMs) return cache.value;
+  const account = JSON.stringify([api.baseUrl, api.session?.user?.id]);
+  if (cache?.account === account && Date.now() - cache.at < maxAgeMs) return cache.value;
   const value = await trackerApi.tasks();
-  cache = { at: Date.now(), value };
+  cache = { account, at: Date.now(), value };
   return value;
 }
 

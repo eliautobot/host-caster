@@ -2,6 +2,7 @@
 // strict schemas (unknown keys refused), levels, the payload hash a confirmation is bound to, and the plain words the
 // listener hears before saying yes. Anything else (paying, forwarding or deleting mail, inviting people, editing
 // other people's events, sharing) is not an action type at all and is refused with action_not_allowed.
+import { NOTION_ID } from '../integrations/notion/api.js';
 import { sha256 } from '../crypto.js';
 import { HttpError } from '../errors.js';
 
@@ -16,7 +17,25 @@ export const TYPES = Object.freeze({
   'task.delete': { level: 2, service: 'tasks' },
   'task.move': { level: 2, service: 'tasks' },
   'invite.respond': { level: 3, service: 'calendarEvents' },
+  'task.reopen': { level: 2, service: 'tasks' },
+  'notion.complete': { level: 2, service: 'notion' },
+  'notion.reopen': { level: 2, service: 'notion' },
+  'notion.edit': { level: 2, service: 'notion' },
+  'notion.delete': { level: 2, service: 'notion' },
   'notion.add': { level: 2, service: 'notion' },
+  'microsoft.add': { level: 2, service: 'microsoft' },
+  'microsoft.complete': { level: 2, service: 'microsoft' },
+  'microsoft.reopen': { level: 2, service: 'microsoft' },
+  'microsoft.edit': { level: 2, service: 'microsoft' },
+  'microsoft.delete': { level: 2, service: 'microsoft' },
+  'todoist.add': { level: 2, service: 'todoist' },
+  'todoist.complete': { level: 2, service: 'todoist' },
+  'todoist.reopen': { level: 2, service: 'todoist' },
+  'todoist.edit': { level: 2, service: 'todoist' },
+  'todoist.delete': { level: 2, service: 'todoist' },
+  'outlook.add': { level: 2, service: 'outlook' },
+  'outlook.update': { level: 2, service: 'outlook' },
+  'outlook.delete': { level: 2, service: 'outlook' },
 });
 export const ORIGINS = Object.freeze(['call-in', 'call', 'chat', 'ai-app', 'app']);
 /**
@@ -43,7 +62,7 @@ export const invalid = (field, message) => new HttpError(400, 'invalid_action', 
 
 export function notAllowed(type) {
   const what = typeof type === 'string' ? type.slice(0, 40) : 'that';
-  return new HttpError(400, 'action_not_allowed', `Host-Caster cannot do "${what}". It only changes your own calendar events and your Google Tasks, answers your invitations and adds to the Notion page you chose.`);
+  return new HttpError(400, 'action_not_allowed', `Host-Caster cannot do "${what}". It only changes supported events and tasks in your connected accounts, answers your invitations and changes notes or tasks on selected Notion pages.`);
 }
 
 // ---- strict field checks --------------------------------------------------------------------------------------------
@@ -181,7 +200,60 @@ function span(p, now) {
   return { allDay, start: p.start, end: p.end, timeZone: p.timeZone };
 }
 
+function notionTarget(p, edit = false) {
+  onlyKeys(p, ['parentId', 'taskId', 'title', ...(edit ? ['newTitle', 'due'] : [])]);
+  const out = {
+    parentId: ident(p, 'parentId', NOTION_ID),
+    taskId: ident(p, 'taskId', NOTION_ID),
+    title: str(p, 'title', { required: true, max: 300 }),
+  };
+  if (edit) {
+    if (p.newTitle !== undefined) out.newTitle = str(p, 'newTitle', { required: true, max: 160 });
+    if (p.due !== undefined) out.due = due(p, 'due', { nullable: true });
+    if (!out.newTitle && out.due === undefined) throw invalid('newTitle', 'Give a title or a due date');
+  }
+  return out;
+}
+
+// Opaque IDs are single provider identifiers, never paths or URLs.
+const GRAPH_ID = /^[A-Za-z0-9_+\/-]{1,1024}={0,2}$/;
+const ACCOUNT_ID = /^[a-f0-9]{64}$/;
+function connectedTarget(type, p, now) {
+  const [provider, op] = type.split('.');
+  const cal = provider === 'outlook';
+  const add = op === 'add';
+  const edit = op === 'edit' || op === 'update';
+  const id = provider === 'todoist' ? /^[A-Za-z0-9_-]{1,128}$/ : GRAPH_ID;
+  onlyKeys(p, ['accountId', 'title', ...(type === 'todoist.complete' ? ['expectedDue'] : []), ...(cal ? [] : ['listId']), ...(add ? [] : [cal ? 'eventId' : 'taskId']),
+    ...(edit ? ['newTitle'] : []), ...(add || edit ? cal ? ['timeZone', 'start', 'end', 'allDay'] : ['due'] : [])]);
+  const out = { accountId: ident(p, 'accountId', ACCOUNT_ID), title: str(p, 'title', { max: add ? 160 : 500, required: true }) };
+  if (edit && p.newTitle !== undefined) out.newTitle = str(p, 'newTitle', { max: 160, required: true });
+  if (cal) {
+    if (!add) out.eventId = ident(p, 'eventId', id);
+    if (add || ['start', 'end', 'timeZone', 'allDay'].some((k) => p[k] !== undefined)) {
+      if (p.allDay !== undefined && p.allDay !== false) throw invalid('allDay', 'Only timed appointments are supported');
+      for (const k of ['start', 'end']) {
+        if (!Number.isSafeInteger(p[k]) || p[k] < Date.UTC(2000, 0) || p[k] >= Date.UTC(2101, 0)) throw invalid(k, 'Choose a valid time');
+      }
+      span({ allDay: false, start: new Date(p.start).toISOString(), end: new Date(p.end).toISOString(), timeZone: p.timeZone }, now);
+      Object.assign(out, { start: p.start, end: p.end, timeZone: p.timeZone, allDay: false });
+    }
+  } else {
+    if (p.expectedDue !== undefined) out.expectedDue = due(p, 'expectedDue');
+    out.listId = ident(p, 'listId', id);
+    if (!add) out.taskId = ident(p, 'taskId', id);
+    if (p.due !== undefined) out.due = due(p, 'due', { nullable: edit });
+  }
+  if (edit && !out.newTitle && out.start === undefined && out.due === undefined) throw invalid('newTitle', 'Say what to change');
+  return out;
+}
+
 const SCHEMAS = {
+  'task.reopen': (p) => SCHEMAS['task.complete'](p),
+  'notion.complete': (p) => notionTarget(p),
+  'notion.reopen': (p) => notionTarget(p),
+  'notion.delete': (p) => notionTarget(p),
+  'notion.edit': (p) => notionTarget(p, true),
   'notion.add'(p) {
     onlyKeys(p, ['kind', 'text']);
     if (p.kind !== 'todo' && p.kind !== 'note') throw invalid('kind', 'kind must be todo or note');
@@ -214,11 +286,12 @@ const SCHEMAS = {
   },
 
   'task.edit'(p) {
-    onlyKeys(p, ['listId', 'taskId', 'title', 'due', 'notes']);
+    onlyKeys(p, ['listId', 'taskId', 'title', 'due', 'notes', 'expectedTitle']);
     const out = { listId: ident(p, 'listId', LIST_ID), taskId: ident(p, 'taskId', TASK_ID) };
     if (p.title !== undefined) out.title = str(p, 'title', { max: 200, required: true });
     if (p.due !== undefined) out.due = due(p, 'due', { nullable: true });
     if (p.notes !== undefined) out.notes = p.notes === null ? null : (str(p, 'notes', { max: 500, multiline: true }) ?? null);
+    if (p.expectedTitle !== undefined) out.expectedTitle = str(p, 'expectedTitle', { max: 200, required: true });
     if (!('title' in out) && !('due' in out) && !('notes' in out)) throw invalid('title', 'Say what to change: title, due or notes');
     return out;
   },
@@ -274,6 +347,7 @@ const SCHEMAS = {
 export function normalize(type, payload, { now } = {}) {
   if (typeof type !== 'string' || !Object.hasOwn(TYPES, type)) throw notAllowed(type);
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw invalid('payload', 'payload must be an object');
+  if (['microsoft', 'todoist', 'outlook'].includes(TYPES[type].service)) return connectedTarget(type, payload, now);
   return SCHEMAS[type](payload, { now });
 }
 
@@ -356,10 +430,45 @@ function guestWords(guests, what, names = []) {
  * will see it, level 3). `context` comes from Google at propose time (the task's title now, the invitation).
  */
 export function describe(type, payload, context = {}, now = Date.now()) {
+  const service = TYPES[type]?.service;
+  if (['microsoft', 'todoist', 'outlook'].includes(service)) {
+    const op = type.split('.')[1];
+    const cal = service === 'outlook';
+    const name = { microsoft: 'Microsoft To Do', todoist: 'Todoist', outlook: 'Outlook Calendar' }[service];
+    const list = context.listTitle ? ` in "${context.listTitle}"` : '';
+    const target = `"${payload.title}"${cal ? eventWhen(context, now) : list} in ${name}`;
+    const changes = [];
+    if (payload.newTitle) changes.push(`rename it "${payload.newTitle}"`);
+    if (payload.due !== undefined) changes.push(payload.due ? `due ${dueWords(payload.due, now)}` : 'remove its due date');
+    if (payload.start !== undefined) {
+      const when = whenWords({ ...payload, start: new Date(payload.start).toISOString(), end: new Date(payload.end).toISOString() }, now);
+      changes.push(`${when} (${payload.timeZone})`);
+    }
+    if (op === 'delete') return { summary: `Delete ${target}. Host-Caster cannot undo this.` };
+    if (op === 'complete') return { summary: `Complete ${context.recurring ? 'this occurrence of ' : ''}${target}.` };
+    if (op === 'reopen') return { summary: `Reopen ${target}.` };
+    return { summary: `${op === 'add' ? 'Add' : 'Change'} ${target}${changes.length ? ': ' + joinAnd(changes) : ''}.` };
+  }
   switch (type) {
     case 'calendar.add': {
       const where = payload.location ? `, at ${payload.location}` : '';
       return { summary: `Add "${payload.title}" to your Google Calendar ${whenWords(payload, now)}${where}. No one is invited.` };
+    }
+    case 'task.reopen':
+      return { summary: `Reopen "${payload.title}" in your Google Tasks.` };
+    case 'notion.complete':
+    case 'notion.reopen':
+    case 'notion.delete':
+    case 'notion.edit': {
+      const where = `in Notion on "${context.pageTitle ?? 'your selected page'}"`;
+      const name = `"${payload.title}"`;
+      if (type === 'notion.delete') return { summary: `Move ${context.row ? 'the entire database row and its contents' : 'the to-do'} ${name} ${where} to the trash.` };
+      if (type === 'notion.complete') return { summary: `Mark ${name} done ${where}.` };
+      if (type === 'notion.reopen') return { summary: `Reopen ${name} ${where}.` };
+      const changes = [];
+      if (payload.newTitle) changes.push(`rename it "${payload.newTitle}"`);
+      if (payload.due !== undefined) changes.push(payload.due ? `make it due ${dueWords(payload.due, now)}` : 'remove its due date');
+      return { summary: `Change ${name} ${where}: ${joinAnd(changes)}.` };
     }
     case 'notion.add':
       return { summary: `Add "${payload.text}" ${payload.kind === 'todo' ? 'as a to-do' : 'as a note'} to your Notion page "${context.pageTitle ?? 'Host-Caster'}".` };

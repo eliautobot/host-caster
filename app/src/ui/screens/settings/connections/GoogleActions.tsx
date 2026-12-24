@@ -1,4 +1,4 @@
-// Connections > Google: what the hosts may DO on Google, only after the listener says yes (core/actions).
+// Connections > Google: what the hosts may DO on Google, under the listener's permissions (core/actions).
 // Turning a switch on asks Google for that one permission (incremental; everyone else keeps read-only); the switch
 // only turns on once Google granted it. Turning it off stops the hosts; the permission itself stays until the
 // listener disconnects Google or removes it in their Google Account.
@@ -23,14 +23,14 @@ const ROWS: { kind: Kind; icon: typeof CalendarPlus; label: string; on: string; 
     kind: 'calendar',
     icon: CalendarPlus,
     label: 'Hosts can add to my calendar',
-    on: 'Adds, moves, renames and deletes your own events and answers invitations, only after you say yes or tap Yes. New events never invite anyone; when an event has guests, Google tells them about a change. An invitation from someone new stays in Gmail until you answer it there.',
+    on: 'Adds, moves, renames and deletes your own events and answers invitations, following your choices under What your hosts can do. New events never invite anyone; when an event has guests, Google tells them about a change. An invitation from someone new stays in Gmail until you answer it there.',
     off: 'Asks Google to let Host-Caster add events to your calendar.',
   },
   {
     kind: 'tasks',
     icon: ListChecks,
     label: 'Hosts can use my Google Tasks',
-    on: 'Your open tasks show up in Your list. Adding, ticking off, changing, moving or deleting a task happens only after you say yes or tap Yes.',
+    on: 'Your open tasks show up in Your list. Done, reopen, edit and move use your permissions under What your hosts can do. Delete always asks. Dismiss hides a task only here.',
     off: 'Asks Google to let Host-Caster read and change your Google Tasks.',
   },
 ];
@@ -92,7 +92,7 @@ export function GoogleActions({ scopes }: { scopes: string[] }) {
       if (!ok) toast('Google did not allow it, so nothing changed.');
       else if (!on(k)) {
         await save(k, true);
-        toast.success(k === 'calendar' ? 'Your hosts can add to your calendar' : 'Your hosts can use your Google Tasks', 'Only after you say yes.');
+        toast.success(k === 'calendar' ? 'Your hosts can add to your calendar' : 'Your hosts can use your Google Tasks', 'Review permissions under What your hosts can do.');
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -150,7 +150,7 @@ export function GoogleActions({ scopes }: { scopes: string[] }) {
         })}
       </div>
       <p className="aw-gactions__note">
-        Nothing changes in Google until you say yes or tap Yes. Your hosts never send or delete mail, pay or invite anyone.{' '}
+        Choose when your hosts must ask first under What your hosts can do. Your hosts never send or delete mail, pay or invite anyone.{' '}
         {(on('calendar') || on('tasks')) && (
           <Link to="/list?view=done" className="aw-gactions__link">
             See what they did

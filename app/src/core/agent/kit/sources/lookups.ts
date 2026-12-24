@@ -1,5 +1,6 @@
 // The look-ups (read only) as kit tools: the 14 the hosts always had (agent/tools.ts runs them), plus the
 // listener's Google Tasks and their music library. Each says why it is not offered and where to turn it on.
+import { connected } from '../../../api/connected';
 import { listTracks } from '../../../db/library';
 import { remoteAvailable, remoteDeviceName } from '../../../devices/remoteInfo';
 import { collapseCopies } from '../../../library/copies';
@@ -151,22 +152,30 @@ const calendarDayTool: AgentTool = {
   kind: 'read',
   core: true,
   keywords: ['today', 'tomorrow', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday', 'week', 'busy', 'free', 'schedule', 'agenda'],
-  available: (env) => lookupAvailable('calendar_search', env),
+  available: (env) => env.connections.lookups?.enabled !== false && env.server?.connected?.microsoft?.calendar && env.connections.agent?.policy?.outlook_calendar !== 'off' ? OK : lookupAvailable('calendar_search', env),
   async run(args, run) {
     const now = new Date();
     const n = dayOffset(args.day, now) ?? (/^\d{4}-\d{2}-\d{2}$/.test(str(args.day, 10)) ? Math.round((Date.parse(`${str(args.day, 10)}T12:00:00`) - new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12).getTime()) / DAY_MS) : undefined);
     if (n === undefined || n < 0 || n > 13) return { ok: false, content: { error: 'Give a day from today up to 13 days ahead.' }, what: 'Calendar day (which day?)' };
     const from = new Date(now.getFullYear(), now.getMonth(), now.getDate() + n).getTime();
-    const to = from + DAY_MS;
-    const google = run.env.connections.calendar?.google ? await invites().catch(() => [] as CalendarEvent[]) : [];
+    const to = new Date(now.getFullYear(), now.getMonth(), now.getDate() + n + 1).getTime();
+    const google = run.env.connections.calendar?.google ? await invites().catch(() => undefined) : [];
     const feeds = await getCalendar({ google: false, icsUrls: run.env.connections.calendar?.icsUrls ?? [] }).catch(() => [] as CalendarEvent[]);
-    const events = [...google, ...feeds]
-      .filter((e) => e.start < to && (e.end ?? e.start + 1) > from)
-      .sort((a, b) => a.start - b.start)
-      .slice(0, 20)
-      .map((e) => ({ id: e.id, title: e.title, ...(e.allDay ? { allDay: true } : { start: localWhen(e.start), ...(e.end ? { end: localWhen(e.end) } : {}) }), ...(e.location ? { location: e.location } : {}), ...(e.organizerSelf === false && e.organizer ? { organizer: e.organizer } : {}) }));
+    const wantOutlook = run.env.connections.agent?.policy?.outlook_calendar !== 'off' &&
+      Boolean(run.env.server?.connected?.microsoft?.calendar || run.env.connections.calendar?.outlook);
+    const snapshot = wantOutlook && run.env.server?.connected?.microsoft?.calendar
+      ? await connected.calendar().catch(() => undefined) : undefined;
+    const expected = run.env.connections.calendar?.outlook;
+    const outlook = snapshot && (!expected || expected === snapshot.accountId) ? snapshot : undefined;
+    const incomplete = google === undefined || (wantOutlook && (!outlook || outlook.partial));
+    const rows = [...(google ?? []), ...feeds, ...(outlook?.events ?? []).map((e) => ({ ...e, id: `outlook:${e.id}`, source: 'outlook' as const }))] as CalendarEvent[];
+    const matches = rows.filter((e) => e.start < to && (e.end ?? e.start + 1) > from)
+      .sort((a, b) => a.start - b.start);
+    const events = matches.slice(0, 20)
+      .map((e) => ({ id: e.id, title: e.title, source: e.source, ...(e.allDay ? { allDay: true } : { start: localWhen(e.start), ...(e.end ? { end: localWhen(e.end) } : {}) }), ...(e.location ? { location: e.location } : {}), ...(e.organizerSelf === false && e.organizer ? { organizer: e.organizer } : {}) }));
     const label = n === 0 ? 'today' : n === 1 ? 'tomorrow' : new Date(from).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
-    return { ok: true, content: { day: label, events }, what: `Calendar: ${label} (${events.length} events)` };
+    const partial = incomplete || matches.length > events.length;
+    return { ok: true, content: { day: label, events, ...(partial ? { partial: true, note: 'Incomplete calendar. Do not claim this time is free.' } : {}) }, what: `Calendar: ${label} (${events.length} events)` };
   },
 };
 

@@ -5,9 +5,10 @@
 // gets the same single action back; a network drop mid-action is retried with the same token or read back from the
 // server, never sent twice.
 import { api, ApiError, isOffline } from '../api/client'
-import { kvGet, kvSet } from '../db/kv'
+import { kvDelete, kvGet, kvSet } from '../db/kv'
 import { getSettings } from '../db'
 import { createEmitter } from '../util/emitter'
+import { isTaskChange, taskPolicy } from './taskPolicy'
 import { actionsApi } from './api'
 import type { ActionOrigin, ActionRecord, ActionsStatus, ConfirmVia, ServerActionType } from './types'
 
@@ -23,23 +24,27 @@ const FINAL = new Set(['done', 'failed', 'cancelled', 'expired', 'undone', 'undo
 export type ProposeProblem = 'offline' | 'signed-out' | 'off' | 'reconnect' | 'invalid' | 'not-allowed' | 'limit' | 'error'
 export type ProposeResult = { ok: true; action: ActionRecord } | { ok: false; problem: ProposeProblem; message?: string; service?: ActionService }
 
-let statusCache: { at: number; value: ActionsStatus } | undefined
+let statusCache: { account: string; at: number; value: ActionsStatus } | undefined
 
 /** What the server can do for this listener right now (scopes granted). Cached a minute. */
 export async function actionsStatus(force = false): Promise<ActionsStatus | undefined> {
   if (!api.available || !api.signedIn) return undefined
-  if (!force && statusCache && Date.now() - statusCache.at < 60_000) return statusCache.value
+  const account = JSON.stringify([api.baseUrl, api.session?.user?.id])
+  if (!force && statusCache?.account === account && Date.now() - statusCache.at < 60_000) return statusCache.value
   try {
-    statusCache = { at: Date.now(), value: await actionsApi.status() }
+    statusCache = { account, at: Date.now(), value: await actionsApi.status() }
     return statusCache.value
   } catch {
-    return statusCache?.value
+    return statusCache?.account === account ? statusCache.value : undefined
   }
 }
 
-export type ActionService = 'calendar' | 'tasks' | 'notion'
+export type ActionService = 'calendar' | 'tasks' | 'notion' | 'microsoft' | 'todoist' | 'outlook'
 
 export function serviceOf(type: ServerActionType): ActionService {
+  if (type.startsWith('todoist.')) return 'todoist'
+  if (type.startsWith('microsoft.')) return 'microsoft'
+  if (type.startsWith('outlook.')) return 'outlook'
   return type.startsWith('task.') ? 'tasks' : type.startsWith('notion.') ? 'notion' : 'calendar'
 }
 
@@ -47,7 +52,7 @@ export function serviceOf(type: ServerActionType): ActionService {
 export async function canAct(service: ActionService): Promise<{ ok: boolean; problem?: ProposeProblem }> {
   if (!api.available) return { ok: false, problem: 'offline' }
   if (!api.signedIn) return { ok: false, problem: 'signed-out' }
-  if (service === 'notion') return { ok: true }
+  if (service !== 'calendar' && service !== 'tasks') return { ok: true }
   const on = (await getSettings()).connections.actions?.[service]
   if (!on) return { ok: false, problem: 'off' }
   const st = await actionsStatus()
@@ -70,6 +75,9 @@ export async function propose(
   opts: { origin: ActionOrigin; said?: string; ref?: string },
 ): Promise<ProposeResult> {
   const service = serviceOf(type)
+  if ((isTaskChange(type) || type === 'notion.add' || type.startsWith('outlook.')) && taskPolicy(type, (await getSettings()).connections) === 'off') {
+    return { ok: false, problem: 'invalid', service, message: 'Turn this action on in Settings, Connections, What your hosts can do' }
+  }
   const can = await canAct(service)
   if (!can.ok) return { ok: false, problem: can.problem!, service }
   try {
@@ -164,6 +172,15 @@ async function waitFinal(id: string, ms = 30_000): Promise<ActionRecord | undefi
  * (done or failed), or undefined when the server could not be reached at all (nothing happened).
  */
 export async function confirmAndRun(action: ActionRecord, via: ConfirmVia): Promise<ActionRecord | undefined> {
+  // The listener can revoke permission while a confirmation is waiting.
+  if (isTaskChange(action.type) || action.type === 'notion.add' || action.type.startsWith('outlook.')) {
+    const c = (await getSettings()).connections
+    const policy = taskPolicy(action.type, c)
+    if (policy === 'off' || (via === 'auto' && policy !== 'auto') || (action.type.startsWith('task.') && !c.actions?.tasks)) {
+      await cancelAction(action)
+      return { ...action, status: 'cancelled', error: { code: 'off', message: 'Task changes are turned off in Settings, Connections.' } }
+    }
+  }
   let token: string | undefined
   let current = action
   try {
@@ -225,8 +242,19 @@ export async function cancelAction(action: ActionRecord): Promise<ActionRecord> 
   }
 }
 
-export async function undoAction(id: string): Promise<ActionRecord> {
-  const { action } = await actionsApi.undo(id)
+export async function undoAction(record: ActionRecord | string): Promise<ActionRecord> {
+  const original = typeof record === 'string' ? (await actionsApi.get(record)).action : record
+  if (isTaskChange(original.type) || original.type === 'notion.add' || original.type.startsWith('outlook.')) {
+    const c = (await getSettings()).connections
+    if ((original.type.startsWith('task.') && !c.actions?.tasks) || taskPolicy(original.type, c) === 'off') {
+      throw new Error('Task changes are turned off in Settings, Connections.')
+    }
+  }
+  const { action } = await actionsApi.undo(original.id)
+  if (action.status === 'undone' && action.type.startsWith('outlook.')) await kvDelete(`calendar:outlook:${action.payload.accountId}`).catch(() => undefined)
+  if (action.status === 'undone' && (isTaskChange(action.type) || action.type === 'notion.add')) {
+    await import('./taskMirror').then((m) => m.refreshTaskSource(action)).catch(() => undefined)
+  }
   actionEvents.emit('change', { action })
   return action
 }

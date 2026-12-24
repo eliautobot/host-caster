@@ -130,7 +130,7 @@ export function CalendarFeedsSection() {
         kind="ics"
         urls={urls}
         placeholder="https://… .ics or webcal://…"
-        onChange={(next) => update({ connections: { ...connections, calendar: { google: connections.calendar?.google ?? false, icsUrls: next } } })}
+        onChange={(next) => update({ connections: { ...connections, calendar: { ...connections.calendar, google: connections.calendar?.google ?? false, icsUrls: next } } })}
       />
       <Hint>
         Outlook, iCloud, Proton, Fastmail and Google all offer a secret ICS link in their calendar sharing settings. Anyone with the link can read

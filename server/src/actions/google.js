@@ -50,6 +50,7 @@ const NOT_DONE = {
   'calendar.delete': 'the event is still in your calendar',
   'task.add': 'nothing was added',
   'task.complete': 'the task is still open',
+  'task.reopen': 'the task is still complete',
   'task.edit': 'the task was not changed',
   'task.delete': 'the task is still in your Google Tasks',
   'task.move': 'the task stayed where it was',
@@ -63,6 +64,7 @@ function failureOf(type, err) {
   const service = SERVICE[TYPES[type].service];
   const notDone = NOT_DONE[type];
   if (err?.code === 'upstream_rate_limited') return new ActionFailure('google_busy', `${service} asked to slow down, so ${notDone}. Try again in a minute.`);
+  if (unknownOutcome(err) && type.startsWith('task.') && type !== 'task.add') return unknownFailure(type);
   if (unknownOutcome(err)) return new ActionFailure('google_unavailable', `${service} did not answer, so ${notDone}.`);
   if (err?.code === 'scope_missing') return new ActionFailure('scope_missing', `Host-Caster is not allowed to change ${service} anymore, so ${notDone}. Reconnect Google to allow it.`);
   if (err?.code === 'google_not_connected' || err?.code === 'google_disabled') return new ActionFailure('google_not_connected', `Google is not connected anymore, so ${notDone}.`);
@@ -141,6 +143,24 @@ function inviteContext(ev, tz) {
   };
 }
 
+// Reject a target edited between the read-back and confirmation. The response
+// must identify the intended task and reflect every requested field.
+function unchanged(action, task) {
+  const title = action.type === 'task.edit' ? action.context.currentTitle : action.payload.title;
+  if (task.deleted || (title && !sameTitle(task.title, title)) || (action.context.etag && action.context.etag !== task.etag)) {
+    throw new ActionFailure('task_changed', 'That Google task changed. Check it again before making this change.');
+  }
+}
+
+function verified(task, id, patch) {
+  if (!task?.id || task.deleted || (id && task.id !== id)) throw unknownFailure('task.edit');
+  for (const [key, value] of Object.entries(patch)) {
+    const matches = key === 'due' ? task.due?.slice(0, 10) === value?.slice(0, 10) :
+      (task[key] ?? '') === (value ?? '');
+    if (!matches) throw unknownFailure('task.edit');
+  }
+}
+
 const taskPath = (listId, taskId) => `/tasks/v1/lists/${enc(listId)}/tasks/${enc(taskId)}`;
 
 /**
@@ -170,29 +190,31 @@ export async function prepare(app, userId, type, payload, { tz } = {}) {
       const list = await lookup(() => api.get(`/tasks/v1/users/@me/lists/${enc(payload.listId)}`), 'listId', 'That list is not in your Google Tasks');
       return { listTitle: String(list.title ?? '').slice(0, 100) };
     }
+    case 'task.reopen':
     case 'task.complete':
     case 'task.edit': {
       const task = await lookup(() => api.get(taskPath(payload.listId, payload.taskId)), 'taskId', 'That task is not in your Google Tasks');
       if (task.deleted) throw invalid('taskId', 'That task is not in your Google Tasks');
-      if (type === 'task.complete') {
+      if (type !== 'task.edit') {
         if (!sameTitle(task.title, payload.title)) throw invalid('title', 'That task has another title in your Google Tasks');
-        if (task.status === 'completed') throw invalid('taskId', 'That task is already done');
-        return {};
+        if ((task.status === 'completed') === (type === 'task.complete')) throw invalid('taskId', type === 'task.complete' ? 'That task is already done' : 'That task is already open');
+        return { etag: task.etag };
       }
-      return { currentTitle: String(task.title ?? '').trim().slice(0, 200) };
+      if (payload.expectedTitle && !sameTitle(task.title, payload.expectedTitle)) throw invalid('expectedTitle', 'That Google task changed. Refresh Your list first');
+      return { etag: task.etag, currentTitle: String(task.title ?? '').trim().slice(0, 200) };
     }
     case 'task.delete':
     case 'task.move': {
       const task = await lookup(() => api.get(taskPath(payload.listId, payload.taskId)), 'taskId', 'That task is not in your Google Tasks');
       if (task.deleted) throw invalid('taskId', 'That task is not in your Google Tasks');
       if (!sameTitle(task.title, payload.title)) throw invalid('title', 'That task has another title in your Google Tasks');
-      if (type === 'task.delete') return {};
+      if (type === 'task.delete') return { etag: task.etag };
       const lists = await lookup(() => api.get('/tasks/v1/users/@me/lists'), 'toListId', 'Your Google Tasks lists could not be read');
       const titleOf = (id) => (lists.items ?? []).find((l) => l.id === id)?.title;
       const fromTitle = payload.listId === '@default' ? (lists.items ?? [])[0]?.title : titleOf(payload.listId);
       const toTitle = titleOf(payload.toListId);
       if (!toTitle) throw invalid('toListId', 'That list is not in your Google Tasks');
-      return { fromTitle: String(fromTitle ?? '').slice(0, 100), toTitle: String(toTitle).slice(0, 100) };
+      return { etag: task.etag, fromTitle: String(fromTitle ?? '').slice(0, 100), toTitle: String(toTitle).slice(0, 100) };
     }
     case 'calendar.update':
     case 'calendar.delete': {
@@ -361,26 +383,35 @@ const EXECUTE = {
       if (!found) throw failureOf(action.type, err);
       task = found;
     }
+    verified(task, undefined, body);
     const listId = listIdOf(task, p.listId);
     return {
       result: { taskId: task.id, listId, ...(task.webViewLink ? { link: task.webViewLink } : {}) },
-      undo: { listId, taskId: task.id },
+      undo: { listId, taskId: task.id, etag: task.etag },
     };
   },
 
   async 'task.complete'(app, api, action, counter, timeoutMs) {
     const p = action.payload;
-    const task = await withRetries(app, () => api.call('PATCH', taskPath(p.listId, p.taskId), { body: { status: 'completed' }, timeoutMs }), counter);
+    const path = taskPath(p.listId, p.taskId);
+    const before = await withRetries(app, () => api.call('GET', path, { timeoutMs }), counter);
+    unchanged(action, before);
+    const reopen = action.type === 'task.reopen';
+    const patch = reopen ? { status: 'needsAction', completed: null } : { status: 'completed' };
+    const task = await withRetries(app, () => api.call('PATCH', path, { body: patch, timeoutMs }), counter);
+    verified(task, p.taskId, patch);
     return {
       result: { taskId: p.taskId, listId: p.listId, ...(task.webViewLink ? { link: task.webViewLink } : {}) },
-      undo: { listId: p.listId, taskId: p.taskId, patch: { status: 'needsAction', completed: null } },
+      undo: { listId: p.listId, taskId: p.taskId, etag: task.etag, patch: reopen ? { status: 'completed' } : { status: 'needsAction', completed: null } },
     };
   },
+
+  'task.reopen'(...args) { return EXECUTE['task.complete'](...args); },
 
   async 'task.edit'(app, api, action, counter, timeoutMs) {
     const p = action.payload;
     const before = await withRetries(app, () => api.call('GET', taskPath(p.listId, p.taskId), { timeoutMs }), counter);
-    if (before.deleted) throw new ActionFailure('not_found', 'That task is no longer in your Google Tasks, so the task was not changed.');
+    unchanged(action, before);
     const patch = {};
     const prev = {};
     if (p.title !== undefined) {
@@ -396,20 +427,27 @@ const EXECUTE = {
       prev.notes = before.notes ?? null;
     }
     const task = await withRetries(app, () => api.call('PATCH', taskPath(p.listId, p.taskId), { body: patch, timeoutMs }), counter);
+    verified(task, p.taskId, patch);
     return {
       result: { taskId: p.taskId, listId: p.listId, ...(task.webViewLink ? { link: task.webViewLink } : {}) },
-      undo: { listId: p.listId, taskId: p.taskId, patch: prev },
+      undo: { listId: p.listId, taskId: p.taskId, etag: task.etag, patch: prev },
     };
   },
 
   async 'task.delete'(app, api, action, counter, timeoutMs) {
     const p = action.payload;
     const before = await withRetries(app, () => api.call('GET', taskPath(p.listId, p.taskId), { timeoutMs }), counter);
-    if (before.deleted) throw new ActionFailure('not_found', 'That task is no longer in your Google Tasks, so there was nothing to delete.');
+    unchanged(action, before);
     try {
       await withRetries(app, () => api.call('DELETE', taskPath(p.listId, p.taskId), { timeoutMs }), counter);
     } catch (err) {
       if (!alreadyGone(err) || counter.attempts < 2) throw err;
+    }
+    try {
+      const deleted = await api.call('GET', taskPath(p.listId, p.taskId), { timeoutMs });
+      if (!deleted?.deleted) throw unknownFailure(action.type);
+    } catch (err) {
+      if (!alreadyGone(err)) throw unknownFailure(action.type);
     }
     // Google gives no way back for a deleted task: Undo puts back a copy (title, notes, due date, done or not)
     const copy = { title: before.title ?? '', ...(before.notes ? { notes: before.notes } : {}), ...(before.due ? { due: before.due } : {}), ...(before.status === 'completed' ? { status: 'completed' } : {}) };
@@ -418,6 +456,7 @@ const EXECUTE = {
 
   async 'task.move'(app, api, action, counter, timeoutMs) {
     const p = action.payload;
+    unchanged(action, await withRetries(app, () => api.call('GET', taskPath(p.listId, p.taskId), { timeoutMs }), counter));
     const task = await withRetries(
       app,
       async (attempt) => {
@@ -431,10 +470,11 @@ const EXECUTE = {
       },
       counter,
     );
-    const taskId = task?.id ?? p.taskId;
+    if (!task?.id || task.deleted || listIdOf(task) !== p.toListId) throw unknownFailure(action.type);
+    const taskId = task.id;
     return {
       result: { taskId, listId: p.toListId, ...(task?.webViewLink ? { link: task.webViewLink } : {}) },
-      undo: { listId: p.toListId, taskId, back: p.listId },
+      undo: { listId: p.toListId, taskId, etag: task.etag, back: p.listId },
     };
   },
 
@@ -537,16 +577,19 @@ const UNDO = {
     }
   },
   async 'task.complete'(app, api, undo, counter, timeoutMs) {
-    await withRetries(app, () => api.call('PATCH', taskPath(undo.listId, undo.taskId), { body: undo.patch, timeoutMs }), counter);
+    const task = await withRetries(app, () => api.call('PATCH', taskPath(undo.listId, undo.taskId), { body: undo.patch, timeoutMs }), counter);
+    verified(task, undo.taskId, undo.patch);
   },
-  async 'task.edit'(app, api, undo, counter, timeoutMs) {
-    await withRetries(app, () => api.call('PATCH', taskPath(undo.listId, undo.taskId), { body: undo.patch, timeoutMs }), counter);
-  },
+  'task.reopen'(...args) { return UNDO['task.complete'](...args); },
+  'task.edit'(...args) { return UNDO['task.complete'](...args); },
   async 'task.delete'(app, api, undo, counter, timeoutMs) {
-    await withRetries(app, () => api.call('POST', `/tasks/v1/lists/${enc(undo.listId)}/tasks`, { body: undo.copy, timeoutMs }), counter);
+    // Restoring a Google deletion creates a copy. Do not replay an insert when its reply is lost.
+    const task = await api.call('POST', `/tasks/v1/lists/${enc(undo.listId)}/tasks`, { body: undo.copy, timeoutMs });
+    verified(task, undefined, undo.copy);
   },
   async 'task.move'(app, api, undo, counter, timeoutMs) {
-    await withRetries(app, () => api.call('POST', `${taskPath(undo.listId, undo.taskId)}/move`, { params: { destinationTasklist: undo.back }, timeoutMs }), counter);
+    const task = await withRetries(app, () => api.call('POST', `${taskPath(undo.listId, undo.taskId)}/move`, { params: { destinationTasklist: undo.back }, timeoutMs }), counter);
+    if (!task?.id || task.deleted || listIdOf(task) !== undo.back) throw unknownFailure('task.move');
   },
   async 'calendar.update'(app, api, undo, counter, timeoutMs) {
     await withRetries(app, () => api.call('PATCH', eventPath(undo.calendarId, undo.eventId), { params: { sendUpdates: undo.sendUpdates ?? 'none' }, body: undo.patch, timeoutMs }), counter);
@@ -567,6 +610,7 @@ const UNDO = {
 const UNDO_FAILED = {
   'calendar.add': 'so the event is still in your calendar',
   'task.add': 'so the task is still in your Google Tasks',
+  'task.reopen': 'so the task is still open',
   'task.complete': 'so the task is still marked done',
   'task.edit': 'so the task keeps its new details',
   'task.delete': 'so the task is still deleted',
@@ -581,10 +625,23 @@ export async function undoAction(app, userId, type, undo) {
   const counter = { attempts: 0 };
   try {
     const api = client(app, userId, type);
+    // Never overwrite later edits when undoing a task change. Older receipts
+    // without a version keep their existing behavior.
+    if (type.startsWith('task.') && undo.etag) {
+      const current = await withRetries(app, () => api.call('GET', taskPath(undo.listId, undo.taskId), { timeoutMs: app.config.actions.googleTimeoutMs }), counter)
+        .catch((err) => { if (type === 'task.add' && alreadyGone(err)) return { deleted: true }; throw err; });
+      if (type === 'task.add' && current.deleted) return { ok: true };
+      if (current.deleted || current.etag !== undo.etag) {
+        return { ok: false, code: 'undo_failed', message: 'This task changed in Google Tasks. I left the newer version alone.' };
+      }
+    }
     await UNDO[type](app, api, undo, counter, app.config.actions.googleTimeoutMs);
     return { ok: true };
   } catch (err) {
     const service = SERVICE[TYPES[type].service];
+    if (type.startsWith('task.') && (err?.code === 'unknown_outcome' || unknownOutcome(err))) {
+      return { ok: false, code: 'undo_failed', message: 'Google Tasks did not confirm Undo. Check the original list before trying again.' };
+    }
     if (err?.code === 'not_found' || err?.code === 'gone') {
       const what = type.startsWith('task.') ? 'That task is no longer in your Google Tasks' : 'That event is no longer in your calendar';
       return { ok: false, code: 'undo_failed', message: `${what}, so there is nothing to undo.` };

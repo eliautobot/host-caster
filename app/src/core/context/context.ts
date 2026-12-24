@@ -46,7 +46,7 @@ export async function buildContext(station: Station, songs: ContextSongs = {}, o
   const conn = settings.connections;
 
   const weatherOn = seg.weather && profile.location && conn.weather?.enabled !== false;
-  const calendarOn = seg.calendar && (conn.calendar?.google || (conn.calendar?.icsUrls?.length ?? 0) > 0);
+  const calendarOn = seg.calendar && (conn.calendar?.google || conn.calendar?.outlook || (conn.calendar?.icsUrls?.length ?? 0) > 0);
   const emailOn = seg.email && (conn.email?.gmail || conn.email?.imap);
   // a station with no feeds of its own reads the account's (the listener's region defaults unless they chose others)
   const account = accountNews(conn.news, { place: profile.location, ...deviceHints() });
@@ -93,6 +93,8 @@ export async function buildContext(station: Station, songs: ContextSongs = {}, o
     upcomingSongs: (songs.upcomingSongs ?? []).slice(0, 3),
     weather,
     calendar: calendar?.length ? calendar : undefined,
+    // A compact, cached Outlook view is not proof of availability.
+    ...(calendarOn && conn.calendar?.outlook ? { calendarPartial: true } : {}),
     email: email?.length ? email : undefined,
     news: news?.length ? news : undefined,
     lifeEvents: lifeEvents.length ? lifeEvents : undefined,

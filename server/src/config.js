@@ -88,6 +88,24 @@ export function loadSecretKey(value, dataDir) {
   return key;
 }
 
+// Provider endpoints and OAuth callbacks receive secrets or short-lived
+// codes. Never send them over plain HTTP except to a local test server.
+function secureEndpoint(value) {
+  const url = URL.parse(value);
+  if (!url || url.username || url.password || url.search || url.hash) return false;
+  const local = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  return local || url.protocol === 'https:';
+}
+
+function connectedConfig(env, name, urls, publicUrl) {
+  const clientId = (env[`${name}_CLIENT_ID`] ?? '').trim();
+  const clientSecret = (env[`${name}_CLIENT_SECRET`] ?? '').trim();
+  const enabled = Boolean(clientId && clientSecret);
+  if (!Object.values(urls).every(secureEndpoint)) throw new Error(`Invalid ${name} provider endpoint`);
+  if (enabled && !secureEndpoint(publicUrl)) throw new Error(`${name} requires an HTTPS PUBLIC_URL (or loopback)`);
+  return Object.freeze({ ...urls, clientId, clientSecret, enabled });
+}
+
 /**
  * Provider endpoints. Real defaults; every URL can be overridden by env so tests can run a fake OAuth server.
  * These are operator-declared (trusted) endpoints and do not go through the private-address guard.
@@ -108,6 +126,17 @@ function providerUrls(env) {
       apiBase: trimSlash(env.X_API_BASE ?? 'https://api.x.com'),
     },
     elevenlabsBase: trimSlash(env.ELEVENLABS_API_BASE ?? 'https://api.elevenlabs.io'),
+    microsoft: {
+      authUrl: env.MICROSOFT_AUTH_URL ?? 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+      tokenUrl: env.MICROSOFT_TOKEN_URL ?? 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
+      apiBase: trimSlash(env.MICROSOFT_API_BASE ?? 'https://graph.microsoft.com/v1.0'),
+    },
+    todoist: {
+      authUrl: env.TODOIST_AUTH_URL ?? 'https://app.todoist.com/oauth/authorize',
+      tokenUrl: env.TODOIST_TOKEN_URL ?? 'https://api.todoist.com/oauth/access_token',
+      apiBase: trimSlash(env.TODOIST_API_BASE ?? 'https://api.todoist.com/api/v1'),
+      revokeUrl: env.TODOIST_REVOKE_URL ?? `${trimSlash(env.TODOIST_API_BASE ?? 'https://api.todoist.com/api/v1')}/revoke`,
+    },
     // Notion connection (hosts read the pages a user shares and add notes when asked). OAuth and API share one base.
     notion: {
       authUrl: env.NOTION_AUTH_URL ?? 'https://api.notion.com/v1/oauth/authorize',
@@ -230,6 +259,9 @@ export function loadConfig(env = process.env) {
     google: Object.freeze({ ...google, ...urls.google, enabled: googleOn }),
     x: Object.freeze({ ...x, ...urls.x, enabled: xOn }),
     elevenlabsBase: urls.elevenlabsBase,
+    /** Optional per-user service connections; neither one enables a new way to sign in. */
+    microsoft: connectedConfig(env, 'MICROSOFT', urls.microsoft, publicUrl),
+    todoist: connectedConfig(env, 'TODOIST', urls.todoist, publicUrl),
     /** Notion: each user connects their own workspace through the server owner's public Notion connection */
     notion: Object.freeze({
       ...urls.notion,

@@ -45,7 +45,7 @@ const TEXT_TYPES = ['paragraph', 'heading_1', 'heading_2', 'heading_3', 'bullete
  * The gray "  on air, Oct 31, 3:42 PM" tail writeBlock adds to what the hosts wrote: when they also read that page
  * (one shopping list for both), they say "oat milk", not "oat milk on air, Oct 31, 3:42 PM".
  */
-const isStamp = (t) =>
+export const isStamp = (t) =>
   t?.annotations?.color === 'gray' && /^\s+(on air|via your AI app|Host-Caster recap), /.test(String(t.plain_text ?? t.text?.content ?? ''));
 
 /** One block -> { kind, text } or undefined (images, embeds, checked to-dos, empty lines are left out). */

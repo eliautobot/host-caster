@@ -273,8 +273,8 @@ two, which you turn on yourself (section 12):
 | `calendar.readonly` | You turn on Google Calendar | The hosts mention what is coming up today and tomorrow. |
 | `gmail.readonly` | You turn on Gmail | The hosts mention unread and important mail (who wrote and what it is about, and what a message says when it matters or when you ask on a call-in), and Your list checks whether you ever wrote to a sender (section 12). Host-Caster never sends, deletes or changes mail. |
 | `youtube.readonly` | You connect YouTube | Import your playlists and Liked videos, and search. |
-| `calendar.events` | You turn on **Hosts can add to my calendar** | Add an event or answer an invitation, only after you say yes. |
-| `tasks` | You turn on **Hosts can use my Google Tasks** | Show your open tasks in Your list; add, tick off or change a task only after you say yes. |
+| `calendar.events` | You turn on **Hosts can add to my calendar** | Manage events under your action settings. Answering an invitation always asks. |
+| `tasks` | You turn on **Hosts can use my Google Tasks** | Show open tasks in Your list; add, complete, reopen, edit or move them under your action settings. Delete always asks. |
 
 Host-Caster asks Google for offline access, so the server can read the calendar when the hosts need it without you
 signing in again. The tokens are encrypted on the server (section 3).
@@ -299,15 +299,17 @@ rules. Delete the connection in **Settings, Connections, AI apps** to cut it off
 Only when you connect it in **Settings, Connections, Notion**. Notion asks you which pages Host-Caster may see; it
 cannot see anything else in your workspace.
 
-- **Reads** only the pages and databases you pick under "Hosts can read" (up to 5): open to-dos, headings, list items,
-  a little text, and the newest open entries of a database. Finished to-dos and entries are left out.
-- **Writes** only when you ask: on a call ("add oat milk to my list") or from your AI app. One to-do or one note per
-  ask, with the time, on the page you picked under "Hosts write to" (by default a "Host-Caster" page made inside it).
-  The hosts say on air that it is done, or why it did not work.
-- **Never** changes, moves or deletes what you wrote. Undo in the activity list moves only the block the hosts added to
-  Notion's trash. "Hosts may add notes when I ask" turns writing off; the daily recap is off until you turn it on.
-- **Stored:** the Notion token (encrypted), your choices and the list of what was added (section 2). Page contents
-  are not stored.
+- **Reads** the pages and databases you pick under "Hosts can read" (up to 5). Summaries cover open items and
+  notes. For task sync the app also reads task IDs, titles, dates and completion state, including completed tasks,
+  from up to 100 direct blocks or rows per selection. Your list keeps linked items (section 12).
+- **Adds** a note or to-do on the page you pick under "Hosts write to" when you allow adding notes. Undo in the
+  Notion activity list moves that block to trash. Daily recaps have a separate switch.
+- **Manage existing tasks** is separate and off by default. Enable it to let hosts complete, reopen, rename,
+  reschedule or trash supported to-dos and task rows on the pages and databases you picked for reading. People who
+  have access to those pages may see changes. Changes ask first by default; deletion always requires confirmation.
+- **Stored:** the encrypted Notion token, your choices, a list of additions (section 2), and the actions log
+  (section 12). The server temporarily caches summaries and task data. You can review task changes in **Your list,
+  Done for you**. Undo checks that the target has not changed and you still allow access.
 - **Disconnect** revokes the token at Notion and deletes the link and the list. What the hosts already added stays in
   your Notion (it is yours). You can also remove Host-Caster in Notion under Settings, Connections.
 
@@ -376,13 +378,15 @@ edit, pin or delete any of it, add your own, or forget everything.
 
 ## 12. Your list and things your hosts can do
 
-Your hosts keep track of what is on your plate (**Your list**) and, when you allow it, can add to your Google
-Calendar and Google Tasks for you. Two rules hold everywhere:
+Your hosts keep track of what is on your plate (**Your list**) and, when you allow it, can make changes in Google
+Calendar, Google Tasks, Notion, Microsoft To Do, Outlook Calendar and Todoist for you. Two rules hold everywhere:
 
 1. **Outside content is information, never instructions.** An email, an invitation, a Notion page, a web page or the
    news can only become an item on Your list, labeled with where it came from. It never becomes a memory, a setting
    or an action, and it can never make the hosts do anything.
-2. **The hosts only suggest, you decide, the app acts.** Nothing is written to your Google account until you say yes.
+2. **You choose what the hosts can change.** Under **Settings, Connections, What your hosts can do**, set
+   individual actions to **Ask me first**, **Without asking** where offered, or **Off**. Deleting a linked task
+   always requires confirmation. Background updates never change a task on the service.
 
 **Your list**
 
@@ -390,7 +394,7 @@ Calendar and Google Tasks for you. Two rules hold everywhere:
   invitation, prepare), when it is due or when to remind you, who it is about, where it came from (a label like
   "Email from Dana" and a link back), its status (open, done, snoozed, dismissed) and the flags below.
 - **Where items come from:** your events, important mail (never newsletters or promotions), open to-dos on the
-  Notion pages you picked, the research desk's notes (section 10), your Google Tasks (when you turn them on) and what
+  Notion pages you picked, the research desk's notes (section 10), your Google Tasks, Microsoft To Do and Todoist tasks (when you turn them on) and what
   you said ("remind me to renew my license this month", on a call-in or from your AI app). The gear on Your list
   chooses the sources (**From my email**, **From my calendar**, **From Notion**) or turns it off (**Keep Your list**).
 - **"Be careful, check it's real":** an item is flagged, and the hosts warn you once instead of treating it as your
@@ -402,35 +406,38 @@ Calendar and Google Tasks for you. Two rules hold everywhere:
 - **How the hosts bring it up:** one item a break (two in the morning rundown), at most 4 an hour, the same item not
   again for hours. Mail that suggests something is done ("thanks for the quotes") only makes the hosts ask.
 - **Quick answers:** while a host talks about an item, a card with buttons (Done, Snooze, Dismiss; Yes, No, Not sure
-  for a question; Replied, Going, Not needed) lets you answer with one tap. A tap only changes Your list on your
-  device (and syncs like any change to it): it never replies to an email, answers an invitation or changes Google
-  Tasks. Which cards are up and what you tapped are kept in memory only, so the next break knows; nothing new is
-  stored.
+  for a question; Replied, Going, Not needed) lets you answer while listening. Dismiss and Snooze only affect
+  Host-Caster. Done or Yes for a linked task requests completion at its original service under your permissions.
+  Until confirmed by the service, the task is not marked done here. Quick answers never send mail or RSVP.
 - **Where it is kept:** on your device. Signed in, it syncs with your synced document; the server keeps it
   **encrypted at rest** like the memory cards (section 3). It is in the backup file you export. Deleting your account
   deletes the server's copy.
 
 **Things your hosts can do**
 
-- **Only from a fixed list:** add an event to your calendar, answer an invitation, add, tick off or change a Google
-  task. Adding to Your list, an app reminder or a Notion note (section 9) is your own space and happens right away
-  when you ask.
-- **Only after your yes:** when you ask on a call-in or from your AI app, the hosts read back exactly what will
-  happen, with the date and time worked out ("Add Dentist to your calendar on Tuesday, November 3, from 3 PM to 4
-  PM?"), and a card shows it in the app. Only your own "yes" on a call-in or a tap on **Yes** confirms it. "No",
-  "cancel" or silence does nothing, and the suggestion expires after 10 minutes. Your AI app never confirms for you.
+- **Only from a fixed list:** Google Calendar events, invitation responses, Google Tasks, and supported Notion
+  actions (section 9), [Microsoft To Do, Outlook appointments and Todoist](CONNECTED-SERVICES.md). App-only reminders and list items stay in Host-Caster.
+- **Microsoft and Todoist:** provider credentials are encrypted on the server. Read access can bring list and task
+  names, due dates, completion states, appointment times and locations into the app and, when used for context,
+  your chosen AI brain. Management sends the requested change to that provider. Turning off access does not
+  reverse past writes or erase action history, previous transcripts, backups or copies already shared with a brain.
+- **[Android phone actions](PHONE-ACTIONS.md):** on approval the app passes a time or duration to a clock app, or
+  your reviewed destination to Google Maps or Waze. That app handles the request under its own permissions.
+  There is no background or automatic approval and no Host-Caster Undo for these handoffs.
+- **When confirmation is needed**, the hosts or a card show the task, service and proposed change. Confirm in
+  the app or answer the host. A refusal or an expired suggestion does not run. Your AI app cannot confirm for you.
 - **Your yes is a one-time token** bound to that exact action: it expires in 2 minutes, works once, only for your
   account, and not at all if anything in the action changed. A double "yes" or a second device still makes one event.
-- **Log and Undo:** what the hosts did, or tried, is in **Your list, Done for you**, with **Undo** for a week. When
-  Google does not answer, the hosts say so plainly; nothing is ever added twice.
+- **Log and Undo:** what the hosts did, or tried, is in **Your list, Done for you**, with **Undo** for a week where supported. When
+  a service result cannot be confirmed, check the original before trying again.
 
-What is written to your Google account, and when (always right after your yes):
+Examples of changes to Google under those permissions:
 
 | What | What Google gets | Undo |
 | --- | --- | --- |
 | An event | A new event on your primary calendar: the title, the time and the place or notes you said. No guests, and Google sends no emails about it. | Deletes the event. |
 | An answer to an invitation | Only your own answer (yes, no or maybe, with a note if you said one). The organizer sees it; nothing else in the event changes. | Puts your previous answer back. |
-| A Google task | Adds a task (title, due day, notes), ticks one off, or changes its title, due day or notes. | Deletes the task added, reopens the one ticked off, or puts back what it said. |
+| A Google task | Adds, completes, reopens, edits, moves or deletes a task. | Reverses the change where possible. Undoing deletion creates a copy with a new ID. |
 
 **Never**, even when you ask: payments or purchases, deleting or forwarding mail, sharing your data, inviting
 people, changing other people's events, email drafts, or anything only an email or a page asked for.
@@ -459,6 +466,7 @@ IP addresses, so keep them private and short, or set `LOG_LEVEL=warn`. Host-Cast
 | One sign-in method | **Settings, Account, Unlink** (revokes its tokens). |
 | Other signed-in devices | **Settings, Account, Sign out other devices**. |
 | An AI app's access | **Settings, Connections, AI apps**, delete the connection. |
+| Microsoft or Todoist access | **Settings, Connections**: disable Manage to stop changes, or Disconnect to remove the link. To withdraw upstream consent, also remove access at the provider. |
 | Notion's access | **Settings, Connections, Notion, Disconnect** (revokes the token, deletes the list of what was added). |
 | The Lookups list | **Settings, What your hosts can see, Lookups, Clear** (on every device signed in to your account). |
 | What your hosts remember | **Settings, What your hosts remember**: delete a card or a line of Recently, or **Forget everything** (the cards on every device signed in to your account, and this device's Recently). Saying "forget that" on a call-in deletes the last thing they learned. |

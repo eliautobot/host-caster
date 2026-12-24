@@ -22,7 +22,9 @@ import { runAction } from '../../actions';
 import { BUTTONS, HIDE_AFTER_MS, holdCard, openCards, type QuickAnswer, type QuickCard } from '@/core/tracker/quick';
 import { answerQuick, undoQuick } from '@/core/tracker/quickAnswer';
 import { untilWords } from '../../list/format';
-import { cx } from '../../components';
+import type { ActionRecord } from '@/core/actions';
+import { ActionCard } from '../../actions/ActionCard';
+import { cx, toast } from '../../components';
 import { useIsDesktop } from '../../hooks/useMediaQuery';
 import { usePresence, useQuick, useReducedMotion } from './useQuick';
 import './quick.css';
@@ -60,12 +62,12 @@ function TimeLeft({ card }: { card: QuickCard }) {
   return <span key={card.hideAt} className="aw-qa__time" style={style} aria-hidden />;
 }
 
-function Card({ card }: { card: QuickCard }) {
+function Card({ card, onAction }: { card: QuickCard; onAction: (a: ActionRecord) => void }) {
   const Icon = card.set === 'ask' ? MessageCircleQuestion : card.set === 'reply' ? Mail : KIND_ICON[card.kind] ?? ListTodo;
   const a = card.answered?.answer;
   const AfterIcon = a ? ANSWER_ICON[a] : Check;
   const tap = (answer: QuickAnswer) => void runAction(async () => {
-    await answerQuick(card.itemId, answer);
+    await answerQuick(card.itemId, answer, Date.now(), onAction, (message) => toast.error('Task not confirmed', message));
   });
   return (
     <article
@@ -126,10 +128,12 @@ export interface QuickAnswersProps {
   /** sheet = Now Playing, home = the Home station card, popover = the player chip's panel */
   variant: 'sheet' | 'home' | 'popover';
   className?: string;
+  onReceipt?: (shown: boolean) => void;
 }
 
-export function QuickAnswers({ variant, className }: QuickAnswersProps) {
+export function QuickAnswers({ variant, className, onReceipt }: QuickAnswersProps) {
   const s = useQuick();
+  const [action, setAction] = useState<ActionRecord>();
   const desktop = useIsDesktop();
   const calm = useReducedMotion();
   const [more, setMore] = useState(false);
@@ -153,10 +157,11 @@ export function QuickAnswers({ variant, className }: QuickAnswersProps) {
     if (!below || Date.now() - lastTouch < 4000) return;
     ref.current?.scrollIntoView({ behavior: calm ? 'auto' : 'smooth', block: 'nearest' });
   }, [below, calm]);
-  if (!shown.length && !undo.length) return null;
+  if (!shown.length && !undo.length && !action) return null;
   const count = shown.filter((p) => !p.leaving).length;
   return (
     <section ref={ref} className={cx('aw-qa', `aw-qa--${variant}`, className)} aria-label="Quick answers">
+      {action && <ActionCard key={action.id} action={action} onDismiss={() => { setAction(undefined); onReceipt?.(false); }} />}
       {below && count > 0 && (
         <button
           type="button"
@@ -177,7 +182,7 @@ export function QuickAnswers({ variant, className }: QuickAnswersProps) {
         {shown.map((p) => (
           <li key={p.key} className={cx('aw-qa__slot', p.leaving && 'is-leaving')}>
             <div className="aw-qa__slot-in">
-              <Card card={p.item} />
+              <Card card={p.item} onAction={(a) => { setAction(a); onReceipt?.(true); }} />
             </div>
           </li>
         ))}

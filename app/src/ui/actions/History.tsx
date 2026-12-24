@@ -18,7 +18,7 @@ function HistoryRow({ a }: { a: ActionRecord }) {
   const undo = async () => {
     setBusy(true);
     try {
-      const r = await undoAction(a.id);
+      const r = await undoAction(a);
       toast(r.status === 'undone' ? 'Undone. It is back the way it was.' : `Could not undo: ${plain(r.error?.message ?? 'try again later')}`);
     } catch (err) {
       toast.error('Could not undo', plain(errorText(err)));
@@ -64,7 +64,7 @@ export function ActionsHistory() {
   const list = useLoad(() => (signedIn ? actionHistory(50) : Promise.resolve([])), [signedIn, tick]);
   const rows = list.data ?? [];
   if (!signedIn) {
-    return <EmptyState size="compact" icon={HistoryIcon} title="Sign in to let your hosts do things for you" description="With Google connected, they can add to your calendar and use your Google Tasks, always after you say yes." />;
+    return <EmptyState size="compact" icon={HistoryIcon} title="Sign in to let your hosts do things for you" description="Connect Google, Microsoft, Todoist or Notion and choose which changes your hosts can make." />;
   }
   if (!rows.length) {
     return (
@@ -72,7 +72,7 @@ export function ActionsHistory() {
         size="compact"
         icon={HistoryIcon}
         title={list.error ? 'Could not load this right now' : list.loading ? 'Loading...' : 'Nothing yet'}
-        description={list.error ? plain(errorText(list.error)) : list.loading ? undefined : 'When you say yes to something your hosts offer to do, it shows up here, with Undo.'}
+        description={list.error ? plain(errorText(list.error)) : list.loading ? undefined : 'Changes your hosts make show up here, with Undo when available.'}
       />
     );
   }

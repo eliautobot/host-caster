@@ -4,10 +4,11 @@ import { useState } from 'react';
 import { Bot, CalendarDays, Check, Clock, ExternalLink, ListChecks, Mail, Mic, NotebookPen, RotateCcw, ShieldAlert, UserRound, X, type LucideIcon } from 'lucide-react';
 import { dismiss, markDone, reopen, snooze, updateItem } from '@/core/tracker';
 import { openExternal } from '@/core/native';
-import { offerGoogleDone } from '@/core/actions';
+import { requestTask, doneLine } from '@/core/actions';
+import { linked, type TaskEdit, type TaskOp } from '@/core/actions/taskPolicy';
 import type { TrackedItem, TrackedSourceType } from '@/core/types';
 import { runAction } from '../actions';
-import { Badge, Button, Chip, IconButton, cx, toast } from '../components';
+import { Badge, Button, Chip, IconButton, Sheet, TextField, cx, toast } from '../components';
 import { KIND_LABEL, dueLabel, openLabel, plain, snoozeChoices, untilWords, whoLine } from './format';
 
 const SOURCE_ICON: Record<TrackedSourceType, LucideIcon> = {
@@ -15,6 +16,8 @@ const SOURCE_ICON: Record<TrackedSourceType, LucideIcon> = {
   event: CalendarDays,
   notion: NotebookPen,
   gtask: ListChecks,
+  microsoft: ListChecks,
+  todoist: ListChecks,
   you: Mic,
   'ai-app': Bot,
 };
@@ -47,21 +50,40 @@ export function ItemRow({ item, now = Date.now() }: { item: TrackedItem; now?: n
   const SourceIcon = item.source.type === 'you' && /typed|added/i.test(item.source.label) ? UserRound : SOURCE_ICON[item.source.type] ?? UserRound;
   const isGtask = Boolean(item.gtask) || item.source.type === 'gtask';
 
+  const [editing, setEditing] = useState(false);
+  const [title, setTitle] = useState('');
+  const [date, setDate] = useState('');
+  const [busy, setBusy] = useState(false);
+  const service = item.connectedTask ? (item.connectedTask.provider === 'microsoft' ? 'Microsoft To Do' : 'Todoist') : item.notionTask ? 'Notion' : 'Google Tasks';
+  const readOnly = item.connectedTask?.readOnly;
+  const original = item.connectedTask?.title ?? item.notionTask?.title ?? item.gtask?.title ?? item.what;
+  const day = item.due?.slice(0, 10) ?? '';
+  const change = async (op: TaskOp, edit?: TaskEdit) => {
+    setBusy(true);
+    try {
+      const a = await requestTask(item, op, edit);
+      setEditing(false);
+      if (a.status === 'proposed') {
+        toast({ title: `Confirm the change in ${service}`, description: 'Review the card at the top of Your list. Nothing has changed yet.' });
+        document.querySelector('.aw-list')?.scrollIntoView({ block: 'start' });
+      } else if (a.status === 'done') toast({ title: doneLine(a) });
+    } finally { setBusy(false); }
+  };
   const tick = () =>
     runAction(async () => {
+      if (linked(item)) return change(done ? 'reopen' : 'complete');
       if (done) {
         await reopen(item.id);
         return;
       }
-      const closed = (await markDone(item.id, 'you')) ?? item;
+      await markDone(item.id, 'you');
       toast({ title: 'Ticked off', description: item.what, action: { label: 'Undo', onClick: () => void reopen(item.id) } });
-      // a Google task: done here now; the card at the top asks before it is marked complete in Google Tasks too
-      if (closed.gtask && (await offerGoogleDone(closed).catch(() => undefined))) toast({ title: 'Also in Google Tasks?', description: 'Tap Yes on the card at the top to mark it complete there too.' });
+
     });
   const drop = () =>
     runAction(async () => {
       await dismiss(item.id);
-      toast({ title: 'Removed from Your list', description: item.what, action: { label: 'Undo', onClick: () => void reopen(item.id) } });
+      toast({ title: 'Removed from Your list', description: linked(item) ? `Only hidden here. ${service} is unchanged.` : item.what, action: { label: 'Undo', onClick: () => void reopen(item.id) } });
     });
   const later = (until: number) =>
     runAction(async () => {
@@ -72,7 +94,7 @@ export function ItemRow({ item, now = Date.now() }: { item: TrackedItem; now?: n
 
   return (
     <div className={cx('aw-li', done && 'is-done', snoozed && 'is-snoozed', item.flags?.careful && 'is-careful')} data-item={item.id}>
-      <button type="button" className={cx('aw-li__check', done && 'is-on')} onClick={() => void tick()} aria-label={done ? `Undo done: ${item.what}` : `Done: ${item.what}`} title={done ? 'Undo done' : 'Done'}>
+      <button type="button" className={cx('aw-li__check', done && 'is-on')} disabled={busy || readOnly} onClick={() => void tick()} aria-label={done ? `Undo done: ${item.what}` : `Done: ${item.what}`} title={done ? 'Undo done' : 'Done'}>
         <Check aria-hidden />
       </button>
 
@@ -83,7 +105,7 @@ export function ItemRow({ item, now = Date.now() }: { item: TrackedItem; now?: n
           {snoozed ? (
             <span>Snoozed until {untilWords(item.snoozedUntil!, now)}</span>
           ) : done ? (
-            <span>Done{item.doneBy === 'google' ? ' in Google Tasks' : item.doneBy === 'call-in' ? ' on a call-in' : ''}</span>
+            <span>Done{item.doneBy === 'microsoft' || item.doneBy === 'todoist' ? ` in ${service}` : item.doneBy === 'google' ? ' in Google Tasks' : item.doneBy === 'notion' ? ' in Notion' : item.doneBy === 'call-in' ? ' on a call-in' : ''}</span>
           ) : (
             due && <span className={cx('aw-li__due', due.overdue && 'is-overdue')}>{due.text}</span>
           )}
@@ -102,6 +124,24 @@ export function ItemRow({ item, now = Date.now() }: { item: TrackedItem; now?: n
           {item.flags?.newSender && <Badge tone="warm">New sender</Badge>}
         </p>
 
+        {readOnly && <p className="aw-li__meta">Read-only list. Make changes in {service}.</p>}
+        {linked(item) && !readOnly && !done && (
+          <>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setTitle(original); setDate(day); setEditing(true); }}>Manage in {service}</Button>
+            <Sheet open={editing} onClose={() => setEditing(false)} title={`Manage in ${service}`} size="sm"
+              description="These changes affect the original task. To hide it only in Host-Caster, use Dismiss instead.">
+              <div className="aw-list">
+                <TextField label="Task name" value={title} onChange={setTitle} maxLength={160} />
+                {item.connectedTask?.canDate !== false && item.notionTask?.canDate !== false && <TextField label="Due date" type="date" value={date} onChange={setDate} />}
+                <Button variant="primary" loading={busy} disabled={!title.trim() || (title.trim() === original && date === day)}
+                  onClick={() => void runAction(() => change('edit', {
+                    ...(title.trim() === original ? {} : { title: title.trim() }), ...(date === day ? {} : { due: date || null }),
+                  }))}>Update in {service}</Button>
+                <Button disabled={busy} onClick={() => void runAction(() => change('delete'))}>Delete from {service}…</Button>
+              </div>
+            </Sheet>
+          </>
+        )}
         {item.flags?.careful && (
           <p className="aw-li__careful" role="note">
             <ShieldAlert aria-hidden />
@@ -112,7 +152,7 @@ export function ItemRow({ item, now = Date.now() }: { item: TrackedItem; now?: n
           </p>
         )}
 
-        {item.suggestDone && !done && (
+        {item.suggestDone && !readOnly && !done && (
           <div className="aw-li__suggest" role="status">
             <span>
               Looks done: {plain(item.suggestDone.why).replace(/\.$/, '')}. Tick it off?
@@ -144,8 +184,8 @@ export function ItemRow({ item, now = Date.now() }: { item: TrackedItem; now?: n
 
       <div className="aw-li__end">
         {done ? (
-          <Button size="sm" variant="ghost" icon={RotateCcw} onClick={() => void tick()}>
-            Undo done
+          <Button size="sm" variant="ghost" icon={RotateCcw} disabled={busy || readOnly} onClick={() => void tick()}>
+            {linked(item) ? 'Reopen' : 'Undo done'}
           </Button>
         ) : snoozed ? (
           <Button size="sm" variant="ghost" icon={RotateCcw} onClick={() => void runAction(() => reopen(item.id))}>

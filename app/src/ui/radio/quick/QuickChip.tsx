@@ -45,13 +45,14 @@ export function QuickChip({ variant }: { variant: 'bar' | 'mini' }) {
   const wrap = useRef<HTMLDivElement>(null);
   const waiting = openCards(s).length;
   const here = path === '/' || path === '/now-playing';
-  const show = onAir && !here && (waiting > 0 || (open && (s.cards.length > 0 || Boolean(s.undo))));
+  const [receipt, setReceipt] = useState(false);
+  const show = onAir && !here && (waiting > 0 || (open && (receipt || s.cards.length > 0 || Boolean(s.undo))));
 
   useEffect(() => {
     if (!show) setOpen(false);
   }, [show]);
   useEffect(() => {
-    if (!open) return;
+    if (!open) { setReceipt(false); return; }
     const away = (e: PointerEvent) => {
       if (!wrap.current?.contains(e.target as Node)) setOpen(false);
     };
@@ -73,7 +74,7 @@ export function QuickChip({ variant }: { variant: 'bar' | 'mini' }) {
         <div ref={wrap} className={cx('aw-qa-chipwrap', `aw-qa-chipwrap--${variant}`)}>
           {open && (
             <div className="aw-qa-pop" id={`aw-qa-pop-${variant}`} role="dialog" aria-label="Quick answers">
-              <QuickAnswers variant="popover" />
+              <QuickAnswers variant="popover" onReceipt={setReceipt} />
             </div>
           )}
           <button

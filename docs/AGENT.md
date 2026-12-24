@@ -3,7 +3,7 @@
 How Host-Caster's hosts know what they can do and do it, in a live call, the chat, an on-air call-in and a note
 from the listener's own AI app. The model is the same as in agent frameworks: the model gets a list of
 tools rebuilt every turn, a plain description of what it can and cannot do, and every write goes through code
-that checks it. Code lives in `app/src/core/agent/kit/` (client) and `server/src/actions/` (Google and Notion writes).
+that checks it. Code lives in `app/src/core/agent/kit/` (client) and `server/src/actions/` (Google, Notion, Microsoft Graph and Todoist writes).
 
 ## 1. One tool registry, rebuilt every turn
 
@@ -14,7 +14,7 @@ A tool (`kit/types.ts`, `AgentTool`) is:
 | `name` | what the model calls (`google_task_delete`) |
 | `title`, `group` | plain words for Settings ("Delete a task", "Google Tasks") |
 | `description`, `parameters` | what the model reads: one sentence and a JSON schema |
-| `kind` | `read` (looks something up), `app-write` (changes only Host-Caster data, runs at once, can be undone), `outside-write` (changes another account: it only proposes, the listener says yes) |
+| `kind` | `read` (looks something up), `app-write` (changes only Host-Caster data, runs at once, can be undone), `outside-write` (requests an action under the listener's policy) |
 | `level` | outside writes: 2 = only the listener sees it, 3 = other people see it (a read-back names them) |
 | `policies` | the choices Settings offers for it (`auto`, `ask`, `off`) |
 | `available(env)` | `{ ok: true }` or `{ ok: false, reason, fix }` |
@@ -69,13 +69,14 @@ can use my Google Tasks").
 - Look-ups (`read`): calendar_event, calendar_search, email_search, email_read, email_thread, notion_search,
   notion_read, open_link, news_article, weather, web_search, memory_search, journal_search, my_list, plus
   `calendar_day` (every event on one day: Google's search matches words, not days), `google_tasks` (lists and their
-  tasks) and `music_search` (the music library).
+  tasks), `notion_tasks` (selected checkboxes and task rows) and `music_search` (the music library).
 - Host-Caster data (`app-write`, policies auto / off): `list_add`, `list_complete`, `list_dismiss`, `list_edit`
   (rename, due, reminder, snooze), `memory_remember`, `memory_forget`, `play_song` (plays next), `undo_change`
   (the last change in this conversation: an app change, or a Google / Notion action the listener said yes to; the
   latter only in a listener turn, only when their own words ask for an undo, never one other people were told about).
 - Other accounts (`outside-write`): `google_task_add`, `google_task_edit`, `google_task_complete`,
-  `google_task_delete`, `google_task_move`, `calendar_add`, `calendar_update`, `calendar_delete`,
+  `google_task_reopen`, `google_task_delete`, `google_task_move`, `notion_task_complete`, `notion_task_reopen`,
+  `notion_task_edit`, `notion_task_delete`, `calendar_add`, `calendar_update`, `calendar_delete`,
   `invite_answer` (level 3) and `notion_add` (append a to-do or a note to the page the listener chose: the server
   action type `notion.add`, so allowed / ask first / off mean the same as for Google; default allowed without asking). A change or cancel of an event with guests is level 3: the read-back says how many guests Google tells.
 - Approvals: `approve_action`, `cancel_action` (section 4).
@@ -126,11 +127,11 @@ the first run already read something.
 
 Then `confirmAndRun` gets the one-time token bound to the payload and runs it. The server takes a confirmation
 only `via` `call-in` | `call` | `chat` | `tap` | `auto` (never `ai-app`); `auto` only for level 2 and never for a
-proposal an AI app made.
+proposal an AI app made or a task deletion.
 
 Per-tool policy (Settings, Connections, What your hosts can do; kv-free, in `settings.connections.agent.policy`):
 `auto` (allowed without asking), `ask` (ask first), `off`. Defaults: reads and app writes `auto`, outside writes
-`ask`, Notion `auto`. Level 3 tools never offer `auto`. `auto` for an outside write still proposes (the server's
+`ask` except `notion_add` (`auto`). Level 3 tools and task deletion never offer `auto`. `auto` for an outside write still proposes (the server's
 checks and log) and then confirms at once with `via: 'auto'`, only in a listener turn.
 
 ## 5. One agent for every door
@@ -153,12 +154,23 @@ once more after 9 s (remote brains; a local model is never cut short). The on-ai
 follow-up ITEMS, heads-ups with their notes); its answer rides into the break only when it used a tool or was asked
 something, else the break reacts to the call as always.
 
-Quick answers (ARCHITECTURE.md, Quick answers): a break's writer tags each line that brings up a YOUR LIST item
-(`[L1]` at its end, taken out before it is spoken), so the item's card shows while that line is said. What the listener
-taps (Done, Snooze, Yes, ...) changes only Your list; the next break's FACTS carry it as QUICK ANSWERS ("Pay the
-electric bill": they tapped Done. It is ticked off.) with the rule that they are settled: never ask about them again,
-a word of thanks at most. The live call and the call-in agent read Your list as it is now, so an answered item is
-already done, snoozed or gone there.
+### Linked tasks
+
+- `my_list` returns stable local IDs. `list_complete` and `list_edit` on a linked item go through the corresponding
+  Google Tasks, Notion, Microsoft To Do or Todoist tool's permission. They are not a local update followed by a second optional tool call.
+  `list_dismiss` and snooze affect Host-Caster only. A quick Done or Yes or a tap on Your list uses the same actions
+  engine. A short call-in like "I already did that" can resolve the last aired question but still needs confirmation.
+- For a direct request, use `google_tasks` / `notion_tasks` / `microsoft_tasks` / `todoist_tasks` and the provider's `*_task_complete`, `*_task_reopen`,
+  `*_task_edit` or `*_task_delete`. Deleting the original always needs explicit confirmation, even in auto mode.
+  Read-only background work cannot confirm or change provider data.
+- Notion: pick the parent in **Hosts can read** and switch on **Manage existing tasks** (off by default; independent
+  of adding notes). Supports top-level to-do blocks and database rows with a single recognized completion field.
+  Dates are days, not ranges or reminders. When a status or an edit is ambiguous, ask the user to edit in Notion.
+- `taskPolicy.ts` resolves IDs and grants. `taskMirror.ts` reflects confirmed changes. A failed, unknown, declined
+  or expired attempt is not a completion. Sync uses service IDs, never closes items missing from a partial snapshot,
+  and respects local dismissals. History and Undo live in **Your list, Done for you**.
+- Regression checks: server `test/actions-agent.test.js` and `test/notion.test.js`; app `turn.test.ts`,
+  `tracker.test.ts` and `node e2e/task-sync.e2e.mjs <dist>` from `app/` (browser build and simulated Notion).
 
 Models without native tool calls use the JSON way (`{"tool": .., "args": ..}` / `{"done": ..}`, `agent/loop.ts`)
 with the same tools, writes included. The server takes up to 64 tools a request (64 KB together, `ai/wire.js`); an
@@ -181,16 +193,33 @@ The turn then gets what happened as a fact (WHAT JUST HAPPENED in a call or chat
 `play_song` is off for that turn, so the model only confirms it; a call-in that code handled has no agent turn. One song
 stays the agent's `play_song` (or the plain reader's "play ...").
 
+### Other services and Android
+
+- [Microsoft To Do, Outlook Calendar and Todoist](CONNECTED-SERVICES.md) use the listener's own account.
+  The task tools above also support `microsoft_task_add` and `todoist_task_add`. The lookup resolves the
+  account, list and task IDs. The server checks access again at the point of use, then reads back the result.
+  Task and calendar defaults apply to new items, not existing links. Timed reminders stay local.
+- `outlook_calendar` reads upcoming appointments. `outlook_add`, `outlook_update` and `outlook_delete`
+  always ask. Outlook never borrows Google's write switch or treats an unavailable calendar as empty.
+- [Android phone actions](PHONE-ACTIONS.md) are local to an unlocked, foreground Android app.
+  `android_alarm`, `android_timer` and `android_navigate` use the listener's words, not model-supplied parameters.
+  These require a tap, not a spoken approval. The receipt describes the handoff, not what the receiving app did.
+
 ## 6. Server action types
 
 `server/src/actions/registry.js`: `calendar.add`, `calendar.update`, `calendar.delete`, `task.add`,
-`task.edit`, `task.complete`, `task.delete`, `task.move`, `invite.respond`, `notion.add` (`actions/notion.js`: the
+`task.edit`, `task.complete`, `task.reopen`, `task.delete`, `task.move`, `invite.respond`, `notion.complete`,
+`notion.reopen`, `notion.edit`, `notion.delete` (`actions/notion-tasks.js`) and `notion.add` (`actions/notion.js`: the
 page the listener chose, writes switched on, undo moves only that block to Notion's trash). A level 3 read-back names
 the guests Google tells (3 at most, then "N more"). Strict schemas, a level from Google's
 answer at propose time (an event with guests: 3), the plain summary, the scope check, Google retries. Undo:
 
 | Type | Undo |
 | --- | --- |
+| `microsoft.*` / `todoist.*` | Add, edit, complete or reopen: reverse the verified change when safe. No Undo for delete or for advancing a recurrence. |
+| `outlook.*` | Add: remove the new appointment. Update: restore changed fields. Delete: no Undo. |
+| `task.complete` / `task.reopen` | restores the previous completion state if the task has not changed |
+| `notion.complete` / `notion.reopen` / `notion.edit` / `notion.delete` | restores changed fields or untrashes the same record if it is still unchanged and permitted |
 | `task.delete` | puts back a copy (title, notes, due) in the same list; Google gives it a new id |
 | `task.move` | moves it back to the list it came from |
 | `calendar.update` | sets the old title, place and times back (guests are told again when they were told) |

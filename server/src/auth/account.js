@@ -1,5 +1,6 @@
 // Local accounts, native code exchange, /api/me, link/unlink and account deletion.
 import { HttpError } from '../errors.js';
+import { forgetConnected } from '../integrations/connected/auth.js';
 import { forgetNotion } from '../integrations/notion/routes.js';
 import { verifierMatches } from './binding.js';
 import { isServerOwner } from './owner.js';
@@ -189,6 +190,7 @@ export async function accountRoutes(app) {
     }
     await app.chatgpt.forgetUser(user.id);
     await forgetNotion(app, user.id);
+    await forgetConnected(app, user.id);
     deleteUser(app.db, user.id);
     clearSessionCookie(app, reply);
     return reply.status(204).send();

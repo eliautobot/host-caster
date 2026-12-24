@@ -31,7 +31,7 @@ const SERVICES: Service[] = [
     description:
       'What is coming up, from every calendar you see in Google Calendar, with the details (who is invited, the video call, what to prepare). Holiday and other calendars you only subscribe to are mentioned, never turned into to-dos.',
     get: (c) => c.calendar?.google,
-    set: (c, on) => ({ ...c, calendar: { icsUrls: c.calendar?.icsUrls ?? [], google: on } }),
+    set: (c, on) => ({ ...c, calendar: { ...c.calendar, icsUrls: c.calendar?.icsUrls ?? [], google: on } }),
     check: async () => {
       const r = await integrations.calendar(36);
       return `${r.events.length} event${r.events.length === 1 ? '' : 's'} in the next 36 hours, from ${r.calendars} calendar${r.calendars === 1 ? '' : 's'}`;

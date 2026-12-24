@@ -105,23 +105,24 @@ export const TOOL_SPECS: Record<ToolName, ToolSpec> = {
 // ---- what this account can use -------------------------------------------------------------------------------------
 
 export interface ServerAgentStatus {
-  tools: { calendar: boolean; gmail: boolean; imap: boolean; notion: boolean; web: boolean; webProvider?: string; links: boolean; notionLinked?: boolean; notionWrite?: boolean };
+  tools: { calendar: boolean; gmail: boolean; imap: boolean; notion: boolean; web: boolean; webProvider?: string; links: boolean; notionLinked?: boolean; notionWrite?: boolean; notionTasks?: boolean; connected?: Partial<Record<import('../types').TaskProvider, import('../api/connected').Permissions & { configured: boolean; connected: boolean }>> };
   caps: { lookupsPerDay: number; webSearchesPerDay: number };
   used: { lookups: number; webSearches: number };
 }
 
-let statusCache: { at: number; value?: ServerAgentStatus } = { at: 0 };
+let statusCache: { account?: string; at: number; value?: ServerAgentStatus } = { at: 0 };
 
 /** The server's view (cached 5 minutes, or `maxAgeMs`); undefined when signed out or unreachable. */
 export async function serverStatus(fresh = false, maxAgeMs = 5 * 60_000): Promise<ServerAgentStatus | undefined> {
   if (!api.available || !api.signedIn) return undefined;
-  if (!fresh && Date.now() - statusCache.at < maxAgeMs) return statusCache.value;
+  const account = JSON.stringify([api.baseUrl, api.session?.user?.id]);
+  if (!fresh && statusCache.account === account && Date.now() - statusCache.at < maxAgeMs) return statusCache.value;
   try {
     const value = await request<ServerAgentStatus>('GET', '/api/agent/status', undefined, { timeoutMs: 8000 });
-    statusCache = { at: Date.now(), value };
+    statusCache = { account, at: Date.now(), value };
     return value;
   } catch {
-    statusCache = { at: Date.now() - 4 * 60_000, value: statusCache.value };
+    statusCache = { account, at: Date.now() - 4 * 60_000, value: statusCache.account === account ? statusCache.value : undefined };
     return statusCache.value;
   }
 }

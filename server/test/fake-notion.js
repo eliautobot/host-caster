@@ -43,7 +43,7 @@ export async function startFakeNotion(t, { clientId = 'notion-client', clientSec
     url: `https://www.notion.so/${p.id.replace(/-/g, '')}`,
     properties: { title: { id: 'title', type: 'title', title: rt(p.title) } },
   });
-  const sourceObj = (s) => ({ object: 'data_source', id: s.id, title: rt(s.title), in_trash: false, last_edited_time: now() });
+  const sourceObj = (s) => ({ properties: s.properties, object: 'data_source', id: s.id, title: rt(s.title), in_trash: false, last_edited_time: now() });
   const findBlock = (id) => {
     for (const p of pages.values()) {
       const b = p.blocks.find((x) => x.id === id);
@@ -127,7 +127,16 @@ export async function startFakeNotion(t, { clientId = 'notion-client', clientSec
       ].filter((o) => !q || JSON.stringify(o).toLowerCase().includes(q));
       return json(res, 200, { object: 'list', results, has_more: false });
     }
-    if ((m = /^\/v1\/pages\/([^/]+)$/.exec(p)) && req.method === 'GET') {
+    if ((m = /^\/v1\/pages\/([^/]+)$/.exec(p))) {
+      const row = [...sources.values()].flatMap((s) => s.rows).find((x) => x.id === m[1]);
+      if (row) {
+        if (req.method === 'PATCH') {
+          for (const [k, v] of Object.entries(body.properties ?? {})) Object.assign(row.properties[k], v);
+          if (body.in_trash !== undefined) row.in_trash = body.in_trash;
+        }
+        return json(res, 200, row);
+      }
+      if (req.method !== 'GET') return notFound();
       const page = pages.get(m[1]);
       return page ? json(res, 200, pageObj(page)) : notFound();
     }
@@ -156,6 +165,15 @@ export async function startFakeNotion(t, { clientId = 'notion-client', clientSec
         page.last_edited_time = now();
         return json(res, 200, { object: 'list', results: added });
       }
+    }
+    if ((m = /^\/v1\/blocks\/([^/]+)$/.exec(p)) && req.method !== 'DELETE') {
+      const hit = findBlock(m[1]);
+      if (!hit) return notFound();
+      if (req.method === 'PATCH' && !state.ignorePatch) {
+        if (body.to_do) Object.assign(hit.block.to_do, body.to_do);
+        if (body.in_trash !== undefined) hit.block.in_trash = body.in_trash;
+      }
+      return json(res, 200, { ...hit.block, parent: { type: 'page_id', page_id: hit.page.id } });
     }
     if ((m = /^\/v1\/blocks\/([^/]+)$/.exec(p)) && req.method === 'DELETE') {
       const hit = findBlock(m[1]);

@@ -7,6 +7,8 @@ import { hostsCanDo, type CanDo, type CanDoTool } from '@/core/agent/kit/catalog
 import { POLICY_WORDS, withPolicy } from '@/core/agent/kit/policy';
 import { NEVER } from '@/core/agent/kit/selfknow';
 import type { Policy } from '@/core/agent/kit/types';
+import { serviceEvents } from '@/core/api/connected';
+import { notion } from '@/core/api/notion';
 import { radio } from '@/core/radio';
 import { useSettings } from '@/state/settings';
 import { useTunedStationId } from '@/state/stations';
@@ -18,6 +20,8 @@ function statusOf(t: CanDoTool): string {
   if (t.policy === 'off') return 'Off. Your hosts will not do this.';
   if (t.reason === 'signed-out') return 'Needs you signed in.';
   if (!t.ok) return t.fix ? `${t.fix}.` : 'Not available right now.';
+  if (t.name === 'list_complete' || t.name === 'list_edit') return 'Linked tasks follow the permissions you set for their original service.';
+  if (t.name === 'list_dismiss') return 'Hides items in Host-Caster only.';
   if (t.kind === 'app-write') return 'Done right away. You can undo it.';
   const others = t.level === 3 ? ' Other people will see it.' : '';
   return t.policy === 'auto' ? `Done without asking.${others}` : `Your hosts ask you first.${others}`;
@@ -54,6 +58,9 @@ export function HostsCanDoSection() {
   const update = useSettings((s) => s.update);
   const [can, setCan] = useState<CanDo>();
   const stationId = useTunedStationId();
+  const [revision, setRevision] = useState(0);
+  useEffect(() => serviceEvents.on('change', () => setRevision((n) => n + 1)), []);
+  useEffect(() => notion.on('settings', () => setRevision((n) => n + 1)), []);
   useEffect(() => {
     let live = true;
     void hostsCanDo(radio.musicHooks(), stationId).then(
@@ -63,9 +70,9 @@ export function HostsCanDoSection() {
     return () => {
       live = false;
     };
-  }, [connections, stationId]);
+  }, [connections, stationId, revision]);
 
-  const setPolicy = (t: CanDoTool, p: Policy) => void update({ connections: withPolicy(connections, t, p) });
+  const setPolicy = (t: CanDoTool, p: Policy) => void update({ connections: withPolicy(connections, { ...t, policies: t.choices }, p) });
   const writes = (can?.groups ?? []).map((g) => ({ ...g, writes: g.tools.filter((t) => t.kind !== 'read'), reads: g.tools.filter((t) => t.kind === 'read') }));
   const ready = (can?.groups ?? []).flatMap((g) => g.tools).filter((t) => t.kind !== 'read' && t.ok && t.policy !== 'off').length;
 
@@ -73,12 +80,11 @@ export function HostsCanDoSection() {
     <SectionCard id="hosts-can-do" icon={Wand2} title="What your hosts can do" status={can ? `${ready} things they can do for you right now` : 'Checking…'}>
       <div className="aw-cando">
         <p className="aw-cando__intro">
-          Ask on a call, in the chat or in a call-in, in your own words. Your hosts pick the right tool. Anything in another account waits for your yes, and
-          they only say it is done when it is.
+          Ask on a call, in the chat or in a call-in, in your own words. Your hosts pick the right tool. Changes marked Ask me first wait for your yes. Without asking lets hosts act directly on your request. Deleting a task always asks.
         </p>
         {can?.groups.some((g) => g.tools.some((t) => t.reason === 'signed-out')) && (
           <p className="aw-cando__warn">
-            Sign in to let your hosts use Google, your email and Notion. <Link to="/settings/account">Account</Link>
+            Sign in to use your connected accounts. <Link to="/settings/account">Account</Link>
           </p>
         )}
         {can && !can.brain && (

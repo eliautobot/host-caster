@@ -29,6 +29,8 @@ export interface TrackedDraft {
   source: TrackedSource
   flags?: TrackedItem['flags']
   gtask?: TrackedItem['gtask']
+  connectedTask?: TrackedItem['connectedTask']
+  notionTask?: TrackedItem['notionTask']
   memoryId?: string
   status?: TrackedStatus
 }
@@ -57,17 +59,21 @@ function dueDay(due?: string): string | undefined {
  * very alike, same due day and the same person, so an email and the event it is about become one item.
  */
 export function sameAs(items: TrackedItem[], d: TrackedDraft, key = itemKey(d.source, d.what)): TrackedItem | undefined {
+  // A title match is not a service identity. Never merge across services,
+  // across remote records with the same title, or with an unrelated email.
+  if (d.connectedTask) {
+    const t = d.connectedTask
+    return items.find(({ connectedTask: i }) => i && i.provider === t.provider && i.accountId === t.accountId && i.taskId === t.taskId && i.listId === t.listId)
+  }
+  if (d.notionTask) return items.find((i) => i.notionTask?.taskId === d.notionTask!.taskId && i.notionTask.parentId === d.notionTask!.parentId)
+  if (d.gtask) return items.find((i) => i.gtask?.taskId === d.gtask!.taskId && i.gtask.listId === d.gtask!.listId)
+  items = items.filter((i) => !i.gtask && !i.notionTask && !i.connectedTask)
   const exact = items.find((i) => i.key === key)
   if (exact) return exact
-  if (d.gtask) {
-    const t = items.find((i) => i.gtask?.taskId === d.gtask!.taskId)
-    if (t) return t
-  }
-  // two different Google tasks are two things the listener wrote down, however alike
   let best: { item: TrackedItem; score: number } | undefined
   for (const i of items) {
     if (i.status === 'done' && i.doneAt && Date.now() - i.doneAt > DONE_VISIBLE_MS) continue
-    if (d.gtask && i.gtask) continue
+
     const sim = similarity(i.what, d.what)
     const sameSource = !!d.source.id && i.source.type === d.source.type && i.source.id === d.source.id
     const samePerson = !i.who || !d.who || i.who.toLowerCase().split(' ')[0] === d.who.toLowerCase().split(' ')[0]
@@ -133,6 +139,8 @@ export function addItem(d: TrackedDraft, now = Date.now()): Promise<{ item: Trac
         who: twin.who ?? d.who,
         flags: mergeFlags(twin.flags, d.flags),
         gtask: twin.gtask ?? d.gtask,
+        connectedTask: twin.connectedTask ?? d.connectedTask,
+        notionTask: twin.notionTask ?? d.notionTask,
         memoryId: twin.memoryId ?? d.memoryId,
         source: twin.source.link || !d.source.link ? twin.source : { ...twin.source, link: d.source.link },
         status: closed ? 'open' : twin.status,
@@ -159,6 +167,8 @@ export function addItem(d: TrackedDraft, now = Date.now()): Promise<{ item: Trac
       flags: d.flags && (d.flags.careful || d.flags.newSender) ? d.flags : undefined,
       key,
       gtask: d.gtask,
+      connectedTask: d.connectedTask,
+      notionTask: d.notionTask,
       memoryId: d.memoryId,
     }
     await db.tracker.put(item)
@@ -199,7 +209,7 @@ export function snooze(id: string, until: number, now = Date.now()): Promise<Tra
   return updateItem(id, { status: 'snoozed', snoozedUntil: until }, now)
 }
 export function dismiss(id: string, now = Date.now()): Promise<TrackedItem | undefined> {
-  return updateItem(id, { status: 'dismissed', suggestDone: undefined }, now)
+  return updateItem(id, { status: 'dismissed', removedAtSource: false, suggestDone: undefined }, now)
 }
 
 /**
@@ -237,11 +247,13 @@ export function noteMentioned(ids: string[], now = Date.now()): Promise<void> {
 /** Old done/dismissed items fade out; open items stay within MAX_OPEN (undated outside items go first). */
 export async function trim(now = Date.now()): Promise<string[]> {
   const rows = await db.tracker.toArray()
-  const drop = rows.filter((i) => (i.status === 'done' || i.status === 'dismissed') && now - (i.doneAt ?? i.updatedAt) > KEEP_MS).map((i) => i.id)
+  // Keep the local opt-out: otherwise the next import would resurrect a hidden task.
+  const drop = rows.filter((i) => (i.status === 'done' || (i.status === 'dismissed' && (i.removedAtSource || !(i.gtask || i.notionTask || i.connectedTask)))) &&
+    now - (i.doneAt ?? i.updatedAt) > KEEP_MS).map((i) => i.id)
   const open = rows.filter((i) => i.status !== 'done' && i.status !== 'dismissed')
   if (open.length > MAX_OPEN) {
     const extra = open
-      .filter((i) => i.source.type !== 'you' && !i.gtask)
+      .filter((i) => i.source.type !== 'you' && !i.gtask && !i.notionTask && !i.connectedTask)
       .sort((a, b) => (a.due ? 1 : 0) - (b.due ? 1 : 0) || a.updatedAt - b.updatedAt)
       .slice(0, open.length - MAX_OPEN)
     drop.push(...extra.map((i) => i.id))

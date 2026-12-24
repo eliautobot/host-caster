@@ -11,7 +11,17 @@ const NOW = Date.parse('2026-11-01T12:00:00Z');
 const ch = (...codes) => String.fromCodePoint(...codes);
 const HIDDEN_TEST = new RegExp(`[${ch(0x200b)}${ch(0x202e)}]`);
 
+const target = { parentId: '11111111-2222-3333-4444-555555555555', taskId: '99999999-2222-3333-4444-555555555555', title: 'Call mom' };
+const connected = { accountId: 'a'.repeat(64), title: 'Call mom' };
+const timed = { start: NOW + 60_000, end: NOW + 3600_000, timeZone: 'UTC' };
 const VALID = {
+  'outlook.add': { ...connected, ...timed },
+  'outlook.update': { ...connected, eventId: 'id+1==', newTitle: 'Call Dave' },
+  'outlook.delete': { ...connected, eventId: 'id+1==' },
+  ...Object.fromEntries(['microsoft', 'todoist'].flatMap((p) => ['add', 'complete', 'edit', 'delete', 'reopen'].map((op) =>
+    [`${p}.${op}`, { ...connected, listId: 'L', ...(op === 'add' ? {} : { taskId: 'T' }), ...(op === 'edit' ? { newTitle: 'Call Dave' } : {}) }]))),
+  'notion.complete': target, 'notion.reopen': target, 'notion.delete': target, 'notion.edit': { ...target, due: null, newTitle: 'Call mum' },
+  'task.reopen': { listId: 'Work', taskId: 'Task', title: 'Call mom' },
   'calendar.add': { title: 'Dentist', allDay: false, start: '2026-11-03T15:00:00-05:00', end: '2026-11-03T16:00:00-05:00', timeZone: 'America/New_York', location: '12 Main St', notes: 'Bring the card' },
   'task.add': { title: 'Send the quotes', notes: 'All three', due: '2026-11-05', listId: '@default' },
   'task.complete': { listId: 'MTAzNzEyNDA4MjM0NTA2NDgwOTg6MDow', taskId: 'cGhyczhLeFFMclRSR2JsSQ', title: 'Send the quotes' },
@@ -163,7 +173,7 @@ test('schemas: never-allowed types', () => {
   for (const type of ['mail.forward', 'mail.delete', 'payment.send', 'purchase.make', 'calendar.invite', 'calendar.share', 'calendar.attendees', 'event.delete', 'task.share', 'drive.share', 'list.add', 'reminder.add', 'Task.Add', 'task.add\u0000', 'hasOwnProperty', '__proto__', '', undefined, null, 7, {}, []]) {
     assert.throws(() => normalize(type, { title: 'x' }), (err) => err.code === 'action_not_allowed' && err.statusCode === 400, String(type));
   }
-  assert.deepEqual(Object.keys(TYPES).sort(), ['calendar.add', 'calendar.delete', 'calendar.update', 'invite.respond', 'notion.add', 'task.add', 'task.complete', 'task.delete', 'task.edit', 'task.move']);
+  assert.deepEqual(Object.keys(TYPES).sort(), Object.keys(VALID).sort());
 });
 
 /** a small deterministic random source */
@@ -205,10 +215,18 @@ test('schemas: 3000 fuzzed payloads either come back clean or are refused with a
     ch(0x1f600),
   ];
   const ALLOWED = {
+    'outlook.add': ['accountId', 'title', 'start', 'end', 'timeZone', 'allDay'],
+    'outlook.update': ['accountId', 'title', 'eventId', 'start', 'end', 'timeZone', 'allDay', 'newTitle'],
+    'outlook.delete': ['accountId', 'title', 'eventId'],
+    ...Object.fromEntries(['microsoft', 'todoist'].flatMap((p) => ['add', 'complete', 'edit', 'delete', 'reopen'].map((op) =>
+      [`${p}.${op}`, ['accountId', 'listId', 'title', ...(p === 'todoist' && op === 'complete' ? ['expectedDue'] : []), ...(op === 'add' ? ['due'] : ['taskId']), ...(op === 'edit' ? ['newTitle', 'due'] : [])]]))),
+    'notion.complete': Object.keys(target), 'notion.reopen': Object.keys(target), 'notion.delete': Object.keys(target),
+    'notion.edit': [...Object.keys(target), 'due', 'newTitle'],
+    'task.reopen': ['listId', 'taskId', 'title'],
     'calendar.add': ['title', 'allDay', 'start', 'end', 'timeZone', 'location', 'notes'],
     'task.add': ['title', 'notes', 'due', 'listId'],
     'task.complete': ['listId', 'taskId', 'title'],
-    'task.edit': ['listId', 'taskId', 'title', 'due', 'notes'],
+    'task.edit': ['listId', 'taskId', 'title', 'due', 'notes', 'expectedTitle'],
     'invite.respond': ['calendarId', 'eventId', 'response', 'note'],
     'task.delete': ['listId', 'taskId', 'title'],
     'task.move': ['listId', 'taskId', 'title', 'toListId'],
@@ -238,7 +256,7 @@ test('schemas: 3000 fuzzed payloads either come back clean or are refused with a
     // what comes back has only the allowed keys, with the right types, and text without hidden characters
     for (const [k, v] of Object.entries(out)) {
       assert.ok(ALLOWED[type].includes(k), `${type}: ${k}`);
-      assert.ok(v === null || ['string', 'boolean'].includes(typeof v), `${type}.${k}: ${typeof v}`);
+      assert.ok(v === null || ['string', 'boolean'].includes(typeof v) || (type.startsWith('outlook.') && ['start', 'end'].includes(k) && Number.isSafeInteger(v)), `${type}.${k}: ${typeof v}`);
       if (typeof v === 'string') assert.ok(!HIDDEN_TEST.test(v) && v === v.trim(), `${type}.${k} clean`);
     }
     assert.ok(describe(type, out, { currentTitle: 'x', title: 'Q4', organizer: 'Dana Reyes', start: NOW + 86_400_000, tz: 'UTC' }, NOW).summary.length > 10);

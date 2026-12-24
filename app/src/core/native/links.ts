@@ -63,7 +63,7 @@ function deliver(url: string): void {
   lastAt = now;
   // The sign-in tab stays open on iOS after the redirect. Android already removed it (MainActivity is singleTask),
   // and Browser.close() there re-creates the controller activity, which opens the sign-in URL a second time.
-  if (platform === 'ios' && (url.startsWith(`${APP_SCHEME}://auth`) || url.startsWith(`${APP_SCHEME}://plan`))) void Browser.close().catch(() => {});
+  if (platform === 'ios' && (url.startsWith(`${APP_SCHEME}://auth`) || url.startsWith(`${APP_SCHEME}://plan`) || url.startsWith(`${APP_SCHEME}://connected?`))) void Browser.close().catch(() => {});
   if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('hostcaster:deeplink', { detail: url }));
   if (!subscribers.size) {
     queued.push(url);

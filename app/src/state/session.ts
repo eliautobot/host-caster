@@ -2,6 +2,7 @@
 // web OAuth return (?signedIn= / ?linked= / ?error=) and sends first-run users to onboarding.
 import { create } from 'zustand';
 import { api, auth, isOnline, listenForDeepLinks, online, signInErrorText, sync, type SyncState } from '@/core/api';
+import { finishConnection, serviceEvents } from '@/core/api/connected';
 import { listenForNotionLinks, notion } from '@/core/api/notion';
 import { getSettings } from '@/core/db';
 import { devices } from '@/core/devices';
@@ -180,6 +181,11 @@ export function startSessionStore(): () => void {
     }),
     // phones: Stripe Checkout and the Portal hand back with hostcaster://billing?status=...
     onDeepLink((url) => {
+      if (url.startsWith('hostcaster://connected?')) void finishConnection(url, sessionReady).then((result) => {
+        if (!result) return;
+        serviceEvents.emit('change', result.provider);
+        navigate(`/settings/connections?${result.provider}=${result.ok ? 'connected' : (result.error ?? 'error')}`);
+      }).catch(() => navigate('/settings/connections'));
       const m = /^[a-z][a-z0-9+.-]*:\/\/billing\?status=([a-z]+)/i.exec(url);
       if (m) navigate(m[1] === 'done' ? '/settings/plan?checkout=done' : '/settings/plan?portal=1');
       // the website's "Back to the app" after the plan link: re-read the plan from Stripe and show it

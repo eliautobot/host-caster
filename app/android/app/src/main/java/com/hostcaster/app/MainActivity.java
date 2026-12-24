@@ -22,6 +22,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(LoopbackPlugin.class);
         registerPlugin(DeviceMusicPlugin.class);
         registerPlugin(RemotePlugin.class);
+        registerPlugin(PhoneActionsPlugin.class);
         super.onCreate(savedInstanceState);
         // music on the device plays from where it is, with seeking, and songs of the person's other devices come in
         // through the page (DeviceMusicStream, RemotePlugin); the rest is Capacitor's

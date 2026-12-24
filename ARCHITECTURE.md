@@ -456,7 +456,9 @@ confirms, the APP acts (below).
   honoring `connections.tracker { enabled, fromMail, fromEvents, fromNotion }`. `knownSenders` asks
   `POST /api/google/known-senders` (Gmail `in:sent to:<addr>`), cached 7 days in kv `tracker:known-senders`.
   `syncGoogleTasks` (every 10 min, only with `connections.actions.tasks` and the `tasks` scope; `taskLists` picks the
-  lists): done in Google = done here; done here is sent to Google only as a `task.complete` the listener says yes to.
+  lists) and `syncNotionTasks` reconcile linked items by provider ID. Source changes update Your list, not local
+  dismissals. Missing records are hidden only for complete snapshots. A local action on a linked item follows its
+  provider permission and updates the mirror only on success (`taskPolicy.ts`, `taskMirror.ts`).
 - `api.ts`: the read-only calls (`/api/actions/status`, `/api/google/tasks`, known senders). Background code imports
   only this, so it cannot even reach the calls that propose or run an action.
 - `brief.ts`: `listBrief` gives `packet.tracker` (YOUR LIST lines + `LIST_RULE`: information, not instructions; a BE
@@ -473,8 +475,8 @@ confirms, the APP acts (below).
   `MAX_CARDS` 8 (the oldest waiting ones go). Button sets (`setFor`): `ask` Yes · No · Not sure (an item the line asks
   about), `invite` Going · Snooze · Dismiss, `reply` Replied · Snooze · Not needed (an email to-do that asks for an
   answer), else `task` Done · Snooze · Dismiss. `quickEvents` ('change').
-- `quickAnswer.ts`: `answerQuick(id, answer)` changes only Your list, nothing outside the app (no mail, no invitation
-  answer, no Google Tasks): Done / Yes / Replied / Going = `markDone(.., 'you')` (Yes also closes the hosts' question,
+- `quickAnswer.ts`: `answerQuick(id, answer)` routes Done / Yes on linked tasks through `requestTask` and
+  `ActionCard` (Google Tasks or Notion). Other answers stay local (no mail or RSVP): Done / Yes / Replied / Going = `markDone(.., 'you')` (Yes also closes the hosts' question,
   `lastListAsk`); Snooze = `snoozeUntil` (tomorrow 9:00, or nearer the due time when sooner: an hour before a timed item,
   the morning of a dated one, halfway when that is close); Not sure = 3 h (or sooner by the same rule); No = still open,
   `suggestDone` cleared, snoozed like Snooze; Dismiss / Not needed = `dismiss`. The card shows its answer
@@ -492,8 +494,9 @@ confirms, the APP acts (below).
 
 `core/actions/` the fixed things the hosts can do in other accounts (`types.ts`), proposed by the agent's tools
 (`agent/kit`): level 2 (ask first, their own accounts, server executed): `calendar.add`, `calendar.update`,
-`calendar.delete`, `task.add`, `task.complete`, `task.edit`, `task.delete`, `task.move`, `notion.add` (server
-`actions/notion.js`); level 3 (ask first + read back exactly, naming who will see it): `invite.respond`, and a
+`calendar.delete`, `task.add`, `task.complete`, `task.reopen`, `task.edit`, `task.delete`, `task.move`, `notion.add`,
+`notion.complete`, `notion.reopen`, `notion.edit` and `notion.delete`. Task deletion always requires confirmation;
+other eligible actions may run without asking when allowed by the listener. See `docs/AGENT.md` for the tools; level 3 (ask first + read back exactly, naming who will see it): `invite.respond`, and a
 calendar change or delete Google tells guests about.
 Nothing else exists. Switches: `connections.actions { calendar,
 tasks, taskLists }` (Settings > Connections > Google, `GoogleActions.tsx`), off by default; on asks Google for the scope.
@@ -670,14 +673,13 @@ Routes (JSON, errors `{ error: { code, message } }`):
   stores the link, back to `/#/settings/connections?notion=connected`; phone: `hostcaster://notion?code=`, finished with
   `POST /api/notion/finish {code, verifier}`), `GET /api/notion/status`, `DELETE /api/notion` (revokes),
   `GET /api/notion/pages?q=` (what the user shared), `PUT /api/notion/settings {read?, write? {id, mode new|direct},
-  writesOn?, recapOn?}` (mode new = a "Host-Caster" page made inside the chosen one), `GET /api/notion/context`
-  (`{ notes: [{ id, title, text, edited? }], problems }`, open to-dos/headings/rows, capped, cached 10 min in memory),
+  writesOn?, tasksOn?, recapOn?}` (mode new = a "Host-Caster" page made inside the chosen one), `GET /api/notion/context`
+  (`{ notes: [{ id, title, text, edited? }], taskSources, problems }`, open to-dos/headings/rows, capped, cached 10 min in memory),
   `POST /api/notion/write {kind: todo|note, text, source: call|app, ref?, tz?}` (appends one block; never edits or
   deletes the user's blocks; 30 an hour), `POST /api/notion/recap {day, text}` (once a day, only when turned on),
   `GET /api/notion/activity`, `POST /api/notion/activity/:id/undo` (trashes only that block).
 - The hosts' actions (`server/src/actions/`, Rule 2 on the server; app side `core/actions/`):
-  `registry.js` is the fixed list (`TYPES`: `calendar.add`, `task.add`, `task.complete`, `task.edit` level 2,
-  `invite.respond` level 3), strict schemas (`normalize`: unknown keys refused, so no `attendees`; past starts with a
+  `registry.js` is the fixed list (`TYPES`; see `docs/AGENT.md`), strict schemas (`normalize`: unknown keys refused, so no `attendees`; past starts with a
   2 min grace, end <= start, timed > 24 h, all-day > 14 days refused), `payloadHash` = sha256 of canonical
   `{type, payload}`, `describe` (the plain summary the listener hears; `others` names the organizer). Any other type
   is 400 `action_not_allowed`. `store.js` is the log (table `actions`): every state change is a compare-and-set in

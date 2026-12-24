@@ -20,10 +20,28 @@ const ICON: Record<ServerActionType, LucideIcon> = {
   'calendar.delete': CalendarX,
   'invite.respond': CalendarCheck,
   'notion.add': NotebookPen,
+  'task.reopen': Undo2,
+  'notion.complete': CircleCheck,
+  'notion.reopen': Undo2,
+  'notion.edit': PencilLine,
+  'notion.delete': ListX,
+  'microsoft.add': ListPlus,
+  'microsoft.complete': CircleCheck,
+  'microsoft.reopen': Undo2,
+  'microsoft.edit': PencilLine,
+  'microsoft.delete': ListX,
+  'todoist.add': ListPlus,
+  'todoist.complete': CircleCheck,
+  'todoist.reopen': Undo2,
+  'todoist.edit': PencilLine,
+  'todoist.delete': ListX,
+  'outlook.add': CalendarPlus,
+  'outlook.update': CalendarClock,
+  'outlook.delete': CalendarX,
 };
 
 /** "Open in Google Calendar" / "Open in Google Tasks" */
-export const resultLinkLabel = (a: Pick<ActionRecord, 'type'>) => (a.type.startsWith('task.') ? 'Open in Google Tasks' : a.type.startsWith('notion.') ? 'Open in Notion' : 'Open in Google Calendar');
+export const resultLinkLabel = (a: Pick<ActionRecord, 'type'>) => (a.type.startsWith('todoist.') ? 'Open in Todoist' : a.type.startsWith('microsoft.') ? 'Open in Microsoft To Do' : a.type.startsWith('outlook.') ? 'Open in Outlook' : a.type.startsWith('task.') ? 'Open in Google Tasks' : a.type.startsWith('notion.') ? 'Open in Notion' : 'Open in Google Calendar');
 
 /** Keeps a record current with every change the engine announces for it. */
 export function useLiveAction(initial: ActionRecord): [ActionRecord, (a: ActionRecord) => void] {
@@ -119,7 +137,7 @@ export function ActionCard({
     setBusy('undo');
     setProblem(undefined);
     try {
-      setA(await undoAction(a.id));
+      setA(await undoAction(a));
     } catch (err) {
       setProblem(`Could not undo: ${plain(err instanceof Error ? err.message : String(err))}`);
     } finally {
@@ -148,7 +166,7 @@ export function ActionCard({
       )}
       <p className="aw-action__level">
         {a.level === 3 ? <UsersRound aria-hidden /> : <Lock aria-hidden />}
-        <span>{a.level === 3 ? 'Others will see this' : 'Only you will see this'}</span>
+        <span>{a.type.startsWith('notion.') ? 'Anyone with access to this page may see this change' : a.level === 3 ? 'Others will see this' : 'In your connected account'}</span>
       </p>
 
       {(waiting || working) && !expired && (

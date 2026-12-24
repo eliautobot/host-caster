@@ -3,13 +3,15 @@
 import { approveTool, cancelTool } from '../approval';
 import { registerSource } from '../registry';
 import type { ToolSource } from '../types';
+import { connectedTools } from './connected';
 import { appTools } from './app';
 import { lookupTools } from './lookups';
 import { outsideTools } from './outside';
+import { phoneTools } from './phone';
 
 export const builtinSource: ToolSource = {
   id: 'builtin',
-  tools: () => [...lookupTools(), ...appTools(), ...outsideTools(), approveTool, cancelTool],
+  tools: (env) => [...phoneTools(env), ...lookupTools(), ...appTools(), ...outsideTools(), ...connectedTools(), approveTool, cancelTool],
 };
 
 registerSource(builtinSource);

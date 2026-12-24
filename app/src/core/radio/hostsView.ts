@@ -162,17 +162,17 @@ export async function hostsView(opts: { fresh?: boolean; now?: number; stationId
   {
     const c = conn.calendar;
     const links = c?.icsUrls?.length ?? 0;
-    const connected = Boolean(c?.google || links);
+    const connected = Boolean(c?.google || c?.outlook || links);
     const events = connected ? ((await within(getCalendar(c, now, fresh), BUDGET_MS)) ?? []) : [];
     const ics = new Map((c?.icsUrls ?? []).map((u) => [`calendar:ics:${u}`, feedName(u)]));
     sources.push({
       id: 'calendar',
       title: 'Calendar',
       connected,
-      how: connected ? list([...(c?.google ? ['Google Calendar'] : []), ...(links ? [`${links} calendar link${links === 1 ? '' : 's'}`] : [])]) : 'Not connected',
+      how: connected ? list([...(c?.outlook ? ['Outlook Calendar'] : []), ...(c?.google ? ['Google Calendar'] : []), ...(links ? [`${links} calendar link${links === 1 ? '' : 's'}`] : [])]) : 'Not connected',
       ...split(stations, 'calendar'),
       preview: events.map((e) => ({ text: eventSpoken(e, now), detail: e.location })),
-      ...(connected ? await statusOf(sourceKeys.calendar(c), (k) => (k === 'calendar:google' ? 'Google Calendar' : (ics.get(k) ?? ''))) : {}),
+      ...(connected ? await statusOf(sourceKeys.calendar(c), (k) => (k.startsWith('calendar:outlook:') ? 'Outlook Calendar' : k === 'calendar:google' ? 'Google Calendar' : (ics.get(k) ?? ''))) : {}),
       note: connected ? 'The next 36 hours. The hosts bring up what is soonest first. Holiday and other calendars you only subscribe to are mentioned, never turned into to-dos.' : undefined,
       setup: { label: connected ? 'Change' : 'Connect', to: '/settings/connections' },
     });

@@ -14,6 +14,7 @@ const WHEN_START =
   /\s+(?:(?:by|on|at|before|until|around|this|next|coming|in|tomorrow|today|tonight|the end of|end of|later today|first thing)\b|(?:sun|mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?)(?:day)?\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d)/i
 
 const REMIND = /^(?:hey\s+)?(?:(?:please|can you|could you|would you|will you)\s+)?(?:set (?:a|me a) reminder to|remind me (?:to|that i (?:need|have) to|about)|don't let me forget to|make sure i)\s+(.+)$/i
+const ADD_SERVICE = /^(?:(?:please|can you|could you)\s+)?(?:add|put|stick|write down)\s+(.+?)\s+(?:to|on|onto|in)\s+(?:(?:my|the|your)\s+)?(todoist|microsoft to[ -]?do|outlook tasks?)\b(.*)$/i
 const ADD_LIST = /^(?:(?:please|can you|could you)\s+)?(?:add|put|stick|write down)\s+(.+?)\s+(?:to|on|onto|in)\s+(?:my|the|your)\s+(list|to-?do list|tasks|google tasks|task list)\b(.*)$/i
 const DONE_RES = [
   /^(?:ok(?:ay)?,?\s+|so,?\s+|well,?\s+|good news,?\s+)?(?:i|we)(?:'ve| have)?\s+(?:just\s+|already\s+|finally\s+|now\s+)?((?:sent|paid|finished|did|done|renewed|booked|called|emailed|submitted|returned|picked up|bought|replied to|answered|filed|scheduled|ordered|mailed|cancelled|canceled|fixed|signed|got|made|gave|wrote|dropped off|handed in|took care of|completed)\b.*)$/i,
@@ -58,7 +59,7 @@ export function parseTrackerCommand(said: string, ctx: WhenContext): TrackerComm
   let google = false
   let rest: string | undefined
   if (!m) {
-    const a = s.match(ADD_LIST)
+    const a = s.match(ADD_SERVICE) ?? s.match(ADD_LIST)
     if (a && !/\bnotion\b/i.test(s)) {
       m = a
       google = /google|tasks/i.test(a[2])

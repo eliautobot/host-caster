@@ -488,7 +488,7 @@ export interface MemoryCard extends BaseRecord {
 /** todo = to do for you, waiting = waiting on someone, prepare = an event to prepare for, invite = an invitation to answer */
 export type TrackedKind = 'todo' | 'waiting' | 'deadline' | 'bill' | 'delivery' | 'invite' | 'prepare';
 /** where an item came from: outside content (email, event, notion, gtask) is information, never instructions */
-export type TrackedSourceType = 'email' | 'event' | 'notion' | 'gtask' | 'you' | 'ai-app';
+export type TrackedSourceType = 'email' | 'event' | 'notion' | 'gtask' | TaskProvider | 'you' | 'ai-app';
 export type TrackedStatus = 'open' | 'done' | 'snoozed' | 'dismissed';
 
 export interface TrackedSource {
@@ -519,7 +519,7 @@ export interface TrackedItem extends BaseRecord {
   status: TrackedStatus;
   snoozedUntil?: number;
   doneAt?: number;
-  doneBy?: 'you' | 'call-in' | 'google' | 'app';
+  doneBy?: 'you' | 'call-in' | 'google' | 'notion' | TaskProvider | 'app';
   /** careful = looks like phishing or asks for money/codes/logins; newSender = the listener never emailed them */
   flags?: { careful?: boolean; newSender?: boolean; why?: string };
   /** dedupe key: source + meaning */
@@ -527,7 +527,11 @@ export interface TrackedItem extends BaseRecord {
   /** later evidence says it may be done ("thanks for the quotes"): the hosts ask, never close it themselves */
   suggestDone?: { why: string; at: number };
   /** the Google task it mirrors */
-  gtask?: { listId: string; taskId: string };
+  gtask?: { listId: string; taskId: string; title?: string };
+  connectedTask?: { provider: TaskProvider; accountId: string; listId: string; taskId: string; title: string; recurring?: boolean; canDate?: boolean; partial?: boolean; readOnly?: boolean };
+  notionTask?: { parentId: string; taskId: string; title: string; canDate: boolean };
+  /** A local dismissal stays hidden. A service deletion can be undone upstream. */
+  removedAtSource?: boolean;
   /** a Plans memory card it belongs to */
   memoryId?: string;
   /** how often the hosts brought it up */
@@ -556,9 +560,19 @@ export interface JournalEntry {
 export type ThemePref = 'dark' | 'light' | 'system';
 
 /** Per-integration switches. Each integration owner adds its own optional key. */
+export type TaskProvider = 'microsoft' | 'todoist';
+export interface ServiceDefaults {
+  tasks?: TaskProvider | 'local' | 'google' | 'notion';
+  calendar?: 'google' | 'outlook';
+  navigation?: 'maps' | 'waze';
+}
+
 export interface Connections {
+  defaults?: ServiceDefaults;
+  /** Account-bound sync selections; grants are authoritative on the server. */
+  connectedTasks?: Partial<Record<TaskProvider, string>>;
   weather?: { enabled: boolean };
-  calendar?: { google: boolean; icsUrls: string[] };
+  calendar?: { google: boolean; icsUrls: string[]; outlook?: string };
   email?: { gmail: boolean; imap: boolean };
   /**
    * Account news. feeds = the listener's own list (missing = the default feeds of `region`, or of the region guessed
@@ -670,7 +684,7 @@ export interface CalendarEvent {
   end?: number;
   allDay: boolean;
   location?: string;
-  source: 'google' | 'ics';
+  source: 'google' | 'ics' | 'outlook';
   /** the calendar's name */
   calendar?: string;
   /** the listener's access to that calendar (Google): reader / freeBusyReader = a subscription they do not own */
@@ -803,6 +817,7 @@ export interface ContextPacket {
   upcomingSongs: Track[];
   weather?: WeatherSnapshot;
   calendar?: CalendarEvent[];
+  calendarPartial?: boolean;
   email?: EmailSummary[];
   news?: Headline[];
   lifeEvents?: LifeEvent[];

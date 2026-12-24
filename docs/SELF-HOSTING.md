@@ -6,6 +6,9 @@ server adds:
 - **Accounts and sync**: hosts, stations, brains, voices, your profile and settings on every device you sign in on.
 - **Your keys in one safe place**: AI and voice keys are stored encrypted on the server and used from there.
 - **Calendar and email for the hosts**: Google Calendar, Gmail, YouTube playlists, any IMAP mailbox.
+- **[Microsoft To Do, Outlook Calendar and Todoist](CONNECTED-SERVICES.md)**: optional delegated access per
+  listener. Each service requires its own registered app: set `MICROSOFT_CLIENT_ID` and `MICROSOFT_CLIENT_SECRET`
+  for Microsoft, `TODOIST_CLIENT_ID` and `TODOIST_CLIENT_SECRET` for Todoist. Only set these on the server.
 - **Hosts that look things up**: event details, related mail, Notion pages, linked pages and, if you set one up, web
   search (section 3).
 - **Feeds without CORS trouble**: ICS calendars and RSS news fetched by the server.
@@ -221,7 +224,7 @@ Google sign-in also gives the hosts your calendar and unread mail, and the music
 of these is asked for separately, only when someone switches it on (Settings, Connections), and read-only. The two
 write permissions (add events and answer invitations, use Google Tasks) are asked for only when someone turns on
 **Hosts can add to my calendar** or **Hosts can use my Google Tasks** (Settings, Connections, Google), and the hosts
-use them only after that person says yes ([PRIVACY.md](PRIVACY.md#12-your-list-and-things-your-hosts-can-do)).
+use them according to that person's action settings ([PRIVACY.md](PRIVACY.md#12-your-list-and-things-your-hosts-can-do)).
 
 1. Open [console.cloud.google.com](https://console.cloud.google.com), create a project (for example "Host-Caster").
 2. **APIs and services, Library**: enable **Google Calendar API**, **Gmail API**, **Google Tasks API** and
@@ -367,8 +370,10 @@ everyone; nobody else needs a key.
 
 Without them the Notion card says the server owner has not set Notion up. What the server keeps: each person's Notion
 token (encrypted with `SECRET_KEY`), their choices, and the list of what the hosts added (for Undo). Page summaries
-stay in memory for 10 minutes. Hosts write at most 30 notes an hour per person, never change or delete people's own
-blocks, and Undo moves only the block they added to Notion's trash. Disconnect revokes the token. `NOTION_VERSION`
+and task snapshots stay in memory for 10 minutes. Hosts add at most 30 notes an hour per person. To change existing
+tasks, the listener must also pick the parent under **Hosts can read** and enable **Manage existing tasks**. This
+uses **Update content** in Notion and the server actions log, not the append-only notes endpoint. If an older
+connection lacks that capability, check the integration's permissions and reconnect. Task deletion always asks. Disconnect revokes the token. `NOTION_VERSION`
 (default `2026-03-11`) pins Notion's API version.
 
 ## 11. Backups, updates and moving

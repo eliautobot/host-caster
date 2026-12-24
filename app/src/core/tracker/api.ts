@@ -20,6 +20,6 @@ const T = { timeoutMs: 20_000 }
 
 export const trackerApi = {
   status: () => request<ActionsStatus>('GET', '/api/actions/status', undefined, T),
-  tasks: () => request<{ lists: { id: string; title: string }[]; tasks: GoogleTask[] }>('GET', '/api/google/tasks', undefined, T),
+  tasks: () => request<{ lists: { id: string; title: string }[]; tasks: GoogleTask[]; partialLists?: string[] }>('GET', '/api/google/tasks', undefined, T),
   knownSenders: (emails: string[]) => request<{ known: Record<string, boolean> }>('POST', '/api/google/known-senders', { emails }, T),
 }

@@ -86,9 +86,9 @@ export function callFacts(packet: ContextPacket, items: FollowItem[], now = Date
   if (soon.length) {
     const row = (e: (typeof soon)[number]) => {
       const who = peopleWords(e, 5);
-      return `- ${speakable(e.title, 80)}: ${eventSpoken(e, now)}${e.location ? `, at ${speakable(e.location, 60)}` : ''}${who ? `; people: ${speakable(who, 160)}` : ''}`;
+      return `- ${e.source === 'outlook' ? '[Outlook] ' : ''}${speakable(e.title, 80)}: ${eventSpoken(e, now)}${e.location ? `, at ${speakable(e.location, 60)}` : ''}${who ? `; people: ${speakable(who, 160)}` : ''}`;
     };
-    out.push(`CALENDAR, ${span} (${all.length > soon.length ? `the first ${soon.length}; calendar_day has the rest` : 'complete'}):\n${soon.map(row).join('\n')}`);
+    out.push(`CALENDAR, ${span} (${packet.calendarPartial ? 'snapshot; check calendar_day before claiming availability' : all.length > soon.length ? `the first ${soon.length}; calendar_day has the rest` : 'complete'}):\n${soon.map(row).join('\n')}`);
   }
   const mail = (packet.email ?? []).filter((m) => m.important).slice(0, 5);
   if (mail.length) out.push(`IMPORTANT MAIL:\n${mail.map((m) => `- from ${senderName(m.from)}: ${speakable(m.subject, 90)}`).join('\n')}`);

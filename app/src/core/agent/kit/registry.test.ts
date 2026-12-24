@@ -104,7 +104,7 @@ describe('policy: the listener decides per tool', () => {
     expect(all).not.toContain('list_dismiss');
     expect(all).not.toContain('google_task_delete');
     expect((await offOf(e, 'list_dismiss'))?.fix).toBe('Settings, Connections, What your hosts can do: set "Dismiss from Your list" to "Without asking"');
-    expect((await offOf(e, 'google_task_delete'))?.fix).toBe('Settings, Connections, What your hosts can do: set "Delete a Google task" to "Without asking" or "Ask me first"');
+    expect((await offOf(e, 'google_task_delete'))?.fix).toBe('Settings, Connections, What your hosts can do: set "Delete a Google task" to "Ask me first"');
   });
 });
 
@@ -149,7 +149,7 @@ describe('self-knowledge: what the hosts can do right now', () => {
   it('says what is on (asks first for other accounts), what is off with the exact switch, and what never exists', async () => {
     const text = selfKnowledge(await buildToolbox(env({}, { actions: { calendar: false, tasks: true } })));
     expect(text).toMatch(/WHAT YOU CAN DO RIGHT NOW/);
-    expect(text).toMatch(/- Google Tasks: read Google Tasks; add a Google task, change a Google task, complete a Google task, delete a Google task, move a Google task to another list \(asks first\)/);
+    expect(text).toMatch(/- Google Tasks: read Google Tasks; add a Google task, change a Google task, complete a Google task, delete a Google task, move a Google task to another list, reopen a Google task \(asks first\)/);
     expect(text).toMatch(/- Your list: read Your list; add to Your list or set a reminder, tick off on Your list, dismiss from Your list, change an item on Your list, undo a change \(done at once, can be undone\)/);
     expect(text).toMatch(/SWITCHED OFF OR NOT CONNECTED[\s\S]*- Google Calendar: you cannot add an event, move or change an event, delete or cancel an event, answer an invitation right now\. How to turn it on: Settings, Connections, Google: turn on "Hosts can add to my calendar"\./);
     for (const n of NEVER) expect(text).toContain(n);

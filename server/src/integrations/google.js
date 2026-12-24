@@ -482,6 +482,7 @@ export async function googleTasks(app, userId) {
   const res = await api.get('/tasks/v1/users/@me/lists', { maxResults: TASK_LISTS_MAX });
   const lists = (res.items ?? []).slice(0, TASK_LISTS_MAX).map((l) => ({ id: l.id, title: String(l.title ?? '') }));
   const since = Date.now() - DONE_KEEP_MS;
+  const partialLists = [];
   const perList = await mapLimit(lists, 4, async (list) => {
     const out = [];
     let pageToken;
@@ -495,9 +496,10 @@ export async function googleTasks(app, userId) {
       pageToken = r.nextPageToken;
       if (!pageToken) break;
     }
+    if (pageToken || out.length > TASKS_PER_LIST) partialLists.push(list.id);
     return out.slice(0, TASKS_PER_LIST);
   });
-  return { lists, tasks: perList.flat() };
+  return { lists, tasks: perList.flat(), partialLists };
 }
 
 // ---- Known senders -------------------------------------------------------------------------------------------------

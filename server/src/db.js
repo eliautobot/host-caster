@@ -478,6 +478,22 @@ export const MIGRATIONS = [
       );
     `,
   },
+  {
+    id: 15,
+    name: 'per-listener Microsoft and Todoist connections',
+    sql: `
+      CREATE TABLE connected_links (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL CHECK(provider IN ('microsoft', 'todoist')),
+        account_id TEXT NOT NULL,
+        grant_id TEXT NOT NULL,
+        tokens_enc TEXT NOT NULL,
+        settings TEXT NOT NULL,
+        linked_at INTEGER NOT NULL,
+        PRIMARY KEY(user_id, provider)
+      );
+    `,
+  },
 ];
 
 /** A start that must stop with a plain message (index.js prints it without a stack). */

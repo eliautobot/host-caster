@@ -353,3 +353,106 @@ test('notion.add as an action: proposed with a read-back, runs only after a yes,
   assert.equal(off.statusCode, 403);
   assert.equal(off.json().error.code, 'notion_writes_off');
 });
+
+test('task actions: explicit scope, exact parent and task, confirmation, verification, stale targets and undo', async (t) => {
+  const { notion, u } = await connectedWeb(t);
+  const parentId = notion.addPage('Work', [todo('Call Sam'), para('Not a task')]);
+  const other = notion.addPage('Other', [todo('Call Sam')]);
+  const [block, note] = notion.pages.get(parentId).blocks;
+  const target = { parentId, taskId: block.id, title: 'Call Sam' };
+  const settings = (patch) => u.call('PUT', '/api/notion/settings', patch);
+  const propose = (type, payload = target) => u.call('POST', '/api/actions/propose', { origin: 'chat', type, payload });
+  const confirm = (a, via = 'tap') => u.call('POST', `/api/actions/${a.id}/confirm`, { via, payloadHash: a.payloadHash });
+  const run = async (r) => {
+    assert.equal(r.statusCode, 201, r.body);
+    const { action } = r.json();
+    const { token } = (await confirm(action)).json();
+    return (await u.call('POST', `/api/actions/${action.id}/execute`, { token, payload: action.payload })).json().action;
+  };
+  await settings({ read: [{ id: parentId }], writesOn: true });
+  assert.equal((await propose('notion.complete')).statusCode, 403);
+  await settings({ tasksOn: true });
+  const tasks = (await u.call('GET', '/api/notion/context')).json().taskSources[0].tasks;
+  assert.equal(tasks[0].taskId, block.id);
+  assert.equal(tasks.length, 1);
+  assert.equal((await propose('notion.complete', { ...target, taskId: note.id })).statusCode, 400);
+  assert.equal((await propose('notion.complete', { ...target, taskId: notion.pages.get(other).blocks[0].id })).statusCode, 400);
+  const revoked = await propose('notion.complete');
+  await settings({ tasksOn: false });
+  assert.equal((await run(revoked)).status, 'failed');
+  assert.equal(block.to_do.checked, false);
+  await settings({ tasksOn: true });
+  const stale = await propose('notion.complete');
+  block.to_do.rich_text[0].plain_text = 'Changed';
+  assert.equal((await run(stale)).status, 'failed');
+  block.to_do.rich_text[0].plain_text = target.title;
+  notion.state.ignorePatch = true;
+  assert.equal((await run(await propose('notion.complete'))).error.code, 'unknown_outcome');
+  notion.state.ignorePatch = false;
+  const done = await run(await propose('notion.complete'));
+  assert.equal(done.status, 'done');
+  assert.equal(block.to_do.checked, true);
+  assert.equal((await run(await propose('notion.reopen'))).status, 'done');
+  assert.equal(block.to_do.checked, false);
+  const edit = await run(await propose('notion.edit', { ...target, newTitle: 'Call Tom', due: '2027-03-04' }));
+  assert.equal(edit.status, 'done');
+  assert.equal(block.to_do.rich_text.at(-1).mention.date.start, '2027-03-04');
+  assert.equal((await u.call('POST', `/api/actions/${edit.id}/undo`, {})).json().action.status, 'undone');
+  const del = await propose('notion.delete');
+  assert.equal((await confirm(del.json().action, 'auto')).statusCode, 400);
+  const deleted = await run(del);
+  assert.equal(deleted.status, 'done');
+  assert.equal(block.in_trash, true);
+  assert.equal((await u.call('POST', `/api/actions/${deleted.id}/undo`, {})).json().action.status, 'undone');
+  assert.equal(block.in_trash, false);
+  const last = await run(await propose('notion.complete'));
+  block.to_do.rich_text[0].text.content = 'Newer work';
+  block.to_do.rich_text[0].plain_text = 'Newer work';
+  const undo = (await u.call('POST', `/api/actions/${last.id}/undo`, {})).json().action;
+  assert.equal(undo.error.code, 'undo_failed');
+  assert.equal(block.to_do.checked, true);
+  assert.equal(block.to_do.rich_text[0].plain_text, 'Newer work');
+});
+
+test('database tasks: narrow checkbox and date updates preserve unrelated properties', async (t) => {
+  const { notion, u } = await connectedWeb(t);
+  const parentId = notion.addSource('Jobs', [{ properties: { Name: { type: 'title', title: [{ type: 'text', text: { content: 'Job 7' } }] },
+    Done: { type: 'checkbox', checkbox: false }, Due: { type: 'date', date: null }, Paid: { type: 'checkbox', checkbox: false } } }]);
+  const row = notion.sources.get(parentId).rows[0];
+  await u.call('PUT', '/api/notion/settings', { read: [{ id: parentId, type: 'data_source' }], tasksOn: true });
+  for (const type of ['notion.complete', 'notion.edit']) {
+    const payload = { parentId, taskId: row.id, title: 'Job 7', ...(type === 'notion.edit' ? { due: '2027-04-05' } : {}) };
+    const { action } = (await u.call('POST', '/api/actions/propose', { type, payload, origin: 'call' })).json();
+    const { token } = (await u.call('POST', `/api/actions/${action.id}/confirm`, { via: 'call', payloadHash: action.payloadHash })).json();
+    const result = await u.call('POST', `/api/actions/${action.id}/execute`, { token, payload });
+    assert.equal(result.json().action.status, 'done', result.body);
+  }
+  assert.equal(row.properties.Done.checkbox, true);
+  assert.equal(row.properties.Due.date.start, '2027-04-05');
+  assert.equal(row.properties.Paid.checkbox, false);
+});
+
+test('Notion database status changes need a single valid transition and preserve other fields', async (t) => {
+  const { notion, u } = await connectedWeb(t);
+  const parentId = notion.addSource('Jobs', [{ properties: { Name: { type: 'title', title: [{ plain_text: 'Job 8' }] },
+    Stage: { type: 'status', status: { name: 'In progress' } } } }]);
+  const source = notion.sources.get(parentId);
+  const options = [{ name: 'Not started' }, { name: 'Done' }, { name: 'Closed' }];
+  source.properties = { Stage: { status: { options } } };
+  const row = source.rows[0];
+  const payload = { parentId, taskId: row.id, title: 'Job 8' };
+  await u.call('PUT', '/api/notion/settings', { read: [{ id: parentId, type: 'data_source' }], tasksOn: true });
+  const propose = (type) => u.call('POST', '/api/actions/propose', { type, payload, origin: 'chat' });
+  assert.equal((await propose('notion.complete')).statusCode, 400);
+  options.pop();
+  for (const [type, expected] of [['notion.complete', 'Done'], ['notion.reopen', 'Not started']]) {
+    const p = await propose(type);
+    assert.equal(p.statusCode, 201, p.body);
+    const { action } = p.json();
+    const { token } = (await u.call('POST', `/api/actions/${action.id}/confirm`, { via: 'chat', payloadHash: action.payloadHash })).json();
+    const result = await u.call('POST', `/api/actions/${action.id}/execute`, { token, payload });
+    assert.equal(result.json().action.status, 'done', result.body);
+    assert.equal(row.properties.Stage.status.name, expected);
+    assert.equal(row.properties.Name.title[0].plain_text, 'Job 8');
+  }
+});

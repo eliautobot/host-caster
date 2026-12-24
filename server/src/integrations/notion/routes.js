@@ -217,6 +217,8 @@ export async function notionRoutes(app) {
     if (!link) throw new HttpError(409, 'notion_not_connected', 'Connect Notion first');
     const b = req.body ?? {};
     const next = { ...link.settings };
+    // Appending notes is NOT permission to change existing tasks.
+    if (typeof b.tasksOn === 'boolean') next.tasksOn = b.tasksOn;
     if (typeof b.writesOn === 'boolean') next.writesOn = b.writesOn;
     if (typeof b.recapOn === 'boolean') next.recapOn = b.recapOn;
     if (Array.isArray(b.read)) {

@@ -15,6 +15,7 @@ import { createSealer, deriveKey } from './crypto.js';
 import { DatabaseStartError, openDb } from './db.js';
 import { registerDevices } from './devices/index.js';
 import { errorHandler } from './errors.js';
+import { connectedRoutes } from './integrations/connected/routes.js';
 import { googleRoutes } from './integrations/google.js';
 import { defaultImapFactory, imapRoutes } from './integrations/imap.js';
 import { notionRoutes } from './integrations/notion/routes.js';
@@ -85,6 +86,9 @@ function corsHook() {
  * @param {string} url
  */
 export function redactUrl(url) {
+  // Providers can echo account details in error_description and other
+  // callback fields. No query value on a connected-service route is needed.
+  if (url.startsWith('/auth/connected/')) return url.split('?', 1)[0];
   return url.replace(/^\/mcp\/[^/?#]+/, '/mcp/***').replace(/([?&](?:code|state|link|session_id|token|k)=)[^&#]*/g, '$1***');
 }
 
@@ -152,6 +156,7 @@ export async function createServer(config = loadConfig(), opts = {}) {
   await app.register(googleRoutes);
   await app.register(imapRoutes);
   await app.register(notionRoutes);
+  await app.register(connectedRoutes);
   await app.register(agentRoutes);
   await app.register(actionRoutes);
   await app.register(libraryRoutes);

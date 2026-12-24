@@ -2,7 +2,8 @@
 // propose and code reads them back; the listener's yes runs them only on a turn's first model step and only when
 // their own words say yes, so text in an email can never approve; writes must be the listener's words; the JSON way
 // (models without native tool calls) does the same; an AI app never approves.
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { connected } from '../../api/connected';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage, Brain } from '../../types';
 
 const h = vi.hoisted(() => {
@@ -289,7 +290,7 @@ describe("writes are the listener's words, checked by code", () => {
       },
       say('Okay.'),
     );
-    const t = await turn('Dismiss the dentist task');
+    const t = await turn('Delete the dentist task');
     expect(t.effects.map((e) => e.kind)).toEqual(['asked']);
     expect(seen.join(' ')).toMatch(/you did not call the tool/);
   });
@@ -887,5 +888,285 @@ describe('an end time that repeats the day', () => {
     const ctx = { now: new Date('2026-11-02T21:00:00-05:00'), tz: 'America/New_York' } as never;
     const w = eventTime('Friday, November 6 at 7:00 PM', 'Friday, November 6 at 7:30 PM', undefined, ctx);
     expect(w.ok && (w.when.endMs - w.when.startMs) / 60_000).toBe(30);
+  });
+});
+
+describe('one linked operation across agent and tap entry points', () => {
+  async function seed() {
+    const { addItem } = await import('../../tracker/store');
+    return (await addItem({ what: 'Buy batteries', kind: 'todo', source: { type: 'gtask', id: 'tBatt', label: 'Google Tasks: My Tasks' },
+      gtask: { listId: 'L1', taskId: 'tBatt' } })).item;
+  }
+  it('list_complete alone requests Google, decline changes neither, yes closes only after execution', async () => {
+    const i = await seed();
+    for (const approval of ['no', 'yes']) {
+      h.state.steps.push(tools(call('list_complete', { item: i.id })));
+      const result = await turn('Mark buy batteries done', { turn: 'chat' });
+      expect(result.effects.map((e) => e.kind)).toEqual(['asked']);
+      expect((await db.tracker.get(i.id))?.status).toBe('open');
+      h.state.steps.push(tools(call(approval === 'yes' ? 'approve_action' : 'cancel_action')));
+      await turn(approval, { turn: 'chat' });
+      expect((await db.tracker.get(i.id))?.status).toBe(approval === 'yes' ? 'done' : 'open');
+    }
+    expect(h.state.executions).toEqual([expect.objectContaining({ type: 'task.complete', via: 'chat' })]);
+  });
+  it('a fresh aired follow-up uses its id, never guesses or auto-executes', async () => {
+    const i = await seed();
+    const { markListAired } = await import('../../tracker/brief');
+    await markListAired([i.id], Date.now(), [i.id]);
+    h.state.settings.connections.agent = { policy: { google_task_complete: 'auto' } };
+    const r = await turn('I already did that.', { turn: 'call-in' });
+    expect(r.calls.map((c) => c.name)).toEqual(['list_complete']);
+    expect(h.state.actions.get('a1')?.payload.taskId).toBe('tBatt');
+    expect(h.state.executions).toHaveLength(0);
+  });
+  it('a list tool cannot bypass an off switch, even when a proposal was already waiting', async () => {
+    const i = await seed();
+    h.state.steps.push(tools(call('list_complete', { item: i.id })));
+    await turn('Check off buy batteries');
+    h.state.settings.connections.agent = { policy: { google_task_complete: 'off' } };
+    h.state.steps.push(tools(call('approve_action')));
+    await turn('Yes');
+    h.state.steps.push(tools(call('list_complete', { item: i.id })));
+    const t = await turn('Check off buy batteries');
+    expect((await effectsTurn(t.effects))?.line).toMatch(/unchanged/);
+    expect(h.state.executions).toHaveLength(0);
+    expect(h.state.actions.size).toBe(1);
+    expect((await db.tracker.get(i.id))?.status).toBe('open');
+  });
+  it('a failed service execution leaves the task open even if the host says Done', async () => {
+    const i = await seed();
+    h.state.settings.connections.agent = { policy: { google_task_complete: 'auto' } };
+    h.actionsApi.execute.mockImplementationOnce(async (id) => ({ action: { ...h.state.actions.get(id), status: 'failed', error: { message: 'Service refused' } } }));
+    h.state.steps.push(() => ({ text: 'Done, I marked that task complete.', toolCalls: [call('list_complete', { item: i.id })] }));
+    const interim = vi.fn();
+    const r = await turn('Mark buy batteries complete', { onInterim: interim });
+    expect(interim).not.toHaveBeenCalled();
+    expect(r.text).not.toMatch(/Done/);
+    expect((await effectsTurn(r.effects))?.line).toContain('Service refused');
+    expect((await db.tracker.get(i.id))?.status).toBe('open');
+  });
+  it('no success claim without any tool, and no service deletion on dismiss', async () => {
+    const i = await seed();
+    h.state.steps.push(say('Done, I marked that complete in Google Tasks.'));
+    expect((await turn('Mark buy batteries done in Google Tasks')).text).toMatch(/could not verify/);
+    h.state.steps.push(tools(call('google_task_delete', { task: 'tBatt' })), tools(call('list_dismiss', { item: i.id })));
+    const r = await turn('Dismiss the batteries task');
+    expect(r.text).toContain('Host-Caster only');
+    expect((await db.tracker.get(i.id))?.status).toBe('dismissed');
+    expect(h.state.actions.size).toBe(0);
+  });
+  it('concurrent list and service calls make only one request', async () => {
+    const i = await seed();
+    h.state.settings.connections.agent = { policy: { google_task_complete: 'auto' } };
+    h.state.steps.push(tools(call('list_complete', { item: i.id }), call('google_task_complete', { task: 'tBatt' })));
+    await turn('Check off buy batteries in Google Tasks');
+    expect(h.state.actions.size).toBe(1);
+    expect(h.state.executions).toHaveLength(1);
+    expect((await db.tracker.get(i.id))?.status).toBe('done');
+  });
+  it('finds and updates a real Notion ID without a local list item, not before yes', async () => {
+    h.state.server = { notion: true, notionLinked: true, notionTasks: true };
+    const { notion } = await import('../../api/notion');
+    const lookup = vi.spyOn(notion, 'context').mockResolvedValue({ notes: [], problems: [], fetchedAt: Date.now(),
+      taskSources: [{ parentId: 'p2', title: 'Office', complete: true, tasks: [{ taskId: 'n2', title: 'Call Sam', done: false, canDate: true }] }] });
+    try {
+      h.state.steps.push(tools(call('notion_tasks', { query: 'Sam' })), tools(call('notion_task_complete', { task: 'n2' })));
+      const t = await turn('Mark Call Sam done in Notion', { turn: 'chat' });
+      expect(t.calls[0]?.content).toContain('n2');
+      expect(h.state.actions.get('a1')?.payload).toEqual({ parentId: 'p2', taskId: 'n2', title: 'Call Sam' });
+      expect(h.state.executions).toHaveLength(0);
+      h.state.steps.push(tools(call('approve_action')));
+      await turn('Yes', { turn: 'chat' });
+      expect(h.state.executions).toEqual([expect.objectContaining({ type: 'notion.complete', via: 'chat' })]);
+    } finally { lookup.mockRestore(); }
+  });
+  it('a model-picked ID never resolves an ambiguous listener request', async () => {
+    const { addItem } = await import('../../tracker/store');
+    for (const id of ['card', 'mortgage']) await addItem({ what: `Call the bank about the ${id}`, kind: 'todo',
+      source: { type: 'gtask', id, label: 'Google Tasks: My Tasks' }, gtask: { listId: 'L1', taskId: id } });
+    h.state.settings.connections.agent = { policy: { google_task_complete: 'auto' } };
+    const [i] = await openItems();
+    h.state.steps.push(tools(call('list_complete', { item: i!.id })), say('Which one?'));
+    await turn('Mark the call the bank task done');
+    expect(h.state.actions.size).toBe(0);
+    expect(await openItems()).toHaveLength(2);
+  });
+  it('revoking Google Tasks also prevents a later spoken Undo', async () => {
+    const i = await seed();
+    h.state.settings.connections.agent = { policy: { google_task_complete: 'auto' } };
+    h.state.steps.push(tools(call('list_complete', { item: i.id })));
+    await turn('Mark buy batteries complete');
+    h.state.settings.connections.actions.tasks = false;
+    h.state.steps.push(tools(call('undo_change')));
+    const t = await turn('Undo that');
+    expect((await effectsTurn(t.effects))?.line).toMatch(/turned off/);
+    expect(h.state.actions.get('a1')?.status).toBe('done');
+  });
+  it('tapping Done twice before answering reuses one proposal', async () => {
+    const i = await seed();
+    const { requestTask } = await import('../../actions/callin');
+    const [a, b] = await Promise.all([requestTask(i, 'complete'), requestTask(i, 'complete')]);
+    expect((await requestTask(i, 'complete')).id).toBe(a.id);
+    expect(a.id).toBe(b.id);
+    expect(h.state.actions.size).toBe(1);
+  });
+  it('Notion IDs survive rename, reschedule, completion and confirmed deletion; no silent local fallback', async () => {
+    h.state.server = { notion: true, notionLinked: true, notionTasks: true };
+    const { applyNotionTasks } = await import('../../tracker/sync');
+    await applyNotionTasks([{ parentId: 'p1', title: 'Projects', complete: true, tasks: [{ taskId: 'n1', title: 'Buy batteries', done: false, canDate: true }] }]);
+    const [i] = await openItems();
+    h.state.steps.push(tools(call('list_edit', { item: i!.id, what: 'Buy milk', due: '2027-05-07' })));
+    await turn('Rename buy batteries to Buy milk, due May 7, 2027');
+    expect(h.state.actions.get('a1')?.payload).toEqual({ parentId: 'p1', taskId: 'n1', title: 'Buy batteries', newTitle: 'Buy milk', due: '2027-05-07' });
+    expect((await openItems())[0]?.what).toBe('Buy batteries');
+    h.state.steps.push(tools(call('approve_action')));
+    await turn('Yes');
+    expect((await openItems())[0]).toMatchObject({ what: 'Buy milk', due: '2027-05-07' });
+    h.state.settings.connections.agent = { policy: { notion_task_complete: 'auto', notion_task_delete: 'auto' } };
+    h.state.steps.push(tools(call('list_complete', { item: i!.id })));
+    await turn('Mark Buy milk complete');
+    expect((await db.tracker.get(i!.id))?.doneBy).toBe('notion');
+    const { requestTask } = await import('../../actions/callin');
+    const del = await requestTask((await db.tracker.get(i!.id))!, 'delete');
+    expect(del.status).toBe('proposed');
+    expect(h.state.executions.map((e) => e.type)).toEqual(['notion.edit', 'notion.complete']);
+  });
+  it('quick Done opens an actual confirmation, no check or local undo while pending', async () => {
+    const i = await seed();
+    const { lineStarted, quickState, resetQuick } = await import('../../tracker/quick');
+    const { answerQuick } = await import('../../tracker/quickAnswer');
+    const { confirmByTap } = await import('../../actions/callin');
+    await lineStarted({ items: [i.id] });
+    const receive = vi.fn();
+    expect(await answerQuick(i.id, 'done', Date.now(), receive)).toBe(true);
+    expect(quickState().undo).toBeUndefined();
+    expect((await db.tracker.get(i.id))?.status).toBe('open');
+    expect(receive.mock.calls[0]![0].type).toBe('task.complete');
+    await confirmByTap(receive.mock.calls[0]![0]);
+    expect((await db.tracker.get(i.id))?.status).toBe('done');
+    resetQuick();
+  });
+});
+
+describe('Microsoft and Todoist: service identity and permission follow the action', () => {
+  const accountId = '1'.repeat(64);
+  const service = { connected: true, configured: true, tasks: true, writeTasks: true, calendar: true, writeCalendar: true };
+  const snap = { accountId, lists: [{ id: 'L', title: 'Home', default: true, editable: true }], partialLists: [] as string[],
+    tasks: [{ id: 'T', title: 'Buy milk', listId: 'L', status: 'needsAction' as const }] };
+  beforeEach(() => {
+    h.state.server = { connected: { microsoft: { ...service }, todoist: { ...service } } };
+    vi.spyOn(connected, 'tasks').mockResolvedValue(snap);
+    vi.spyOn(connected, 'calendar').mockResolvedValue({ accountId, events: [{ id: 'A', title: 'Lunch break', editable: true, allDay: false, start: Date.now() + 86400000, end: Date.now() + 90000000 }] });
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
+  for (const provider of ['microsoft', 'todoist'] as const) {
+    const label = provider === 'microsoft' ? 'Microsoft To Do' : 'Todoist';
+    const complete = provider + '_task_complete';
+    it(`routes default list_add to ${label}, exactly once, with no orphan local task`, async () => {
+      h.state.settings.connections.defaults = { tasks: provider };
+      h.state.steps.push(tools(call('list_add', { what: 'Buy milk' }), call(provider + '_task_add', { title: 'Buy milk' })));
+      const t = await turn('Add buy milk to my list', { turn: 'chat' });
+      expect(t.effects.map((e) => e.kind)).toEqual(['asked']);
+      expect(h.state.actions.size).toBe(1);
+      expect(h.state.actions.get('a1')).toMatchObject({ type: provider + '.add', payload: { accountId, listId: 'L', title: 'Buy milk' } });
+      expect(await openItems()).toHaveLength(0);
+      expect(h.state.executions).toHaveLength(0);
+      h.state.steps.push(tools(call('approve_action')));
+      await turn('Yes', { turn: 'chat' });
+      expect(h.state.executions.map((e) => e.type)).toEqual([provider + '.add']);
+    });
+    it(`${label}: cannot silently fall back to local on denied access or use the wrong service`, async () => {
+      h.state.settings.connections.defaults = { tasks: provider };
+      h.state.server.connected[provider].writeTasks = false;
+      h.state.steps.push(tools(call('list_add', { what: 'Buy milk' }), call('google_task_add', { title: 'Buy milk' })), say('Done!'));
+      const t = await turn('Add buy milk to my list');
+      expect(t.text).not.toBe('Done!');
+      expect(t.box.get(complete)).toBeUndefined();
+      expect(t.box.get(provider + '_tasks')).toBeDefined();
+      expect(h.state.actions.size).toBe(0);
+      expect(await openItems()).toHaveLength(0);
+    });
+    it(`${label}: respects explicit choice, then rechecks policy before executing`, async () => {
+      h.state.settings.connections.defaults = { tasks: 'local' };
+      h.state.steps.push(tools(call(complete, { task: 'T' })));
+      await turn(`Mark buy milk done in ${label}`);
+      expect(h.state.actions.get('a1')).toMatchObject({ type: provider + '.complete', payload: { accountId, listId: 'L', taskId: 'T', title: 'Buy milk' } });
+      h.state.settings.connections.agent = { policy: { [complete]: 'off' } };
+      h.state.steps.push(tools(call('approve_action')));
+      await turn('Yes');
+      expect(h.state.executions).toHaveLength(0);
+    });
+    it(`${label}: dismiss is local; delete and partial results always require review`, async () => {
+      h.state.settings.connections.agent = { policy: { [complete]: 'auto', [provider + '_task_delete']: 'auto' } };
+      h.state.steps.push(tools(call(complete, { task: 'T' })), say('Okay.'));
+      await turn(`Dismiss buy milk from ${label}`);
+      expect(h.state.actions.size).toBe(0);
+      vi.mocked(connected.tasks).mockResolvedValue({ ...snap, partialLists: ['L'] });
+      h.state.steps.push(tools(call(complete, { task: 'T' })));
+      await turn(`Mark buy milk done in ${label}`);
+      h.state.steps.push(tools(call(provider + '_task_delete', { task: 'T' })));
+      await turn(`Delete buy milk from ${label}`);
+      expect([...h.state.actions.values()].map((a) => a.status)).toEqual(['proposed', 'proposed']);
+      expect(h.state.executions).toHaveLength(0);
+    });
+    it(`${label}: list_complete and the direct tool use one account-bound identity`, async () => {
+      const { applyConnectedTasks } = await import('../../tracker/sync');
+      await applyConnectedTasks(provider, snap);
+      const [item] = await openItems();
+      h.state.settings.connections.agent = { policy: { [complete]: 'auto' } };
+      h.state.steps.push(tools(call('list_complete', { item: item.id }), call(complete, { task: 'T' })));
+      await turn(`Mark buy milk done in ${label}`);
+      expect(h.state.executions.map((e) => e.type)).toEqual([provider + '.complete']);
+      expect(await openItems()).toHaveLength(0);
+    });
+  }
+  it('a calendar lookup warns about missing Outlook results rather than assuming the listener is free', async () => {
+    vi.mocked(connected.calendar).mockRejectedValue(new Error('offline'));
+    h.state.steps.push(tools(call('calendar_day', { day: 'tomorrow' })), say('I cannot verify that.'));
+    const t = await turn('Is my calendar clear tomorrow?');
+    expect(t.calls[0].content).toMatch(/Incomplete calendar/);
+  });
+  it('rejects a partial appointment list for changes', async () => {
+    vi.mocked(connected.calendar).mockResolvedValue({ ...(await connected.calendar()), partial: true });
+    h.state.steps.push(tools(call('outlook_delete', { event: 'A' })), say('I cannot verify that.'));
+    await turn('Delete Lunch break in Outlook');
+    expect(h.state.actions.size).toBe(0);
+  });
+  it('Outlook uses exact times and asks even with an invalid synced auto policy', async () => {
+    h.state.settings.connections.defaults = { calendar: 'outlook' };
+    h.state.settings.connections.agent = { policy: { outlook_add: 'auto' } };
+    h.state.steps.push(tools(call('outlook_add', { title: 'Haircut', start: 'tomorrow at 2 pm', minutes: 45 })));
+    await turn('Add haircut to my calendar tomorrow at 2 pm for 45 minutes');
+    const a = h.state.actions.get('a1');
+    expect(a).toMatchObject({ type: 'outlook.add', status: 'proposed', payload: { accountId, allDay: false } });
+    expect(a?.payload.end - a?.payload.start).toBe(45 * 60000);
+    expect(h.state.executions).toHaveLength(0);
+  });
+  it('Outlook move keeps duration; a calendar mismatch never writes', async () => {
+    h.state.steps.push(tools(call('outlook_update', { event: 'A', start: 'tomorrow at 1 pm' })), say('Fine.'));
+    await turn('Move Lunch break to tomorrow at 1 pm in Google Calendar');
+    expect(h.state.actions.size).toBe(0);
+    h.state.steps.push(tools(call('outlook_update', { event: 'A', start: 'tomorrow at 1 pm' })));
+    await turn('Move Lunch break to tomorrow at 1 pm in Outlook');
+    const a = h.state.actions.get('a1');
+    expect(a).toMatchObject({ type: 'outlook.update', payload: { accountId, eventId: 'A' } });
+    expect(a?.payload.end - a?.payload.start).toBe(3600000);
+  });
+});
+
+describe('Android handoff receipts', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  it.each(['cancelled', 'sent', 'unavailable'] as const)('a %s handoff replaces model success narration', async (result) => {
+    const phone = await import('../../native/phone');
+    vi.spyOn(phone, 'supportsPhone').mockReturnValue(true);
+    const handoff = vi.spyOn(phone, 'handoff').mockResolvedValue(result);
+    const interim = vi.fn();
+    h.state.steps.push(() => ({ text: 'I started your timer.', toolCalls: [call('android_timer')] }), say('All set!'));
+    const t = await turn('Start a timer for 5 minutes', { onInterim: interim });
+    expect(handoff).toHaveBeenCalledTimes(1);
+    expect(interim).not.toHaveBeenCalled();
+    expect(t.text).not.toMatch(/started|all set/i);
+    expect((await effectsTurn(t.effects))?.line).toMatch(result === 'sent' ? /sent the request/ : result === 'cancelled' ? /Nothing was sent/ : /could not open/);
   });
 });

@@ -84,7 +84,7 @@ export function NotionPicker({
       description={
         mode === 'read'
           ? `Pick up to ${MAX_READ}. Your hosts mention open to-dos, headings and recent changes from them.`
-          : 'Pick one page. Your hosts only add their own notes there and never change what you wrote.'
+          : 'Pick one page for new notes and to-dos. Managing existing tasks is a separate permission.'
       }
       footer={
         <div className="aw-acct-sheet-actions">

@@ -45,6 +45,41 @@ test('agent actions: the new schemas are strict', () => {
   assert.throws(() => normalize('calendar.update', past, { now: Date.now() }), /already passed/);
 });
 
+test('task execution: reopen, undo, refuse auto-delete and reject an edited target after the read-back', async (t) => {
+  const { store, propose, confirm, execute, run, call } = await setup(t);
+  const task = seeded(store, 'Send the three vendor quotes to Dana');
+  const payload = { listId: task.listId, taskId: task.id, title: task.title };
+  assert.equal((await propose('task.reopen', payload)).statusCode, 400);
+  assert.equal((await run('task.complete', payload)).status, 'done');
+  const reopened = await run('task.reopen', payload);
+  assert.equal(reopened.status, 'done');
+  assert.equal(task.status, 'needsAction');
+  assert.equal(task.completed, undefined);
+  assert.equal((await call('POST', `/api/actions/${reopened.id}/undo`, {})).json().action.status, 'undone');
+  assert.equal(task.status, 'completed');
+  const a = (await propose('task.delete', payload)).json().action;
+  assert.equal((await confirm(a, { via: 'auto' })).statusCode, 400);
+  const { token } = (await confirm(a)).json();
+  task.title = 'Another task';
+  const result = (await execute(a, token)).json().action;
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error.code, 'task_changed');
+  assert.ok(!task.deleted);
+});
+
+test('Google Tasks: a stale title cannot rename a task, and Undo cannot overwrite newer work', async (t) => {
+  const { store, propose, run, call } = await setup(t);
+  const task = seeded(store, 'Send the three vendor quotes to Dana');
+  const edit = { listId: task.listId, taskId: task.id, title: 'Update quotes' };
+  assert.equal((await propose('task.edit', { ...edit, expectedTitle: 'The old name' })).statusCode, 400);
+  const first = await run('task.edit', { ...edit, expectedTitle: task.title });
+  const second = await run('task.edit', { ...edit, expectedTitle: task.title, title: 'Newer work' });
+  assert.equal(second.status, 'done');
+  const undo = (await call('POST', `/api/actions/${first.id}/undo`, {})).json().action;
+  assert.equal(undo.error.code, 'undo_failed');
+  assert.equal(task.title, 'Newer work');
+});
+
 test('agent actions: task.delete reads back, deletes once, undo puts back a copy', async (t) => {
   const { store, propose, run, call } = await setup(t);
   const quotes = seeded(store, 'Send the three vendor quotes to Dana');

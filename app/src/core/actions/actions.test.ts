@@ -296,11 +296,11 @@ describe('call-in turns: propose -> read back -> yes / no -> exactly one action'
     expect(done?.kind).toBe('done')
     expect((await db.tracker.toArray())[0].gtask).toEqual({ listId: 'L1', taskId: 'gt1' })
   })
-  it('"I sent the quotes" closes the item; a Google task asks before closing there', async () => {
+  it('"I sent the quotes" leaves the mirror open until Google confirms', async () => {
     await addItem({ what: 'Send the three vendor quotes to Dana', kind: 'todo', source: { type: 'gtask', id: 'g9', label: 'Google Tasks: My Tasks' }, gtask: { listId: 'L1', taskId: 'g9' } })
     const t = await say('I sent the quotes', 'call-in', null)
     expect(t?.kind).toBe('asked')
-    expect((await db.tracker.toArray())[0].status).toBe('done')
+    expect((await db.tracker.toArray())[0].status).toBe('open')
     expect(t?.action?.type).toBe('task.complete')
     expect(h.state.executions).toBe(0)
   })

@@ -64,9 +64,11 @@ export default function YourList({ query }: ScreenProps) {
 
   useEffect(() => {
     void refreshPending();
+    if (signedIn && enabled) void import('@/core/tracker/sync').then((m) =>
+      Promise.allSettled([m.syncGoogleTasks(), m.syncNotionTasks(), m.syncConnectedTasks(undefined, true)])).catch(() => undefined);
     const t = setInterval(() => setNow(Date.now()), 60_000);
     return () => clearInterval(t);
-  }, [refreshPending, signedIn]);
+  }, [refreshPending, signedIn, enabled]);
 
   const shown = useMemo(() => visible(items, now), [items, now]);
   const rows = useMemo(() => {
@@ -87,7 +89,7 @@ export default function YourList({ query }: ScreenProps) {
   return (
     <Page
       title="Your list"
-      subtitle={view === 'done' ? 'What your hosts did after you said yes. Undo works for a week.' : 'What your hosts keep track of for you. Only you and your hosts see it.'}
+      subtitle={view === 'done' ? 'Changes requested from your connected services. Check the result or undo supported changes for a week.' : 'What your hosts keep track of for you. Only you and your hosts see it.'}
       width="narrow"
       actions={
         <>
@@ -119,7 +121,7 @@ export default function YourList({ query }: ScreenProps) {
           <section className="aw-list__section" aria-label="Done for you">
             <ActionsHistory />
             <p className="aw-list__foot">
-              Your hosts can only add to your calendar, answer invitations and use your Google Tasks, and only after you say yes. Turn that on or off in{' '}
+              Choose when your hosts can change your connected tasks and calendars in{' '}
               <Link to="/settings/connections" className="aw-textlink">
                 Settings, Connections
               </Link>

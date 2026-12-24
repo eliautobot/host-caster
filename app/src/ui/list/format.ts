@@ -118,6 +118,8 @@ export function openLabel(i: Pick<TrackedItem, 'source'>): string {
       return 'Open in Google Calendar';
     case 'notion':
       return 'Open in Notion';
+    case 'microsoft': return 'Open in Microsoft To Do';
+    case 'todoist': return 'Open in Todoist';
     case 'gtask':
       return 'Open in Google Tasks';
     default:

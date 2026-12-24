@@ -3,6 +3,10 @@
 // date and time). With an AI brain the hosts' agent decides instead (agent/kit, docs/AGENT.md).
 // 1. a proposal is waiting and they said a plain yes / no -> done (with the one-time token) / dropped;
 // 2. their words are about Your list ("remind me to ...", "I sent the quotes") -> done now (their own space).
+import { isTaskChange, linked, linkedRequest, taskPolicy, type TaskOp, type TaskEdit } from './taskPolicy'
+import { taskChoice } from './serviceChoice'
+import { connected, SERVICES } from '../api/connected'
+import { mirrorTask } from './taskMirror'
 import { getSettings } from '../db'
 import { kvGet, kvSet } from '../db/kv'
 import { integrations } from '../api/endpoints'
@@ -12,7 +16,7 @@ import type { CalendarEvent, TrackedItem } from '../types'
 import { addItem, allItems, markDone, openItems, updateItem } from '../tracker/store'
 import { clearListAsk, lastListAsk } from '../tracker/brief'
 import { matchDone, parseTrackerCommand } from '../tracker/commands'
-import { canAct, cancelAction, classifyAnswer, confirmAndRun, pendingAction, propose, type ProposeProblem } from './engine'
+import { canAct, cancelAction, classifyAnswer, confirmAndRun, pendingAction, propose, waitingActions, type ProposeProblem } from './engine'
 import type { ActionRecord, ConfirmVia, ServerActionType } from './types'
 import { spokenDate, spokenTime, wallAt, zoneNote, type WhenContext } from './when'
 
@@ -100,10 +104,31 @@ export function doneLine(a: ActionRecord, calendarTz?: string): string {
       const zone = zoneNote(a.payload, calendarTz)
       return `Done. ${title} is on your Google Calendar for ${spokenSpan(a.payload)}.${zone ? ` ${zone}` : ''}`
     }
+    case 'outlook.add':
+    case 'outlook.update':
+    case 'outlook.delete':
+      return `Done. I ${a.type === 'outlook.add' ? 'added' : a.type === 'outlook.update' ? 'updated' : 'deleted'} "${a.payload.newTitle ?? title}" in Outlook Calendar.`
+    case 'microsoft.add': case 'microsoft.edit': case 'microsoft.complete': case 'microsoft.reopen': case 'microsoft.delete':
+    case 'todoist.add': case 'todoist.edit': case 'todoist.complete': case 'todoist.reopen': case 'todoist.delete': {
+      const name = a.type.startsWith('todoist.') ? 'Todoist' : 'Microsoft To Do'
+      const op = a.type.split('.')[1]!
+      const verb = ({ add: 'added', edit: 'updated', complete: 'completed', reopen: 'reopened', delete: 'deleted' } as Record<string, string>)[op]
+      return `Done. I ${verb} ${a.result?.recurring ? 'this occurrence of ' : ''}"${a.payload.newTitle ?? title}" in ${name}.${a.result?.nextDue ? ' Next due: ' + a.result.nextDue + '.' : ''}`
+    }
     case 'task.add':
       return `Done. ${title} is in your Google Tasks.`
     case 'task.complete':
       return `Done. ${title} is marked complete in Google Tasks too.`
+    case 'task.reopen':
+      return `Done. I reopened ${title} in Google Tasks.`
+    case 'notion.complete':
+      return `Done. ${title} is marked complete in Notion.`
+    case 'notion.reopen':
+      return `Done. I reopened ${title} in Notion.`
+    case 'notion.delete':
+      return `Done. ${title} is in the Notion trash.`
+    case 'notion.edit':
+      return `Done. I updated ${a.payload.newTitle ?? title} in Notion.`
     case 'task.edit':
       return `Done. I updated ${title} in Google Tasks.`
     case 'task.delete':
@@ -125,16 +150,20 @@ export function doneLine(a: ActionRecord, calendarTz?: string): string {
 }
 
 export function failedLine(a: ActionRecord | undefined): string {
-  if (!a) return 'I could not reach Host-Caster just now, so nothing changed. You can tap the card when you are back online.'
+  if (!a || a.status === 'confirmed' || a.status === 'executing') return 'I could not verify the result. Check Done for you before trying again.'
   if (a.status === 'expired') return 'That question timed out, so nothing changed. Ask me again any time.'
   const msg = a.error?.message?.replace(/—/g, ',')
   return msg ? `Sorry, that did not work: ${msg}` : 'Sorry, that did not work, so nothing changed. Try again in a minute.'
 }
 
-export function problemLine(p: ProposeProblem, service: 'calendar' | 'tasks' | 'notion' | undefined, message?: string): string {
+export function problemLine(p: ProposeProblem, service: import('./engine').ActionService | undefined, message?: string): string {
+  if (service === 'microsoft' || service === 'todoist' || service === 'outlook') {
+    const name = service === 'todoist' ? 'Todoist' : service === 'outlook' ? 'Outlook Calendar' : 'Microsoft To Do'
+    return `I could not set up that change in ${name}. ${message || 'Check your access in Settings, Connections.'}`
+  }
   const what = service === 'tasks' ? 'Hosts can use my Google Tasks' : 'Hosts can add to my calendar'
   // Notion's own reasons (writes off, no page chosen, not connected) come back from the server in words
-  if (service === 'notion' && p !== 'offline' && p !== 'signed-out' && p !== 'limit') return message ? `I could not add that to Notion: ${message}.` : 'I could not add that to Notion just now, so nothing changed.'
+  if (service === 'notion' && p !== 'offline' && p !== 'signed-out' && p !== 'limit') return message ? `I could not make that change in Notion: ${message}.` : 'I could not make that change in Notion just now, so nothing changed.'
   switch (p) {
     case 'off':
       return `I can do that once you turn on "${what}" in Settings, Connections, Google.`
@@ -143,7 +172,7 @@ export function problemLine(p: ProposeProblem, service: 'calendar' | 'tasks' | '
     case 'offline':
       return 'I can not reach Host-Caster right now, so I can not do that.'
     case 'signed-out':
-      return 'Sign in to Host-Caster and connect Google, then I can do that for you.'
+      return `Sign in to Host-Caster and connect ${service === 'notion' ? 'Notion' : 'Google'}, then I can do that for you.`
     case 'limit':
       return 'I have done as much as I can for today, so not this one. Try again tomorrow.'
     case 'not-allowed':
@@ -157,9 +186,10 @@ export function problemLine(p: ProposeProblem, service: 'calendar' | 'tasks' | '
 
 /** Side effects on Your list once an action is done (a Google task now mirrored, an item closed). */
 async function afterDone(a: ActionRecord, itemId?: string): Promise<void> {
-  if (!itemId) return
-  if (a.type === 'task.add' && a.result?.taskId && a.result.listId) await updateItem(itemId, { gtask: { listId: a.result.listId, taskId: a.result.taskId } })
-  if (a.type === 'task.complete' || a.type === 'invite.respond') await markDone(itemId, 'call-in')
+  if (itemId && a.type === 'task.add' && a.result?.taskId && a.result.listId) await updateItem(itemId, { gtask: { listId: a.result.listId, taskId: a.result.taskId } })
+  if (itemId && a.type === 'invite.respond') await markDone(itemId, 'call-in')
+  if (a.type.startsWith('outlook.')) await import('../db/kv').then((m) => m.kvDelete(`calendar:outlook:${a.payload.accountId}`))
+  if (isTaskChange(a.type) || a.type === 'notion.add') await mirrorTask(a)
 }
 
 // which Your list item a proposal belongs to (kept across reloads: the "yes" may come after a restart)
@@ -194,7 +224,7 @@ async function answer(pending: ActionRecord, said: string): Promise<ActionTurn |
     const tz = final.type === 'calendar.add' ? await googleZone().catch(() => undefined) : undefined
     return { kind: 'done', fact: `ACTION DONE: ${final.summary}`, line: doneLine(final, tz), action: final }
   }
-  return { kind: final?.status === 'expired' ? 'expired' : 'failed', fact: 'ACTION FAILED: nothing changed.', line: failedLine(final), action: final }
+  return { kind: final?.status === 'expired' ? 'expired' : 'failed', fact: 'ACTION NOT CONFIRMED: never claim success.', line: failedLine(final), action: final }
 }
 
 /** "Did you get the quotes to Dana?" / "Should I tick it off?" -> "yes" (or "I did") closes it here (their own space). */
@@ -204,18 +234,17 @@ async function answerListAsk(itemId: string, said: string, origin: 'call-in' | '
   if (!yes && a !== 'no') return undefined
   await clearListAsk()
   const item = (await allItems()).find((i) => i.id === itemId)
-  if (!item || item.status === 'done') return undefined
+  if (!item || item.status === 'done' || item.status === 'dismissed') return undefined
   if (!yes) {
     await updateItem(itemId, { suggestDone: undefined }, now)
     return { kind: 'closed', fact: `YOUR LIST: "${item.what}" is still open.`, line: 'Okay, I will keep it on your list.', item }
   }
+  if (linked(item)) {
+    const { type, payload } = linkedRequest(item, 'complete')
+    return askFor(type, payload, said, origin, ref, '', item.id)
+  }
   const done = (await markDone(itemId, 'call-in', now)) ?? item
   const lead = `Great, I ticked off ${done.what}.`
-  const settings = await getSettings()
-  if (done.gtask && settings.connections.actions?.tasks && (await canAct('tasks')).ok) {
-    const t = await askFor('task.complete', { listId: done.gtask.listId, taskId: done.gtask.taskId, title: done.what }, said, origin, ref, '', done.id)
-    if (t.kind === 'asked') return { ...t, item: done, line: `${lead} Should I mark it complete in Google Tasks too? Just say yes or no.` }
-  }
   return { kind: 'closed', fact: `YOUR LIST: "${done.what}" is done.`, line: lead, item: done }
 }
 
@@ -269,6 +298,27 @@ export async function takeActionTurn(input: ActionTurnInput): Promise<ActionTurn
   if (settings.connections.tracker?.enabled !== false) {
     const cmd = parseTrackerCommand(said, ctx)
     if (cmd?.op === 'add') {
+      const destination = taskChoice(said, settings.connections.defaults)
+      if (!cmd.remindAt && !/\bremind (?:me|us)\b/i.test(said)) {
+        const due = cmd.due?.slice(0, 10)
+        const problem = (line: string): ActionTurn => ({ kind: 'problem', fact: `ACTION NOT POSSIBLE: ${line}`, line })
+        if (destination === 'microsoft' || destination === 'todoist') {
+          const type = `${destination}.add` as const
+          const label = SERVICES[destination]
+          if (taskPolicy(type, settings.connections) === 'off') return problem(`Adding tasks in ${label} is off. Nothing was added.`)
+          const snapshot = await connected.tasks(destination).catch(() => undefined)
+          if (!snapshot) return problem(`I couldn't read ${label}. Check Settings, Connections. Nothing was added.`)
+          const primary = snapshot.lists.filter((l) => l.default)
+          const list = primary.length === 1 ? primary[0] : snapshot.lists.length === 1 ? snapshot.lists[0] : undefined
+          if (!list || list.editable === false) return problem(`I couldn't find a private default list in ${label}. Nothing was added.`)
+          return askFor(type, { accountId: snapshot.accountId, listId: list.id, title: cmd.what, due }, said, origin, input.ref)
+        }
+        if (destination === 'notion' && !taskChoice(said)) {
+          if (settings.connections.agent?.policy?.notion_add === 'off' || due) return problem('I could not add that to your Notion page. Nothing was added.')
+          return askFor('notion.add', { kind: 'todo', text: cmd.what }, said, origin, input.ref)
+        }
+        if (destination === 'google' && !taskChoice(said)) return askFor('task.add', { title: cmd.what, due }, said, origin, input.ref)
+      }
       const source = origin === 'ai-app' ? { type: 'ai-app' as const, label: 'From your AI app' } : { type: 'you' as const, label: 'You said it on a call-in' }
       const { item, op } = await addItem({ what: cmd.what, kind: cmd.kind, due: cmd.due, dueAllDay: cmd.dueAllDay, remindAt: cmd.remindAt, source }, now)
       // an AI app's note never brings back what the listener ticked off or dismissed: say so, never "added"
@@ -279,7 +329,7 @@ export async function takeActionTurn(input: ActionTurnInput): Promise<ActionTurn
       const when = cmd.spokenDue ? (cmd.remindAt ? `, and I will remind you ${cmd.spokenDue}` : `, ${cmd.spokenDue}`) : ''
       const lead = `Added to Your list: ${item.what}${when}.`
       const tasksOn = settings.connections.actions?.tasks
-      if (cmd.google || tasksOn) {
+      if ((!destination || destination === 'google') && (cmd.google || tasksOn)) {
         if ((await canAct('tasks')).ok) {
           const t = await askFor('task.add', { title: item.what, ...(cmd.due ? { due: cmd.due.slice(0, 10) } : {}) }, said, origin, input.ref, `${lead} `, item.id)
           if (t.kind === 'asked') return { ...t, item, line: `${lead} Want me to put it in Google Tasks too? It would say: ${t.action!.summary} Just say yes or no.` }
@@ -299,12 +349,18 @@ export async function takeActionTurn(input: ActionTurnInput): Promise<ActionTurn
         return { kind: 'needs', fact: `YOUR LIST: more than one item fits, ask which.`, line }
       }
       if (m.item) {
+        const requested = taskChoice(said)
+        const source = m.item.connectedTask?.provider ?? (m.item.gtask ? 'google' : m.item.notionTask ? 'notion' : 'local')
+        if (requested && requested !== source) {
+          const line = 'I did not find that task in the requested service. Nothing changed.'
+          return { kind: 'needs', fact: line, line }
+        }
+        if (linked(m.item)) {
+          const { type, payload } = linkedRequest(m.item, 'complete')
+          return askFor(type, payload, said, origin, input.ref, '', m.item.id)
+        }
         const item = (await markDone(m.item.id, 'call-in', now)) ?? m.item
         const lead = `Nice, I ticked off ${item.what}.`
-        if (item.gtask && settings.connections.actions?.tasks && (await canAct('tasks')).ok && origin === 'call-in') {
-          const t = await askFor('task.complete', { listId: item.gtask.listId, taskId: item.gtask.taskId, title: item.what }, said, origin, input.ref, '', item.id)
-          if (t.kind === 'asked') return { ...t, item, line: `${lead} Should I mark it complete in Google Tasks too? Just say yes or no.` }
-        }
         return { kind: 'closed', fact: `YOUR LIST: "${item.what}" is done.`, line: lead, item }
       }
     }
@@ -315,13 +371,27 @@ export async function takeActionTurn(input: ActionTurnInput): Promise<ActionTurn
   return undefined
 }
 
-/** A tap on Done for a Google task: done here at once; a card asks before it is closed in Google Tasks too. */
-export async function offerGoogleDone(item: TrackedItem): Promise<ActionRecord | undefined> {
-  if (!item.gtask || !(await getSettings()).connections.actions?.tasks || !(await canAct('tasks')).ok) return undefined
-  const r = await propose('task.complete', { listId: item.gtask.listId, taskId: item.gtask.taskId, title: item.what }, { origin: 'app', ref: `done:${item.gtask.taskId}:${item.doneAt ?? ''}` })
-  if (!r.ok) return undefined
-  await linkItem(r.action.id, item.id)
-  return r.action
+// A tap requests a real change. Do not mutate the mirror, show an Undo or
+// announce success while waiting. The server's result drives all three.
+const inFlight = new Map<string, { key: string; request: Promise<ActionRecord> }>()
+export function requestTask(item: TrackedItem, op: TaskOp, edit?: TaskEdit): Promise<ActionRecord> {
+  const key = JSON.stringify([op, edit])
+  const old = inFlight.get(item.id)
+  if (old) return old.key === key ? old.request : Promise.reject(new Error('Wait for the current change to finish.'))
+  const request = (async () => {
+    const { type, payload } = linkedRequest(item, op, edit)
+    const pending = (await waitingActions()).find((a) => a.type === type &&
+      ['accountId', 'expectedDue', 'listId', 'parentId', 'taskId', 'title', 'expectedTitle', 'newTitle', 'due', 'notes'].every((k) => a.payload[k] === payload[k]))
+    if (pending) return pending
+    const r = await propose(type, payload, { origin: 'app' })
+    if (!r.ok) throw new Error(r.message || problemLine(r.problem, r.service))
+    if (item.connectedTask?.recurring || item.connectedTask?.partial || taskPolicy(type, (await getSettings()).connections) !== 'auto') return r.action
+    const final = await confirmBy(r.action, 'auto')
+    if (!final || final.status !== 'done') throw new Error(failedLine(final))
+    return final
+  })().finally(() => inFlight.delete(item.id))
+  inFlight.set(item.id, { key, request })
+  return request
 }
 
 /** A tap on Yes in the app: the same run as a spoken yes, with the same Your list side effects. */

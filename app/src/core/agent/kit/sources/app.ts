@@ -1,6 +1,10 @@
 // Tools that change only Host-Caster's own data (app-write): Your list, what the hosts remember, the next song,
 // and undo. They run at once in a listener turn or for the listener's own AI app, never in the background, and
 // every one can be undone. Titles and memories must be made of the listener's own words (grounded).
+import { taskChoice } from '../../../actions/serviceChoice';
+import { connectedTask } from './connected';
+import { routeTaskAdd, offerLinked } from './outside';
+import { linked, type TaskEdit, type TaskOp } from '../../../actions/taskPolicy';
 import { addCard, allCards, deleteCards } from '../../../memory/store';
 import { cardToForget, draftFromWords, type MemoryChange } from '../../../memory/commands';
 import { matchDone, parseTrackerCommand, tidyWhat } from '../../../tracker/commands';
@@ -15,7 +19,7 @@ import { offlineAnswer } from '../../../devices/remoteInfo';
 import { dueOrRemind, whenCtx } from '../when';
 import { findTask, googleTasks, pick } from './gtasks';
 import type { GoogleTask } from '../../../tracker/api';
-import { ASKED_NOT_ORDERED, askedNotOrdered, grounded, needList, NOT_GROUNDED, str } from './needs';
+import { ASKED_NOT_ORDERED, askedNotOrdered, grounded, needGoogle, needList, NOT_GROUNDED, str } from './needs';
 
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required });
 const s = (description: string) => ({ type: 'string', description });
@@ -24,7 +28,7 @@ const KINDS: TrackedKind[] = ['todo', 'deadline', 'bill', 'waiting'];
 const fail = (message: string, what: string): ToolRun => ({ ok: false, content: { error: message }, what });
 
 /** An open item by id, else by the listener's own words ("I sent the quotes"), else the model's words; several -> ask. */
-async function itemFor(ref: unknown, said = ''): Promise<{ item?: TrackedItem; problem?: ToolRun }> {
+async function itemFor(ref: unknown, said = '', run?: RunInfo): Promise<{ item?: TrackedItem; problem?: ToolRun }> {
   const r = str(ref, 160);
   if (!r) return { problem: fail('Say which item (its id from my_list, or its words).', 'Your list (which item?)') };
   const open = await openItems();
@@ -42,12 +46,16 @@ async function itemFor(ref: unknown, said = ''): Promise<{ item?: TrackedItem; p
   const done = matchDone(r, open);
   if (done.item) return { item: done.item };
   // not on Your list, but maybe an open Google task (added there, or not imported yet): say where it really is
-  const elsewhere = await openGoogleTasksLike(r);
+  const elsewhere = run && canFindGoogle(run.env) ? await openGoogleTasksLike(r) : [];
   if (elsewhere.length) {
     const found = elsewhere.map((t) => `"${t.title}" (task id ${t.id}${t.listTitle ? `, list ${t.listTitle}` : ''})`).join(', ');
-    return { problem: fail(`Nothing on Your list matches "${r}", but the listener has it in Google Tasks: ${found}. Do what they asked to that Google task with the Google Tasks tools (complete it when they did it, delete it when they want it gone).`, 'Your list (in Google Tasks)') };
+    return { problem: fail(`Nothing on Your list matches "${r}", but the listener has it in Google Tasks: ${found}. Use a Google tool only if they asked to change the original. Dismiss or snooze never changes Google.`, 'Your list (in Google Tasks)') };
   }
   return { problem: fail(`Nothing on Your list matches "${r}". Read it with my_list.`, 'Your list (not found)') };
+}
+
+function canFindGoogle(env: RunInfo['env']) {
+  return needGoogle(env, 'tasks').ok && env.connections.agent?.policy?.google_tasks !== 'off' && env.connections.lookups?.enabled !== false;
 }
 
 /** Open Google tasks that fit the words, when Google Tasks is connected (none when it is not, or unreachable). */
@@ -86,6 +94,12 @@ const listAdd: AgentTool = {
     const when = args.due ? dueOrRemind(str(args.due, 80), whenCtx()) : undefined;
     if (when && 'error' in when) return fail(`${when.error} Nothing was added; ask for the day.`, 'Your list (no day)');
     const kind = KINDS.includes(args.kind as TrackedKind) ? (args.kind as TrackedKind) : 'todo';
+    const target = taskChoice(run.said, run.env.connections.defaults);
+    // Reminders are local, including "add a Google task AND remind me".
+    if (!when?.remindAt && !/\b(?:remind(?:er| me| us)|(?:my|your) list (?:and|as well)|and (?:to |on )?(?:my|your) list)\b/i.test(run.said) && kind === 'todo') {
+      if (target === 'microsoft' || target === 'todoist') return connectedTask(target, 'add', { title: words, due: args.due }, run);
+      if (target === 'google' || target === 'notion') return routeTaskAdd(target, words, args.due, run);
+    }
     const { item, op, before } = await addItem({ what, kind, ...(when ? { due: when.due, dueAllDay: when.dueAllDay, ...(when.remindAt ? { remindAt: when.remindAt } : {}) } : {}), source: source(run) });
     if (op === 'skipped') {
       // only outside content (an AI app's note) is ever skipped: it never brings back what the listener closed
@@ -94,7 +108,7 @@ const listAdd: AgentTool = {
     }
     // undo: a new item goes away; one that was there (merged, or brought back) returns to how it was
     const change = await recordChange(`Added "${item.what}" to Your list`, before ? { op: 'list-restore', item: before } : { op: 'list-remove', id: item.id });
-    const tasksOn = run.env.connections.actions?.tasks && run.env.google?.tasks !== false;
+    const tasksOn = needGoogle(run.env, 'tasks').ok && run.env.connections.agent?.policy?.google_task_add !== 'off';
     return {
       ok: true,
       content: {
@@ -103,7 +117,7 @@ const listAdd: AgentTool = {
         id: item.id,
         ...(when ? { [when.remindAt ? 'reminder' : 'due']: when.spoken } : {}),
         change_id: change.id,
-        ...(tasksOn ? { google_tasks: 'Their Google Tasks are connected: unless they said only Your list, also call google_task_add now with the same words and due day. The app reads it back and asks them; do not ask about it yourself.' } : {}),
+        ...(tasksOn ? { google_tasks: 'This only added a Host-Caster item. Use google_task_add if they asked for Google Tasks too. Never claim it is in Google without a confirmed result.' } : {}),
       },
       what: `Your list: added "${item.what.slice(0, 40)}"`,
       effect: { kind: 'changed', change },
@@ -119,22 +133,30 @@ async function changeItem(
   fn: (i: TrackedItem) => Promise<TrackedItem | undefined>,
   said = '',
   done?: (i: TrackedItem) => string,
-  env?: RunInfo['env'],
+  run?: RunInfo,
+  op?: TaskOp,
+  edit?: TaskEdit,
 ): Promise<ToolRun> {
-  const { item, problem } = await itemFor(ref, said);
+  const { item, problem } = await itemFor(ref, said, run);
   if (!item) return problem!;
+  if (op && run && linked(item)) {
+    if (op === 'complete' && /\b(?:dismiss|hide|stop reminding)\b/i.test(run.said)) return fail('Use list_dismiss, not complete.', 'Local dismissal only');
+    return offerLinked(item, op, run, edit);
+  }
+  if (op && run && /\b(?:google tasks?|notion|todoist|microsoft|outlook tasks?)\b/i.test(run.said)) return fail('This item is local. Look up the requested service task instead. Nothing changed.', 'No linked task');
+  if (op && (item.source.type === 'notion' || item.source.type === 'gtask' || item.source.type === 'todoist' || item.source.type === 'microsoft')) return fail('This old item has no service ID. Refresh Your list before changing it.', 'Not linked');
   const next = await fn(item);
   if (!next) return fail('That item is gone.', 'Your list (gone)');
   const change = await recordChange(what(item), { op: 'list-restore', item });
-  // a Google task too: linked, or an open one with the same words (it came from an email and from Google Tasks)
-  const twinId = item.gtask?.taskId ?? (env ? await googleTwin(item.what, env) : undefined);
-  const gtask = twinId ? { also_google_task: { task_id: twinId, note: 'It is a Google task too: also call the matching google_task tool now with this task_id. The app reads it back and asks them; do not ask about it yourself.' } } : {};
+  // Unlinked items with identical titles are only candidates, not authorization.
+  const twinId = op === 'complete' && run ? await googleTwin(item.what, run.env) : undefined;
+  const gtask = twinId ? { also_google_task: { task_id: twinId, note: 'A separate Google task has this title. It is not linked: ask if they also want that one changed. Do not assume.' } } : {};
   return {
     ok: true,
     content: { status: next.status, item: next.what, id: next.id, change_id: change.id, ...gtask },
     what: what(item).slice(0, 60),
     effect: { kind: 'changed', change },
-    // a Google task too: the model still has to propose its change, so no closing words yet
+    // Leave room for a clarification when a similarly named item exists.
     ...(!twinId && done ? { said: done(next) } : {}),
   };
 }
@@ -143,26 +165,33 @@ const listComplete: AgentTool = {
   name: 'list_complete',
   title: 'Tick off on Your list',
   group: 'Your list',
-  description: 'Mark an item on Your list as done (the listener did it).',
+  description: 'Complete a Your list item. For a linked task this requests completion on its original service (Microsoft To Do, Todoist, Google Tasks or Notion). Do not call a second tool.',
   parameters: obj({ item: s('the item id from my_list, or its words') }, ['item']),
   kind: 'app-write',
   core: true,
   keywords: ['done', 'did', 'finished', 'sent', 'paid', 'tick', 'check off', 'completed', 'mark'],
   available: needList,
-  run: (args, run) => changeItem(args.item, (i) => `Ticked off "${i.what}"`, (i) => markDone(i.id, 'call-in'), run.said, (i) => `Nice, that's ticked off: ${i.what}.`, run.env),
+  run: (args, run) => changeItem(args.item, (i) => `Ticked off "${i.what}"`, (i) => markDone(i.id, 'call-in'), run.said, (i) => `Nice, that's ticked off: ${i.what}.`, run, 'complete'),
 };
 
 const listDismiss: AgentTool = {
   name: 'list_dismiss',
   title: 'Dismiss from Your list',
   group: 'Your list',
-  description: 'Take an item off Your list without doing it (the listener does not need it any more). It never comes back on its own.',
+  description: 'Hide only in Host-Caster. Never deletes or completes the original. Use when the listener says dismiss or stop reminding.',
   parameters: obj({ item: s('the item id from my_list, or its words') }, ['item']),
   kind: 'app-write',
   core: true,
   keywords: ['dismiss', 'remove', 'take off', 'drop', 'delete', 'never mind', 'clear'],
   available: needList,
-  run: (args, run) => changeItem(args.item, (i) => `Dismissed "${i.what}"`, (i) => dismiss(i.id), '', (i) => `Okay, that's off your list: ${i.what}.`, run.env),
+  async run(args, run) {
+    if (/\b(?:delete|trash|erase)\b/i.test(run.said) && !/\b(?:dismiss|only|just here)\b/i.test(run.said)) {
+      const { item } = await itemFor(args.item);
+      if (item && linked(item)) return offerLinked(item, 'delete', run);
+      if (/\b(?:google|notion|todoist|microsoft|outlook tasks?)\b/i.test(run.said)) return fail('Use the original service tool. Nothing was dismissed.', 'No linked task');
+    }
+    return changeItem(args.item, (i) => `Dismissed "${i.what}"`, (i) => dismiss(i.id), '', (i) => linked(i) ? `I hid ${i.what} in Host-Caster only. The original is unchanged.` : `Okay, that's off your list: ${i.what}.`, run);
+  },
 };
 
 const listEdit: AgentTool = {
@@ -191,19 +220,26 @@ const listEdit: AgentTool = {
     const later = str(args.snooze_until, 80) ? dueOrRemind(str(args.snooze_until, 80), whenCtx()) : undefined;
     if (later && 'error' in later) return fail(`${later.error} Nothing was changed.`, 'Your list (no day)');
     if (!what && !dueWords && !later) return fail('Say what to change: the words, the due day or a snooze.', 'Your list (nothing to change)');
+    const reminder = when?.remindAt;
+    if (reminder && what) return fail('Please rename the task and set a reminder separately.', 'Two changes');
+    const remote = !!(what || (dueWords && !reminder));
+    if (remote && later) return fail('Please change the task and snooze its reminder separately.', 'Two changes');
     return changeItem(
       args.item,
       (i) => `Changed "${i.what}" on Your list`,
       async (i) => {
         const patch: Partial<TrackedItem> = {};
         if (what) patch.what = what;
-        if (dueWords) Object.assign(patch, when ? { due: when.due, dueAllDay: when.dueAllDay, remindAt: when.remindAt } : { due: undefined, dueAllDay: undefined, remindAt: undefined });
+        if (reminder && linked(i)) patch.remindAt = reminder;
+        else if (dueWords) Object.assign(patch, when ? { due: when.due, dueAllDay: when.dueAllDay, remindAt: when.remindAt } : { due: undefined, dueAllDay: undefined, remindAt: undefined });
         const next = Object.keys(patch).length ? await updateItem(i.id, patch) : i;
         if (later && next) return snooze(i.id, later.remindAt ?? Date.parse(`${later.due}T08:00:00`));
         return next;
       },
       '',
-      (i) => `Done, I updated it: ${i.what}${when ? `, ${when.remindAt ? 'reminder' : 'due'} ${when.spoken}` : ''}${later ? `, snoozed to ${later.spoken}` : ''}.`,
+      (i) => `Done, I updated it: ${i.what}${when ? `, ${when.remindAt ? 'Host-Caster reminder' : 'due'} ${when.spoken}` : ''}${later ? `, snoozed to ${later.spoken}` : ''}.`,
+      run, remote ? 'edit' : undefined,
+      { ...(what ? { title: what } : {}), ...(dueWords ? { due: when ? when.due.slice(0, 10) : null } : {}) },
     );
   },
 };
@@ -216,10 +252,11 @@ const aboutYou = (t: string) => {
 
 /** An open Google task with the same words as a Your list item (when the listener's Google Tasks are on). */
 async function googleTwin(what: string, env: RunInfo['env']): Promise<string | undefined> {
-  if (!env.connections.actions?.tasks || env.google?.tasks === false) return undefined;
+  if (!canFindGoogle(env)) return undefined;
   const words = what.trim().toLowerCase();
   const { tasks } = await googleTasks().catch(() => ({ tasks: [] as { id: string; title: string; status?: string }[] }));
-  return tasks.find((t) => t.status !== 'completed' && t.title.trim().toLowerCase() === words)?.id;
+  const matches = tasks.filter((t) => t.status !== 'completed' && t.title.trim().toLowerCase() === words);
+  return matches.length === 1 ? matches[0]!.id : undefined;
 }
 
 const memorySource = (run: RunInfo) => (run.env.turn === 'ai-app' ? ('app' as const) : ('callin' as const));
@@ -312,6 +349,11 @@ const UNDONE: Partial<Record<ActionRecord['type'], string>> = {
   'calendar.delete': 'is back on your calendar',
   'invite.respond': 'has your earlier answer back',
   'notion.add': 'is off your Notion page again',
+  'task.reopen': 'is complete again in Google Tasks',
+  'notion.reopen': 'is complete again in Notion',
+  'notion.complete': 'is open again in Notion',
+  'notion.edit': 'has its old details in Notion',
+  'notion.delete': 'is back in Notion',
 };
 
 const WINDOW_MS = 3 * 3600_000;
@@ -321,10 +363,14 @@ async function undoOutside(a: ActionRecord, run: RunInfo): Promise<ToolRun> {
   if (!isListenerTurn(run.env.turn) || !asksUndo(run.said)) return fail('Only the listener can undo a change in their accounts, when they ask for it. Nothing was undone.', 'Undo (not asked)');
   // other people were told about it: undoing tells them again, so that stays a tap on its card
   if (a.level === 3) return fail('Google told other people about that one, so undoing it tells them again: they can tap Undo on its card if they want that. Nothing was undone.', 'Undo (others were told)');
-  const done = await undoAction(a.id).catch(() => undefined);
+  let problem: string | undefined;
+  const done = await undoAction(a).catch((e) => {
+    if (e instanceof Error && e.message.startsWith('Task changes are turned off')) problem = e.message;
+    return undefined;
+  });
   const title = String(a.payload.title ?? a.payload.text ?? '').slice(0, 80) || 'That';
   if (done?.status !== 'undone') {
-    const why = done?.error?.message ?? 'it did not work';
+    const why = done?.error?.message ?? problem ?? 'it did not work';
     return { ok: false, content: { error: `Not undone: ${why}` }, what: 'Undo (did not work)', effect: { kind: 'said', line: `Sorry, I could not undo that: ${why}`, fact: `UNDO FAILED: ${why}` } };
   }
   const line = `Done, I undid it: "${title}" ${UNDONE[a.type] ?? 'is back the way it was'}.`;

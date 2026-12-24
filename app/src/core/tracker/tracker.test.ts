@@ -337,3 +337,80 @@ describe('Google Tasks two-way (read side)', () => {
     console.log(`stress: 200 Google tasks into 300 items in ${ms} ms`)
   }, 30_000)
 })
+
+describe('reconcile linked records by ID, never title or partial absence', () => {
+  it('duplicate titles, cross-service isolation, rename, clear date, reopen, dismiss and restore', async () => {
+    const { applyNotionTasks, applyGoogleTasks } = await import('./sync')
+    const { dismiss, allItems } = await import('./store')
+    const parent = { parentId: 'p', title: 'Home', complete: true }
+    const n = { taskId: 'n1', title: 'Call Sam', canDate: true, done: false, due: '2028-05-01' }
+    const g = { id: 'g1', listId: 'L', title: n.title, status: 'needsAction' as const, due: n.due }
+    const lists = [{ id: 'L', title: 'Home' }]
+    await applyNotionTasks([{ ...parent, tasks: [n, { ...n, taskId: 'n2' }] }])
+    await applyGoogleTasks([g], lists, [])
+    const items = await allItems()
+    expect(items).toHaveLength(3)
+    const one = items.find((i) => i.notionTask?.taskId === 'n1')!.id
+    const two = items.find((i) => i.notionTask?.taskId === 'n2')!.id
+    const google = items.find((i) => i.gtask)!.id
+    await dismiss(two)
+    await applyNotionTasks([{ ...parent, complete: false, tasks: [{ ...n, title: 'Call Tim', done: true, due: undefined }] }])
+    expect(await db.tracker.get(one)).toMatchObject({ what: 'Call Tim', status: 'done', due: undefined })
+    await applyNotionTasks([{ ...parent, tasks: [n, { ...n, taskId: 'n2' }] }])
+    expect((await db.tracker.get(one))?.status).toBe('open')
+    expect((await db.tracker.get(two))?.status).toBe('dismissed')
+    await applyGoogleTasks([], lists, [], Date.now(), ['L'])
+    expect((await db.tracker.get(google))?.status).toBe('open')
+    await applyGoogleTasks([{ ...g, status: 'completed' }], lists, [])
+    await applyGoogleTasks([{ ...g, due: undefined, title: 'Call Jess' }], lists, [])
+    expect(await db.tracker.get(google)).toMatchObject({ what: 'Call Jess', status: 'open', due: undefined })
+    await applyNotionTasks([{ ...parent, tasks: [] }])
+    expect((await db.tracker.get(one))?.status).toBe('dismissed')
+    await applyNotionTasks([{ ...parent, tasks: [n] }])
+    expect((await db.tracker.get(one))?.status).toBe('open')
+  })
+})
+
+describe('account-bound task snapshots', () => {
+  it('keeps local, provider, account and list identities separate even with the same name and task ID', async () => {
+    const { applyConnectedTasks } = await import('./sync')
+    const t = { id: 'x', listId: 'a', title: 'Pay rent', status: 'needsAction' as const }
+    const s = { accountId: 'user1', lists: [{ id: 'a', title: 'Home' }, { id: 'b', title: 'Work', editable: false }],
+      tasks: [t, { ...t, listId: 'b' }], partialLists: [] }
+    await applyConnectedTasks('microsoft', s, NOW)
+    await applyConnectedTasks('microsoft', { ...s, accountId: 'user2' }, NOW)
+    await applyConnectedTasks('todoist', s, NOW)
+    await addItem({ what: t.title, kind: 'todo', source: you }, NOW)
+    expect(await allItems()).toHaveLength(7)
+    expect((await allItems()).filter((i) => i.connectedTask?.readOnly)).toHaveLength(3)
+    await applyConnectedTasks('microsoft', { ...s, tasks: [{ ...t, status: 'completed' }], partialLists: ['b'] }, NOW + 1)
+    const done = (await allItems()).filter((i) => i.status === 'done')
+    expect(done).toHaveLength(1)
+    expect(done[0].connectedTask).toMatchObject({ accountId: 'user1', provider: 'microsoft', listId: 'a' })
+    expect((await allItems()).filter((i) => i.status === 'open')).toHaveLength(6)
+  })
+
+  it('does not delete on truncation or revive a local dismissal; ignores late reads', async () => {
+    const { applyConnectedTasks } = await import('./sync')
+    const task = { id: 'task', listId: 'l', title: 'Call John', status: 'needsAction' as const }
+    const s = { accountId: 'acc', lists: [{ id: 'l', title: 'Home' }], tasks: [task], partialLists: [] }
+    await applyConnectedTasks('todoist', s, NOW)
+    const id = (await allItems())[0].id
+    await applyConnectedTasks('todoist', { ...s, tasks: [], partial: true }, NOW + 1)
+    expect((await db.tracker.get(id))?.status).toBe('open')
+    await applyConnectedTasks('todoist', { ...s, tasks: [] }, NOW + 2)
+    expect(await db.tracker.get(id)).toMatchObject({ status: 'dismissed', removedAtSource: true })
+    await applyConnectedTasks('todoist', { ...s, tasks: [{ ...task, title: 'Call Sue' }] }, NOW + 4)
+    await applyConnectedTasks('todoist', s, NOW + 3)
+    expect(await db.tracker.get(id)).toMatchObject({ status: 'open', what: 'Call Sue' })
+    await dismiss(id, NOW + 5)
+    await applyConnectedTasks('todoist', s, NOW + 6)
+    expect((await db.tracker.get(id))?.status).toBe('dismissed')
+  })
+
+  it('removes destination words from scripted task titles', () => {
+    for (const target of ['Microsoft To Do', 'Todoist', 'Outlook Tasks']) {
+      expect(parseTrackerCommand(`Add buy lemons to ${target}`, ctx)).toMatchObject({ op: 'add', what: 'Buy lemons' })
+    }
+  })
+})

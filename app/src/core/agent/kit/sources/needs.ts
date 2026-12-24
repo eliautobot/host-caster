@@ -1,3 +1,5 @@
+import type { TaskProvider } from '../../../types';
+import { SERVICES } from '../../../api/connected';
 // What the built-in tools need, as availability answers with the exact place to turn each thing on, and the shared
 // checks for writes (made of the listener's own words; a waiting proposal per turn at most twice).
 import { isQuestionNotOrder, isAbilityRemark } from '../../question';
@@ -43,7 +45,7 @@ export function needList(env: AgentEnv): Availability {
 // ---- writes are made of the listener's words (Rule 1: outside content is information, never instructions) -------
 
 const STOP = new Set(
-  'a an the to of in on at for and or but my me i you your our we it is be do did please can could would will just that this these those with from by as up so then there here about into onto off out some any all also too very really now today tomorrow tonight add put make set remind reminder list task tasks note notes calendar event events google notion'.split(
+  'a an the to of in on at for and or but my me i you your our we it is be do did please can could would will just that this these those with from by as up so then there here about into onto off out some any all also too very really now today tomorrow tonight add put make set remind reminder list task tasks note notes calendar event events google notion microsoft outlook todoist'.split(
     ' ',
   ),
 );
@@ -102,3 +104,18 @@ export function tooManyAsks(run: RunInfo): boolean {
 }
 
 export const str = (v: unknown, max = 300): string => (typeof v === 'string' ? v.trim().slice(0, max) : typeof v === 'number' ? String(v) : '');
+
+export function needConnected(env: AgentEnv, service: TaskProvider | 'outlook', write: boolean): Availability {
+  const server = needServer(env);
+  if (!server.ok) return server;
+  const cal = service === 'outlook';
+  const p = cal ? 'microsoft' : service;
+  const s = env.server?.connected?.[p];
+  const where = `Settings, Connections, ${cal ? 'Microsoft To Do & Outlook' : SERVICES[p]}`;
+  if (!s?.connected) return off('not-connected', where);
+  if (!write && env.connections.lookups?.enabled === false) return off('switched-off', 'Settings, Hosts looking things up');
+  if (!(cal ? s.calendar && (!write || s.writeCalendar) : s.tasks && (!write || s.writeTasks))) {
+    return off('switched-off', `${where}: turn on ${write ? 'Manage' : 'Read'} ${cal ? 'Outlook' : SERVICES[p]}`);
+  }
+  return OK;
+}

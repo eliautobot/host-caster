@@ -1,5 +1,5 @@
 // The fixed list of things the hosts can do (Rule 2: the AI proposes, the listener confirms, the APP acts).
-// Level 1 = the listener's own space, no confirmation (only from their own words): Your list, app reminders, Notion.
+// Level 1 = the listener's own space, no confirmation (only from their own words): Your list, app reminders.
 // Level 2 = asks first, only their accounts. Level 3 = asks first and reads back exactly, other people will see it.
 // Anything else (payments, purchases, mail, sharing, inviting people, other people's events) does not exist here.
 
@@ -14,6 +14,24 @@ export type ServerActionType =
   | 'task.move'
   | 'invite.respond'
   | 'notion.add'
+  | 'task.reopen'
+  | 'notion.complete'
+  | 'notion.reopen'
+  | 'notion.edit'
+  | 'notion.delete'
+  | 'microsoft.add'
+  | 'microsoft.complete'
+  | 'microsoft.reopen'
+  | 'microsoft.edit'
+  | 'microsoft.delete'
+  | 'todoist.add'
+  | 'todoist.complete'
+  | 'todoist.reopen'
+  | 'todoist.edit'
+  | 'todoist.delete'
+  | 'outlook.add'
+  | 'outlook.update'
+  | 'outlook.delete'
 export type LocalActionType = 'list.add' | 'reminder.add'
 export type ActionType = ServerActionType | LocalActionType
 
@@ -31,9 +49,27 @@ export const LEVEL: Record<ActionType, 1 | 2 | 3> = {
   'task.move': 2,
   'invite.respond': 3,
   'notion.add': 2,
+  'task.reopen': 2,
+  'notion.complete': 2,
+  'notion.reopen': 2,
+  'notion.edit': 2,
+  'notion.delete': 2,
+  'microsoft.add': 2,
+  'microsoft.complete': 2,
+  'microsoft.reopen': 2,
+  'microsoft.edit': 2,
+  'microsoft.delete': 2,
+  'todoist.add': 2,
+  'todoist.complete': 2,
+  'todoist.reopen': 2,
+  'todoist.edit': 2,
+  'todoist.delete': 2,
+  'outlook.add': 2,
+  'outlook.update': 2,
+  'outlook.delete': 2,
 }
 
-export const SERVER_TYPES: readonly ServerActionType[] = ['calendar.add', 'calendar.update', 'calendar.delete', 'task.add', 'task.complete', 'task.edit', 'task.delete', 'task.move', 'invite.respond', 'notion.add']
+export const SERVER_TYPES = (Object.keys(LEVEL) as ActionType[]).filter((t): t is ServerActionType => t !== 'list.add' && t !== 'reminder.add')
 
 export interface CalendarAddPayload {
   title: string
@@ -56,6 +92,7 @@ export interface TaskCompletePayload {
   title: string
 }
 export interface TaskEditPayload {
+  expectedTitle?: string
   listId: string
   taskId: string
   title?: string
@@ -72,9 +109,15 @@ export interface InviteRespondPayload {
 
 export type PayloadOf<T extends ServerActionType> = T extends 'calendar.add'
   ? CalendarAddPayload
+  : T extends `${'microsoft' | 'todoist'}.${string}`
+    ? { accountId: string; listId: string; title: string; taskId?: string; newTitle?: string; due?: string | null; expectedDue?: string }
+  : T extends `outlook.${string}`
+    ? { accountId: string; title: string; eventId?: string; start?: number; end?: number; timeZone?: string; newTitle?: string }
   : T extends 'task.add'
     ? TaskAddPayload
-    : T extends 'task.complete'
+    : T extends 'notion.complete' | 'notion.reopen' | 'notion.delete' | 'notion.edit'
+      ? { parentId: string; taskId: string; title: string } & (T extends 'notion.edit' ? { newTitle?: string; due?: string | null } : {})
+    : T extends 'task.complete' | 'task.reopen' | 'task.delete'
       ? TaskCompletePayload
       : T extends 'task.edit'
         ? TaskEditPayload
@@ -103,7 +146,7 @@ export interface ActionRecord {
   confirmedAt?: number
   confirmedVia?: ConfirmVia
   executedAt?: number
-  result?: { link?: string; eventId?: string; taskId?: string; listId?: string; pageTitle?: string }
+  result?: { recurring?: boolean; nextDue?: string; link?: string; eventId?: string; taskId?: string; listId?: string; pageTitle?: string; parentId?: string }
   error?: { code: string; message: string }
   undoable: boolean
   undoneAt?: number

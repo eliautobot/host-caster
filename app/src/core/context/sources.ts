@@ -1,5 +1,6 @@
 // Calendar, email, news and AI-app inbox sources. Each caches in kv and returns the last snapshot when offline.
 import { api, inbox as inboxApi, integrations, request } from '../api';
+import { connected } from '../api/connected';
 import { kvGet, kvSet } from '../db';
 import { isNative } from '../native';
 import type { CalendarEvent, Connections, EmailSummary, Headline, InboxItem } from '../types';
@@ -42,7 +43,7 @@ const ttl = (ms: number, opts?: SourceOptions) => (opts?.fresh ? 0 : ms);
 
 /** The kv cache keys behind each source (their fetch time and last error are shown in Settings). */
 export const sourceKeys = {
-  calendar: (conn: Connections['calendar']) => [...(conn?.google ? ['calendar:google'] : []), ...(conn?.icsUrls ?? []).map((u) => `calendar:ics:${u}`)],
+  calendar: (conn: Connections['calendar']) => [...(conn?.outlook ? [`calendar:outlook:${conn.outlook}`] : []), ...(conn?.google ? ['calendar:google'] : []), ...(conn?.icsUrls ?? []).map((u) => `calendar:ics:${u}`)],
   email: (conn: Connections['email']) => [...(conn?.gmail ? ['email:gmail'] : []), ...(conn?.imap ? ['email:imap'] : [])],
   news: (feeds: string[]) => feeds.slice(0, 6).map((u) => `news:${u}`),
 };
@@ -55,6 +56,18 @@ export async function getCalendar(conn: Connections['calendar'], now = Date.now(
       return (await integrations.calendar(HOURS)).events;
     });
     out.push(...(c.value ?? []));
+  }
+  if (conn?.outlook && api.available && api.signedIn) {
+    const accountId = conn.outlook;
+    const c = await cached(`calendar:outlook:${accountId}`, ttl(5 * 60_000, opts), async (): Promise<CalendarEvent[]> => {
+      const snap = await connected.calendar();
+      if (snap.accountId !== accountId) throw new Error('Outlook account changed');
+      if (snap.partial) throw new Error('Outlook returned an incomplete calendar');
+      return snap.events.map(({ id, title, start, end, allDay, location }) => ({
+        id: `outlook:${id}`, title, start, end, allDay, location, source: 'outlook', calendar: 'Outlook',
+      }));
+    }, now);
+    if (!c.stale) out.push(...(c.value ?? []));
   }
   for (const url of conn?.icsUrls ?? []) {
     const c = await cached(`calendar:ics:${url}`, ttl(30 * 60_000, opts), () => fetchText(url));

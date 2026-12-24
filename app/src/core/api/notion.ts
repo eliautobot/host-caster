@@ -26,6 +26,7 @@ export interface NotionWriteTarget {
 export interface NotionSettings {
   read: NotionRef[];
   write: NotionWriteTarget | null;
+  tasksOn?: boolean;
   writesOn: boolean;
   recapOn: boolean;
   recapDay?: string;
@@ -47,6 +48,13 @@ export interface NotionPickerItem {
   editedAt?: number;
   edited?: string;
   url?: string;
+}
+
+export interface NotionTaskSource {
+  parentId: string;
+  title: string;
+  complete: boolean;
+  tasks: { taskId: string; title: string; done: boolean; due?: string; canDate: boolean }[];
 }
 
 export interface NotionNote {
@@ -85,6 +93,7 @@ const PKCE_TTL = 10 * 60_000;
 const b64url = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
 interface NotionEvents {
+  settings: void;
   /** connected / disconnected / a result from the phone's browser (`link`: from hostcaster://notion, `code` for words) */
   change: { connected?: boolean; error?: string; link?: boolean; code?: string };
 }
@@ -152,6 +161,7 @@ export async function handleNotionLink(url: string): Promise<boolean> {
 
 export const notion = {
   on: events.on.bind(events),
+  settingsChanged: () => events.emit('settings', undefined),
 
   status: () => request<NotionStatus>('GET', '/api/notion/status'),
 
@@ -182,11 +192,11 @@ export const notion = {
 
   pages: (q = '') => request<{ items: NotionPickerItem[] }>('GET', `/api/notion/pages?${zoned(q ? { q } : {})}`),
 
-  saveSettings: (patch: { read?: { id: string; type: NotionItemType }[]; write?: { id: string; mode: 'new' | 'direct' } | null; writesOn?: boolean; recapOn?: boolean }) =>
+  saveSettings: (patch: { read?: { id: string; type: NotionItemType }[]; write?: { id: string; mode: 'new' | 'direct' } | null; writesOn?: boolean; tasksOn?: boolean; recapOn?: boolean }) =>
     request<{ settings: NotionSettings }>('PUT', '/api/notion/settings', patch, { timeoutMs: 45_000 }),
 
   context: () =>
-    request<{ notes: NotionNote[]; problems: { id: string; title: string; message: string }[]; fetchedAt: number }>('GET', `/api/notion/context?${zoned({})}`),
+    request<{ notes: NotionNote[]; taskSources?: NotionTaskSource[]; problems: { id: string; title: string; message: string }[]; fetchedAt: number }>('GET', `/api/notion/context?${zoned({})}`),
 
   write: (body: { kind: 'todo' | 'note'; text: string; source: 'call' | 'app'; ref?: string }) =>
     request<NotionWriteResult>('POST', '/api/notion/write', { ...body, tz: timeZone() }, { timeoutMs: 15_000 }),

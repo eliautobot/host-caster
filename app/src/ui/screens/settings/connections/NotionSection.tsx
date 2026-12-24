@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { BookOpenText, CheckSquare, LogIn, NotebookPen, PenLine, StickyNote, Undo2 } from 'lucide-react';
 import { notion, notionErrorText, type NotionActivity, type NotionStatus } from '@/core/api/notion';
+import { forgetServerStatus } from '@/core/agent/tools';
 import { NOTION_CONTEXT_KEY } from '@/core/context/notion';
 import { kvDelete } from '@/core/db';
 import { navigate, useRoute } from '@/state/router';
@@ -163,7 +164,11 @@ export function NotionSection() {
   const settings = s!.settings!;
   const save = async (patch: Parameters<typeof notion.saveSettings>[0]) => {
     const { settings: next } = await notion.saveSettings(patch);
+    forgetServerStatus();
+    notion.settingsChanged();
     if (patch.read) await kvDelete(NOTION_CONTEXT_KEY);
+    if (patch.tasksOn && !next.tasksOn) toast.error('Update your server', 'This server does not support changing Notion tasks yet.');
+    else if (patch.tasksOn || patch.read) void import('@/core/tracker/sync').then((m) => m.syncNotionTasks()).catch(() => undefined);
     status.reload();
     return next;
   };
@@ -224,6 +229,12 @@ export function NotionSection() {
         onChange={(on) => void runAction(() => save({ writesOn: on }))}
       />
       <Toggle
+        label="Manage existing tasks"
+        description="Let hosts complete, reopen, rename, reschedule or trash tasks on the pages and databases selected for reading. They ask first by default. Deleting always asks. Requires Update content in Notion."
+        checked={!!settings.tasksOn}
+        onChange={(on) => void runAction(() => save({ tasksOn: on }))}
+      />
+      <Toggle
         label="Daily recap"
         description="Once each evening, a short note about the day on air."
         checked={settings.recapOn}
@@ -263,7 +274,7 @@ export function NotionSection() {
         </Button>
       </Actions>
       <Hint>
-        Your hosts never change or delete what you wrote. Undo removes only the note they added. Connected {timeAgo(s!.connectedAt)}.
+        Adding notes and managing tasks are separate permissions. Review task changes in Your list, Done for you. Connected {timeAgo(s!.connectedAt)}.
       </Hint>
       <NotionPicker
         open={Boolean(picker)}

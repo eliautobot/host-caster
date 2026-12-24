@@ -212,6 +212,10 @@ export function holdCard(itemId: string, why: 'pointer' | 'focus', on: boolean):
 }
 
 /** quickAnswer.ts: the card shows its answer (no timer), or (failed / undone) comes back with a fresh timer. */
+export function retireCard(itemId: string): void {
+  commit({ ...state, cards: state.cards.filter((c) => c.itemId !== itemId) });
+}
+
 export function markAnswered(itemId: string, answer: QuickAnswer | undefined): void {
   const now = Date.now();
   patchCards((c) => {

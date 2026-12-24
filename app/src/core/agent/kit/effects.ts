@@ -23,7 +23,7 @@ export async function effectsTurn(effects: Effect[]): Promise<ActionTurn | undef
   const facts: string[] = [];
   for (const a of ran) {
     lines.push(a.status === 'done' ? doneLine(a, tz) : failedLine(a));
-    facts.push(a.status === 'done' ? `ACTION DONE: ${a.summary}` : `ACTION FAILED, nothing changed: ${a.summary}`);
+    facts.push(a.status === 'done' ? `ACTION DONE: ${a.summary}` : `ACTION NOT CONFIRMED: ${a.summary}`);
   }
   if (cancelled.length) {
     lines.push('Okay, I will leave that alone.');

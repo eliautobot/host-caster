@@ -9,6 +9,7 @@ export function normalSettings(raw = {}) {
   return {
     read: read.map((r) => ({ id: r.id, type: r.type === 'data_source' ? 'data_source' : 'page', title: String(r.title ?? '').slice(0, 200) })),
     write: raw.write && typeof raw.write.id === 'string' ? raw.write : null,
+    tasksOn: raw.tasksOn === true,
     writesOn: raw.writesOn !== false,
     recapOn: raw.recapOn === true,
     recapDay: typeof raw.recapDay === 'string' ? raw.recapDay : undefined,

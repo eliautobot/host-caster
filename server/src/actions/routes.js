@@ -5,6 +5,8 @@ import { requireUser } from '../auth/session.js';
 import { HttpError } from '../errors.js';
 import { hasGoogleScope } from '../integrations/google-auth.js';
 import { prepare as prepareGoogle, runAction as runGoogle, undoAction as undoGoogle } from './google.js';
+import { prepareConnected, runConnected, undoConnected } from './connected.js';
+import { readCalendar, readTasks } from '../integrations/connected/providers.js';
 import { prepareNotion, runNotion, undoNotion } from './notion.js';
 import { ORIGINS, TYPES, VIAS, describe, isTimeZone, levelOf, normalize, payloadHash } from './registry.js';
 import {
@@ -31,10 +33,11 @@ const STATUSES = ['proposed', 'confirmed', 'executing', 'done', 'failed', 'cance
 const notFound = () => new HttpError(404, 'not_found', 'No such action');
 
 // each action type's service does the work: Google (calendar, tasks, invitations) or Notion
+const isConnected = (type) => ['microsoft', 'todoist', 'outlook'].includes(TYPES[type]?.service);
 const isNotion = (type) => TYPES[type]?.service === 'notion';
-const prepare = (app, userId, type, payload, opts) => (isNotion(type) ? prepareNotion(app, userId, opts) : prepareGoogle(app, userId, type, payload, opts));
-const runAction = (app, userId, action) => (isNotion(action.type) ? runNotion(app, userId, action) : runGoogle(app, userId, action));
-const undoAction = (app, userId, type, undo) => (isNotion(type) ? undoNotion(app, userId, undo) : undoGoogle(app, userId, type, undo));
+const prepare = (app, userId, type, payload, opts) => isConnected(type) ? prepareConnected(app, userId, type, payload, opts) : (isNotion(type) ? prepareNotion(app, userId, type, payload, opts) : prepareGoogle(app, userId, type, payload, opts));
+const runAction = (app, userId, action) => isConnected(action.type) ? runConnected(app, userId, action) : (isNotion(action.type) ? runNotion(app, userId, action) : runGoogle(app, userId, action));
+const undoAction = (app, userId, type, undo) => isConnected(type) ? undoConnected(app, userId, type, undo) : (isNotion(type) ? undoNotion(app, userId, undo) : undoGoogle(app, userId, type, undo));
 
 function idOf(req) {
   const id = String(req.params.id ?? '').toLowerCase();
@@ -56,6 +59,10 @@ async function answer(reply, fn) {
 
 export async function actionRoutes(app) {
   const caps = app.config.actions;
+  for (const provider of ['microsoft', 'todoist']) {
+    app.get(`/api/connected/${provider}/tasks`, async (req) => readTasks(app, requireUser(req).id, provider));
+  }
+  app.get('/api/connected/microsoft/calendar', async (req) => readCalendar(app, requireUser(req).id));
 
   app.post('/api/actions/propose', async (req, reply) => {
     const user = requireUser(req);
@@ -133,6 +140,8 @@ export async function actionRoutes(app) {
         // "allowed without asking" (the listener's own Settings choice) is for level 2 only: never when others see it,
         // and only for what the listener asked in a call-in, call or chat: a proposal an AI app made needs a yes or a tap
         const current = getRow(app, user.id, id);
+        if (current?.type.startsWith('outlook.')) throw new HttpError(400, 'invalid_request', 'Outlook changes need explicit confirmation');
+        if (current && ['task.delete', 'notion.delete', 'microsoft.delete', 'todoist.delete', 'outlook.delete'].includes(current.type)) throw new HttpError(400, 'invalid_request', 'Deleting this item needs explicit confirmation');
         if (current && current.level !== 2) throw new HttpError(400, 'invalid_request', 'Others will see this one, so it needs a yes or a tap');
         if (current && current.origin === 'ai-app') throw new HttpError(400, 'invalid_request', 'An AI app asked for this one, so it needs a yes or a tap');
       }

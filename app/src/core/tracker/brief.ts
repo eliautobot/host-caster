@@ -44,6 +44,7 @@ function when(i: TrackedItem, now: number, tz?: string): string {
 
 function from(i: TrackedItem): string {
   if (i.source.type === 'you') return 'they told you'
+  if (i.connectedTask) return `in ${i.source.label}`
   if (i.source.type === 'gtask') return 'in their Google Tasks'
   return speakable(i.source.label, 60).replace(/^Email from/, 'an email from').replace(/^Invitation from/, 'an invitation from')
 }
@@ -197,6 +198,8 @@ export async function listSearch(query: string, status: 'open' | 'done' = 'open'
     .slice(0, 12)
   return {
     items: rows.map((i) => ({
+      id: i.id,
+      ...(i.connectedTask ? { service: i.source.label, task_id: i.connectedTask.taskId } : i.gtask ? { service: 'Google Tasks', task_id: i.gtask.taskId } : i.notionTask ? { service: 'Notion', task_id: i.notionTask.taskId } : {}),
       what: speakable(i.what, 140),
       kind: i.kind,
       ...(i.due ? { due: i.due } : {}),

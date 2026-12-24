@@ -2,6 +2,7 @@
 // chose for them, the listener says yes (or allowed it without asking), and the server appends it. Undo moves only
 // that block to Notion's trash. The same proposal, one-time confirmation, log and undo as the Google actions, so a
 // tool's policy (allowed / ask first / off) means the same for every outside service.
+import { prepareTask, runTask, undoTask } from './notion-tasks.js';
 import { HttpError } from '../errors.js';
 import { checkId, notionClient } from '../integrations/notion/api.js';
 import { forgetContext } from '../integrations/notion/read.js';
@@ -9,7 +10,8 @@ import { getLink, markUndone } from '../integrations/notion/store.js';
 import { writeForUser } from '../integrations/notion/routes.js';
 
 /** Checks Notion can take it now (connected, writes on, a page chosen) and returns the page for the read-back. */
-export async function prepareNotion(app, userId, { tz } = {}) {
+export async function prepareNotion(app, userId, type, payload, { tz } = {}) {
+  if (type !== 'notion.add') return prepareTask(app, userId, type, payload);
   if (!app.config.notion?.enabled) throw new HttpError(409, 'notion_not_configured', 'Notion is not set up on this server');
   const link = getLink(app, userId);
   if (!link) throw new HttpError(409, 'notion_not_connected', 'Connect Notion first');
@@ -20,6 +22,7 @@ export async function prepareNotion(app, userId, { tz } = {}) {
 
 /** Appends the confirmed to-do or note (once: the action id is the write's ref). Never throws. */
 export async function runNotion(app, userId, action) {
+  if (action.type !== 'notion.add') return runTask(app, userId, action);
   try {
     const r = await writeForUser(app, userId, {
       kind: action.payload.kind,
@@ -31,7 +34,7 @@ export async function runNotion(app, userId, action) {
     if (!r.ok) return { ok: false, code: r.code === 'rate_limited' ? 'upstream_rate_limited' : 'upstream_error', message: `Notion did not take it: ${r.message}`, attempts: 1 };
     return {
       ok: true,
-      result: { pageTitle: r.pageTitle ?? r.activity?.pageTitle, activityId: r.activity?.id },
+      result: { pageTitle: r.pageTitle ?? r.activity?.pageTitle, activityId: r.activity?.id, taskId: r.activity?.blockId, parentId: r.activity?.pageId },
       undo: { blockId: r.activity?.blockId, activityId: r.activity?.id },
       attempts: 1,
     };
@@ -44,6 +47,7 @@ export async function runNotion(app, userId, action) {
 
 /** Moves only the block this action added to Notion's trash. { ok } or { ok: false, code: 'undo_failed', message }. */
 export async function undoNotion(app, userId, undo) {
+  if (undo?.task) return undoTask(app, userId, undo);
   try {
     if (!undo?.blockId) return { ok: false, code: 'undo_failed', message: 'Notion did not say what it added, so there is nothing to undo.' };
     try {
