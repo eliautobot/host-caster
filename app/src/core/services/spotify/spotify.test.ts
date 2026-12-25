@@ -1,6 +1,7 @@
 // Spotify is built against the documented API and tested with recorded-shape fixtures (no live account).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { db, getSettings, initDb, kvGet, kvSet } from '../../db';
+import { db, getSettings, initDb, kvGet, kvSet, saveSettings } from '../../db';
+import { playbackErrorKind } from '../../player/errors';
 import type { Track } from '../../types';
 import { spotifyApi } from './api';
 import {
@@ -11,8 +12,10 @@ import {
   loadSpotifyTokens,
   parseSpotifyDeepLink,
   refreshSpotifyTokens,
+  rememberSpotifyName,
   setSpotifyClientId,
   setSpotifyFetch,
+  spotifyAccount,
   type SpotifyTokens,
 } from './auth';
 import { SpotifyAdapter, setSpotifyPrefs } from './adapter';
@@ -146,7 +149,9 @@ describe('sign-in', () => {
     expect(tokens.accessToken).toBe('BQD-access-1');
     expect(tokens.refreshToken).toBe('AQD-refresh-1');
     expect(tokens.expiresAt).toBeGreaterThan(Date.now() + 3500_000);
-    expect((await getSettings()).connections.spotify).toMatchObject({ connected: true, clientId: CLIENT_ID });
+    expect(await spotifyAccount()).toMatchObject({ connected: true });
+    // only the Client ID goes to the listener's other devices: they have no sign-in of their own yet
+    expect((await getSettings()).connections.spotify).toEqual({ clientId: CLIENT_ID });
     expect(await kvGet('spotify:pending')).toBeUndefined();
     // the code is single use: a replay finds no pending login
     await expect(completeSpotifyLogin({ code: 'the-code', state })).rejects.toThrow(/expired/);
@@ -194,7 +199,7 @@ describe('tokens', () => {
     fakeNet(() => Response.json({ error: 'invalid_grant', error_description: 'Refresh token revoked' }, { status: 400 }));
     await expect(getSpotifyAccessToken()).rejects.toThrow(/signed you out/);
     expect(await kvGet('spotify:tokens')).toBeUndefined();
-    expect((await getSettings()).connections.spotify?.connected).toBe(false);
+    expect(await spotifyAccount()).toEqual({ connected: false });
   });
 
   it('API retries once after a 401 with a refreshed token, and waits on 429', async () => {
@@ -223,7 +228,28 @@ describe('tokens', () => {
     await seedTokens();
     await disconnectSpotify();
     expect(await loadSpotifyTokens()).toBeUndefined();
-    expect((await getSettings()).connections.spotify).toEqual({ connected: false, clientId: CLIENT_ID });
+    expect(await spotifyAccount()).toEqual({ connected: false });
+    expect((await getSettings()).connections.spotify).toEqual({ clientId: CLIENT_ID });
+  });
+
+  it('a "connected" that came from another device (apps up to 0.1.28) is not a sign-in here, and playing says what to do', async () => {
+    const { connections } = await getSettings();
+    await saveSettings({ connections: { ...connections, spotify: { connected: true, clientId: CLIENT_ID, displayName: 'Test Listener' } } });
+    expect(await spotifyAccount()).toEqual({ connected: false });
+    await expect(getSpotifyAccessToken()).rejects.toThrow('Spotify is not connected on this device. Connect it in Settings, Music services.');
+    // the Client ID is still there, so connecting is one press
+    expect((await getSettings()).connections.spotify?.clientId).toBe(CLIENT_ID);
+  });
+
+  it('keeps the account name with this device\'s sign-in, through a token refresh, never in the synced settings', async () => {
+    await seedTokens({ expiresAt: 0 });
+    await rememberSpotifyName('Kim');
+    expect(await spotifyAccount()).toMatchObject({ connected: true, displayName: 'Kim' });
+    fakeNet(() => Response.json({ access_token: 'tok-2', expires_in: 3600, token_type: 'Bearer', refresh_token: 'ref-2' }));
+    expect(await getSpotifyAccessToken()).toBe('tok-2');
+    expect(await spotifyAccount()).toMatchObject({ connected: true, displayName: 'Kim' });
+    expect((await kvGet<SpotifyTokens>('spotify:tokens'))!.value).toMatchObject({ accessToken: 'tok-2', refreshToken: 'ref-2' });
+    expect((await getSettings()).connections.spotify).toBeUndefined();
   });
 });
 
@@ -526,6 +552,122 @@ describe('SpotifySdkAdapter + fallback', () => {
     expect(connectCalls).toContain('/me/player/play');
     expect(errors[0]?.message).toMatch(/Premium/);
     w.unload();
+  });
+
+  const sdkState = (position: number, paused = false): SdkState => ({
+    paused,
+    position,
+    duration: 284_000,
+    track_window: { current_track: { uri: fx.trackA.uri, id: fx.trackA.id, name: 'Awake' }, previous_tracks: [], next_tracks: [] },
+  });
+  function browserPlayer(opts: { onPlay?: () => void; startGraceMs?: number } = {}) {
+    const sdk = fakeSdk('ready');
+    const plays: unknown[] = [];
+    const api = async <T,>(path: string, req: { body?: unknown } = {}) => {
+      if (path === '/me/player/play') {
+        plays.push(req.body);
+        opts.onPlay?.();
+      }
+      return undefined as T;
+    };
+    const a = new SpotifySdkAdapter({ api, loadSdk: async () => sdk.Ctor, startGraceMs: opts.startGraceMs });
+    const errors: Error[] = [];
+    const events: string[] = [];
+    a.on('error', (e) => errors.push(e));
+    a.on('play', () => events.push('play'));
+    a.on('pause', () => events.push('pause'));
+    return { sdk, a, plays, errors, events };
+  }
+
+  it('the browser blocks the sound after the start: says so and asks for a press, which plays the same song', async () => {
+    const { sdk, a, plays, errors, events } = browserPlayer();
+    const resume = vi.spyOn(sdk.player, 'resume');
+    const activate = vi.spyOn(sdk.player, 'activateElement');
+    await a.load(track());
+    await a.play();
+    sdk.emit('autoplay_failed', null);
+    expect(errors.map((e) => e.message)).toEqual(['Your browser blocked the sound. Press play to hear it.']);
+    expect(playbackErrorKind(errors[0])).toBe('needs-gesture'); // the radio waits on this song, it does not skip through the queue
+    // Spotify's own state while nothing is heard does not turn it back into "playing"
+    a.onState(sdkState(0));
+    expect(events).toEqual(['play']);
+    await a.play();
+    expect(activate).toHaveBeenCalledTimes(2);
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(plays).toHaveLength(1);
+    a.unload();
+    sdk.emit('autoplay_failed', null); // nothing is playing any more: nothing to say
+    expect(errors).toHaveLength(1);
+  });
+
+  it('blocked while it is starting: play() rejects, and auto mode does not move the music to another device', async () => {
+    await setSpotifyPrefs({ mode: 'auto' });
+    const p = browserPlayer({ onPlay: () => p.sdk.emit('autoplay_failed', null) });
+    const connectApi = vi.fn(async <T,>() => undefined as T);
+    const w = new SpotifyAdapter({ sdk: p.a, connect: new SpotifyConnectAdapter({ api: connectApi as never }), supported: () => true });
+    await w.load(track());
+    await expect(w.play()).rejects.toMatchObject({ kind: 'needs-gesture' });
+    expect(w.backend).toBe('browser');
+    expect(connectApi).not.toHaveBeenCalled();
+    w.unload();
+  });
+
+  it('Spotify takes the song but nothing plays: speaks up after the grace time, and the next press sends it again', async () => {
+    vi.useFakeTimers();
+    try {
+      const { a, plays, errors, events } = browserPlayer({ startGraceMs: 8000 });
+      await a.load(track());
+      const started = a.play();
+      await vi.advanceTimersByTimeAsync(10);
+      await started;
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(errors).toEqual([]);
+      expect(events).toEqual(['play']); // no silent pause on the way
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(errors.map((e) => e.message)).toEqual(['Spotify did not start in this browser. Press play to try again.']);
+      expect(playbackErrorKind(errors[0])).toBe('needs-gesture');
+      await a.play();
+      expect(plays).toHaveLength(2);
+      a.unload();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a song that plays never gets that message: slow start, a slowed background tab, a pause made in the Spotify app', async () => {
+    vi.useFakeTimers();
+    try {
+      const { sdk, a, errors, events } = browserPlayer({ startGraceMs: 8000 });
+      let now: SdkState | null = null;
+      sdk.player.getCurrentState = async () => now;
+      await a.load(track());
+      const started = a.play();
+      await vi.advanceTimersByTimeAsync(10);
+      await started;
+      await vi.advanceTimersByTimeAsync(6000); // slow network
+      now = sdkState(900);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(errors).toEqual([]);
+      now = sdkState(61_000, true);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(events).toEqual(['play', 'pause']);
+      expect(errors).toEqual([]);
+      a.unload();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a volume change while the player connects reaches it once it is ready', async () => {
+    const { sdk, a } = browserPlayer();
+    sdk.player.setVolume = async () => Promise.reject(new Error('not ready'));
+    await a.load(track());
+    const started = a.play();
+    a.volume(0.4);
+    sdk.player.setVolume = async (v) => void sdk.player.volumes.push(v);
+    await started;
+    expect(sdk.player.volumes.at(-1)).toBeCloseTo(0.4);
+    a.unload();
   });
 });
 

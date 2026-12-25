@@ -8,6 +8,8 @@ import { getSpotifyAccessToken } from './auth';
 import { judgeState } from './connect';
 
 const SDK_URL = 'https://sdk.scdn.co/spotify-player.js';
+/** a song Spotify accepted must be heard moving within this time; after it the listener is told */
+const START_GRACE_MS = 8000;
 
 // -- minimal SDK typings ---------------------------------------------------------------------------------------------
 export interface SdkTrack {
@@ -49,7 +51,8 @@ export class SpotifySdkError extends Error {
   override name = 'SpotifySdkError';
   constructor(
     message: string,
-    readonly kind: 'premium' | 'unsupported' | 'auth' | 'playback',
+    /** needs-gesture = stay on this song and ask for a press on play (core/player/errors.ts) */
+    readonly kind: 'premium' | 'unsupported' | 'auth' | 'playback' | 'needs-gesture',
   ) {
     super(message);
   }
@@ -62,9 +65,11 @@ export interface SdkOptions {
   /** returns the Spotify.Player constructor (tests pass a fake) */
   loadSdk?: () => Promise<SdkPlayerCtor>;
   playerName?: string;
+  startGraceMs?: number;
 }
 
 async function loadRealSdk(): Promise<SdkPlayerCtor> {
+  await getSpotifyAccessToken(); // not signed in on this device: say that, not the player's "Authentication failed"
   const w = window as unknown as { Spotify?: { Player: SdkPlayerCtor } };
   if (!w.Spotify) await loadScriptOnce(SDK_URL, 20000, 'onSpotifyWebPlaybackSDKReady');
   if (!w.Spotify) throw new SpotifySdkError('Spotify player did not load.', 'unsupported');
@@ -81,6 +86,13 @@ export class SpotifySdkAdapter implements PlayerAdapter {
   private track?: Track;
   private started = false;
   private startedAt = 0;
+  /** play() is under way: a blocked start rejects it instead of emitting */
+  private starting = false;
+  private blocked?: SpotifySdkError;
+  /** since the last play(): when it was asked for, from where, and whether the song was seen moving */
+  private askedAt = 0;
+  private askedFrom = 0;
+  private heard = false;
   private playing = false;
   private lastPos = 0;
   private duration = 0;
@@ -126,8 +138,11 @@ export class SpotifySdkAdapter implements PlayerAdapter {
         };
         player.addListener('ready', ((p: { device_id: string }) => {
           clearTimeout(timer);
+          // a volume change while it was connecting (a host talking over the intro) did not reach it
+          void player.setVolume(Math.max(0.0001, this.vol)).catch(() => undefined);
           resolve(p.device_id);
         }) as (x: never) => void);
+        player.addListener('autoplay_failed', (() => this.onBlocked()) as (x: never) => void);
         player.addListener('not_ready', (() => {
           this.deviceId = undefined;
         }) as (x: never) => void);
@@ -167,6 +182,8 @@ export class SpotifySdkAdapter implements PlayerAdapter {
     this.ended = false;
     this.lastPos = 0;
     this.pendingSeek = 0;
+    this.heard = false;
+    this.blocked = undefined;
     this.duration = track.durationMs;
     this.em.emit('time', { positionMs: 0, durationMs: this.duration });
   }
@@ -175,6 +192,10 @@ export class SpotifySdkAdapter implements PlayerAdapter {
     if (!this.track) return;
     const deviceId = this.deviceId ?? (await this.ensure());
     await this.player?.activateElement?.().catch(() => undefined);
+    this.starting = true;
+    this.blocked = undefined;
+    this.heard = false;
+    this.askedFrom = this.started ? this.lastPos : this.pendingSeek;
     try {
       if (!this.started) {
         await this.api('/me/player/play', {
@@ -188,6 +209,7 @@ export class SpotifySdkAdapter implements PlayerAdapter {
       } else {
         await this.player?.resume();
       }
+      if (this.blocked) throw this.blocked;
     } catch (err) {
       if (err instanceof SpotifyApiError && err.reason === 'PREMIUM_REQUIRED') {
         this.fatal = new SpotifySdkError(err.message, 'premium');
@@ -195,7 +217,10 @@ export class SpotifySdkAdapter implements PlayerAdapter {
       const e = err instanceof Error ? err : new Error(String(err));
       this.em.emit('error', e);
       throw e;
+    } finally {
+      this.starting = false;
     }
+    this.askedAt = Date.now();
     this.playing = true;
     this.em.emit('play', undefined);
     this.startTicker();
@@ -215,6 +240,7 @@ export class SpotifySdkAdapter implements PlayerAdapter {
       return;
     }
     this.lastPos = pos;
+    this.askedFrom = pos;
     void this.player?.seek(pos).catch(() => undefined);
     this.em.emit('time', { positionMs: pos, durationMs: this.duration });
   }
@@ -247,8 +273,34 @@ export class SpotifySdkAdapter implements PlayerAdapter {
   private startTicker() {
     this.stopTicker();
     this.ticker = setInterval(() => {
-      void this.player?.getCurrentState().then((s) => this.onState(s), () => undefined);
+      // the state first, then the check: a slowed background tab ticks rarely
+      void this.player
+        ?.getCurrentState()
+        .then((s) => this.onState(s), () => undefined)
+        .then(() => this.checkStart());
     }, 500);
+  }
+
+  /** The browser's autoplay rules refused the sound: nothing plays until the listener presses play. */
+  private onBlocked() {
+    if (!this.track || !(this.starting || this.playing)) return;
+    const err = new SpotifySdkError('Your browser blocked the sound. Press play to hear it.', 'needs-gesture');
+    if (this.starting) this.blocked = err;
+    else this.stop(err);
+  }
+
+  /** Spotify took the song, but it never moved: say so instead of staying silent. The next play() sends it again. */
+  private checkStart() {
+    if (!this.playing || this.heard || Date.now() - this.askedAt < (this.opts.startGraceMs ?? START_GRACE_MS)) return;
+    this.pendingSeek = this.lastPos;
+    this.started = false;
+    this.stop(new SpotifySdkError('Spotify did not start in this browser. Press play to try again.', 'needs-gesture'));
+  }
+
+  private stop(err: SpotifySdkError) {
+    this.playing = false;
+    this.stopTicker();
+    this.em.emit('error', err);
   }
 
   private stopTicker() {
@@ -270,6 +322,7 @@ export class SpotifySdkAdapter implements PlayerAdapter {
           { uri: track.ref, durationMs: this.duration, lastProgressMs: this.lastPos, startedAt: this.startedAt },
         );
     if (s && isOurs(cur)) {
+      if (!s.paused && s.position > this.askedFrom) this.heard = true;
       this.lastPos = s.position;
       if (s.duration) this.duration = s.duration;
     }
@@ -282,11 +335,12 @@ export class SpotifySdkAdapter implements PlayerAdapter {
       this.em.emit('ended', undefined);
       return;
     }
-    if (verdict === 'paused' && this.playing && Date.now() - this.startedAt > 2000) {
+    // until it was heard it is still starting: checkStart() speaks up, a silent pause would explain nothing
+    if (verdict === 'paused' && this.playing && this.heard && Date.now() - this.startedAt > 2000) {
       this.playing = false;
       this.stopTicker();
       this.em.emit('pause', undefined);
-    } else if (verdict === 'playing' && !this.playing) {
+    } else if (verdict === 'playing' && !this.playing && this.heard) {
       this.playing = true;
       this.startTicker();
       this.em.emit('play', undefined);

@@ -3,6 +3,7 @@ import { Database, Download, HardDrive, ShieldAlert, Upload } from 'lucide-react
 import { auth, exportBackup, importBackup, wipeLocalData, type BackupFile } from '@/core/api';
 import { db } from '@/core/db';
 import { devices } from '@/core/devices';
+import { saveFile } from '@/core/native';
 import { useSession } from '@/state/session';
 import { runAction } from '../../actions';
 import { Button, Toggle, toast } from '../../components';
@@ -38,17 +39,6 @@ async function readUsage(): Promise<Usage> {
   return { hosts, stations, tracks, songBytes, otherBytes, used: est?.usage, quota: est?.quota };
 }
 
-function download(file: Blob, name: string) {
-  const url = URL.createObjectURL(file);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}
-
 /** Data & storage (owner: server agent): usage, export/import backups, delete local data, delete account. */
 export default function Data() {
   const session = useSession((s) => s.session);
@@ -65,8 +55,7 @@ export default function Data() {
     setExporting(true);
     await runAction(async () => {
       const { file, name, counts } = await exportBackup({ songs, keys, appVersion: __APP_VERSION__ });
-      download(file, name);
-      toast.success('Backup saved', `${counts.hosts ?? 0} hosts, ${counts.stations ?? 0} stations, ${counts.tracks ?? 0} songs listed · ${formatBytes(file.size)}`);
+      if ((await saveFile(file, name)) === 'saved') toast.success('Backup saved', `${counts.hosts ?? 0} hosts, ${counts.stations ?? 0} stations, ${counts.tracks ?? 0} songs listed · ${formatBytes(file.size)}`);
     });
     setExporting(false);
   };

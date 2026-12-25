@@ -16,6 +16,7 @@ export {
   type SpeechToTextOptions,
 } from './speech';
 export { pickAudioFiles, AUDIO_ACCEPT, type PickOptions } from './files';
+export { saveFile } from './saveFile';
 export { nativeFetch, nativeFetchBinary } from './http';
 export {
   deviceStatus,

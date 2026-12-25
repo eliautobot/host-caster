@@ -5,6 +5,8 @@ import { useEffect, useState } from 'react';
 import { create } from 'zustand';
 import { Check, Copy, Download } from 'lucide-react';
 import { api } from '@/core/api';
+import { saveFile } from '@/core/native';
+import { runAction } from '../actions';
 import { Button, Sheet, toast } from '../components';
 import { Checkbox } from './parts';
 import { RECOVERY_KEY_FILE_NAME, recoveryKeyFile, recoveryKeyGroups } from './view';
@@ -46,17 +48,6 @@ async function copyText(text: string): Promise<void> {
     document.execCommand('copy');
     ta.remove();
   }
-}
-
-function downloadText(text: string, name: string) {
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 export function RecoveryKeySheet() {
@@ -124,10 +115,13 @@ export function RecoveryKeySheet() {
         </Button>
         <Button
           icon={Download}
-          onClick={() => {
-            downloadText(recoveryKeyFile(text, { account: api.session?.user.email, at: shown.at ?? Date.now() }), RECOVERY_KEY_FILE_NAME);
-            toast({ title: `Saved ${RECOVERY_KEY_FILE_NAME}`, description: 'Move it somewhere safe, like a password manager.' });
-          }}
+          onClick={() =>
+            void runAction(async () => {
+              const file = recoveryKeyFile(text, { account: api.session?.user.email, at: shown.at ?? Date.now() });
+              if ((await saveFile(new Blob([file], { type: 'text/plain;charset=utf-8' }), RECOVERY_KEY_FILE_NAME)) !== 'saved') return;
+              toast({ title: `Saved ${RECOVERY_KEY_FILE_NAME}`, description: 'Move it somewhere safe, like a password manager.' });
+            })
+          }
         >
           Download as .txt
         </Button>

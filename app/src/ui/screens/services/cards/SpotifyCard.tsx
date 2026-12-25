@@ -4,7 +4,6 @@ import { api } from '@/core/api';
 import { isNative } from '@/core/native';
 import {
   beginSpotifyLogin,
-  loadSpotifyTokens,
   missingSpotifyScopes,
   disconnectSpotify,
   getSpotifyPrefs,
@@ -23,6 +22,7 @@ import { useSettings } from '@/state/settings';
 import { Button, IconButton, Select, TextField, toast } from '../../../components';
 import { runAction } from '../../../actions';
 import { BusyButton, errorText, useAsync } from '../parts';
+import { useSpotifyAccount } from '../useSpotifyAccount';
 import { CardText, Caps, Note, ServiceCard } from './CardFrame';
 
 const DASHBOARD = 'https://developer.spotify.com/dashboard';
@@ -110,21 +110,18 @@ export function SpotifyCard() {
   const [clientId, setClientId] = useState(sp?.clientId ?? '');
   const [idError, setIdError] = useState<string>();
   useEffect(() => setClientId(sp?.clientId ?? ''), [sp?.clientId]);
-  const connected = Boolean(sp?.connected);
+  const account = useSpotifyAccount(); // this device's own sign-in; `sp` is shared by all devices (the Client ID)
+  const connected = Boolean(account?.connected);
   const redirect = spotifyRedirectUri();
   const redirectProblem = spotifyRedirectProblem();
   const haveId = Boolean(sp?.clientId || serverId);
 
   useEffect(() => {
-    if (connected && !sp?.displayName) void spotifyProfile().catch(() => undefined);
-  }, [connected, sp?.displayName]);
+    if (connected && !account?.displayName) void spotifyProfile().catch(() => undefined);
+  }, [connected, account?.displayName]);
 
   // connected before Host-Caster asked for a permission it needs now (user-read-email for the browser player)
-  const [missing, setMissing] = useState<string[]>([]);
-  useEffect(() => {
-    if (!connected) return setMissing([]);
-    void loadSpotifyTokens().then((t) => setMissing(missingSpotifyScopes(t?.scope)), () => setMissing([]));
-  }, [connected]);
+  const missing = missingSpotifyScopes(account?.scope);
 
   const saveId = async () => {
     setIdError(undefined);
@@ -142,8 +139,14 @@ export function SpotifyCard() {
       kind="spotify"
       id="svc-spotify"
       title="Spotify"
-      status={connected ? 'connected' : haveId ? 'off' : 'attention'}
-      statusLine={connected ? `Connected${sp?.displayName ? ` as ${sp.displayName}` : ''}` : 'Uses your own free Spotify developer app'}
+      status={!account ? undefined : connected ? 'connected' : haveId ? 'off' : 'attention'}
+      statusLine={
+        connected
+          ? `Connected${account?.displayName ? ` as ${account.displayName}` : ''}`
+          : account && sp?.clientId
+            ? 'Not connected on this device'
+            : 'Uses your own free Spotify developer app'
+      }
     >
       <CardText>
         Import your playlists and Liked Songs. In a desktop browser Host-Caster plays Spotify itself; on phones it remote-controls
@@ -155,7 +158,7 @@ export function SpotifyCard() {
         also need a Premium owner and allow up to 5 listeners you add by email.
       </Note>
 
-      {connected ? (
+      {!account ? null : connected ? (
         <>
           {missing.length > 0 && (
             <Note>
@@ -180,6 +183,12 @@ export function SpotifyCard() {
         </>
       ) : (
         <div className="aw-svc-form">
+          {sp?.clientId && (
+            <Note>
+              <b>Each device signs in to Spotify by itself.</b> Your Client ID is already here from your account: press Connect Spotify to
+              play on this device too.{isNative && !serverId ? ' Your Spotify app needs the Redirect URI below first.' : ''}
+            </Note>
+          )}
           {!serverId && (
             <>
               <ol className="aw-svc-steps">

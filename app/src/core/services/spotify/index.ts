@@ -20,9 +20,11 @@ export {
   refreshSpotifyTokens,
   setSpotifyClientId,
   setSpotifyFetch,
+  spotifyAccount,
   spotifyClientId,
   spotifyRedirectProblem,
   spotifyRedirectUri,
+  type SpotifyAccount,
   type SpotifyTokens,
 } from './auth';
 export { SpotifyApiError, spotifyApi } from './api';

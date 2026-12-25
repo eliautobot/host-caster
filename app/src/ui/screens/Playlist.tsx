@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { Check, Download, Ellipsis, ListEnd, ListMusic, Lock, MonitorSmartphone, Pencil, Trash2 } from 'lucide-react';
 import { isLockedPlaylist, LOCKED_NOTE } from '@/core/api/syncLock';
 import { formatTotal, playlistFileName, playlistToM3U, plural, removeFromPlaylist, removePlaylist, reorderPlaylist } from '@/core/library';
+import { saveFile } from '@/core/native';
 import type { Track } from '@/core/types';
 import { useLibrary } from '@/state/library';
 import { navigate } from '@/state/router';
@@ -54,17 +55,12 @@ export default function Playlist({ params }: ScreenProps) {
     );
   }
 
-  const exportFile = () => {
-    const text = playlistToM3U(playlist, tracks);
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([text], { type: 'audio/x-mpegurl' }));
-    a.download = playlistFileName(playlist.name);
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-    toast({ title: `Saved ${a.download}` });
-  };
+  const exportFile = () =>
+    void runAction(async () => {
+      const name = playlistFileName(playlist.name);
+      const file = new Blob([playlistToM3U(playlist, tracks)], { type: 'audio/x-mpegurl' });
+      if ((await saveFile(file, name)) === 'saved') toast({ title: `Saved ${name}` });
+    });
 
   const total = tracks.reduce((s, t) => s + (t.durationMs || 0), 0);
   const realIndex = (i: number) => indexMap[i] ?? i;

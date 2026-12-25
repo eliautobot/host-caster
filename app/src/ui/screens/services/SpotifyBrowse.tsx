@@ -19,11 +19,11 @@ import {
 import { formatDuration } from '@/core/util/time';
 import { usePlayer } from '@/state/player';
 import { navigate } from '@/state/router';
-import { useSettings } from '@/state/settings';
 import { Button, TextField, toast } from '../../components';
 import { runAction } from '../../actions';
 import { BusyButton, MediaRow, ProblemState, RemoteArt, RowList, RowSkeletons, errorText, formatCount, importAndPlay, useAsync } from './parts';
 import { RowMenu } from './RowMenu';
+import { useSpotifyAccount } from './useSpotifyAccount';
 
 const BASE = '/services/spotify';
 const LIKED = 'liked';
@@ -110,7 +110,8 @@ function PlaylistDetail({ id, lists }: { id: string; lists?: SpotifyPlaylistSumm
 }
 
 export function SpotifyBrowse({ query }: { query: Record<string, string> }) {
-  const connected = useSettings((s) => s.settings.connections.spotify?.connected);
+  const account = useSpotifyAccount();
+  const connected = account?.connected;
   const [q, setQ] = useState('');
   const [debounced, setDebounced] = useState('');
   useEffect(() => {
@@ -120,13 +121,14 @@ export function SpotifyBrowse({ query }: { query: Record<string, string> }) {
   const lists = useAsync(async () => (connected ? listSpotifyPlaylists() : undefined), [connected]);
   const results = useAsync(async () => (debounced ? searchSpotify(debounced) : undefined), [debounced]);
 
+  if (!account) return <RowSkeletons />;
   if (!connected) {
     return (
       <ProblemState
         icon={AudioWaveform}
-        title="Spotify is not connected"
-        description="Connect your Spotify account in Settings > Music services."
-        action={<Button variant="primary" onClick={() => navigate('/settings/music-services')}>Connect Spotify</Button>}
+        title="Spotify is not connected on this device"
+        description="Each device signs in to Spotify by itself. Connect it in Settings > Music services."
+        action={<Button variant="primary" onClick={() => navigate('/settings/music-services?show=svc-spotify')}>Connect Spotify</Button>}
       />
     );
   }

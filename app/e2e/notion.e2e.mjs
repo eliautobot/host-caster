@@ -2,9 +2,9 @@
 //   node e2e/notion.e2e.mjs [distDir] [mediaDir]
 // env: PORT (8682), SHOTS (screenshot dir), OUT (result JSON). mediaDir: e2e/fixtures/make-media.sh radio <dir>.
 // Flow: sign up, Connect Notion (consent round trip), pick a page to read and where to write (a Host-Caster page is
-// made inside it), the hosts' packet has the open to-dos, a call-in "add oat milk to my list" and an AI-app note
-// (MCP send_note_to_hosts) each add one block and are confirmed on air, the activity log shows both, Undo trashes
-// only that block, phone + desktop screenshots, Disconnect revokes and forgets.
+// made inside it), the hosts' packet has the open to-dos, a call-in "add oat milk to my list" adds one block and is
+// confirmed on air, an AI-app note (MCP send_note_to_hosts) is only proposed and added after the listener's yes, the
+// activity log shows both, Undo trashes only that block, phone + desktop screenshots, Disconnect revokes and forgets.
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -142,11 +142,23 @@ try {
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'send_note_to_hosts', arguments: { text: 'Please add call the plumber to my to-do list' } } }),
   });
   check('AI app note sent over MCP', mcp.ok, String(mcp.status));
-  let appAnswer;
-  for (const t1 = Date.now(); Date.now() - t1 < 150_000 && !appAnswer; await wait(500)) appAnswer = (await scripts()).find((s) => /assistant/i.test(s) && /notion/i.test(s));
-  check('AI app: hosts confirm on air in the next break', Boolean(appAnswer), appAnswer?.slice(0, 160));
-  const plumber = ours && fake.pages.get(ours.id).blocks.find((b) => b.type === 'to_do' && /plumber/.test(b.to_do.rich_text[0].text?.content ?? ''));
-  check('AI app: the to-do is in Notion', Boolean(plumber), plumber?.to_do.rich_text.map((r) => r.text.content).join(''));
+  // an AI app never writes by itself: the hosts read the ask back, and only the listener's own yes adds it
+  const plumberTodo = () => ours && fake.pages.get(ours.id).blocks.find((b) => b.type === 'to_do' && /plumber/.test(b.to_do.rich_text[0].text?.content ?? ''));
+  const waiting = () => page.evaluate(() => window.__hostcaster.actions.pendingAction(Date.now()).then((a) => (a ? { type: a.type, text: a.payload?.text, status: a.status } : null), () => null));
+  let asked;
+  for (const t1 = Date.now(); Date.now() - t1 < 150_000 && !asked; await wait(500)) {
+    const a = await waiting();
+    if (a?.type === 'notion.add' && /plumber/.test(a.text ?? '')) asked = a;
+  }
+  check('AI app: the hosts ask the listener first', Boolean(asked), JSON.stringify(asked));
+  let readBack;
+  for (const t1 = Date.now(); Date.now() - t1 < 60_000 && !readBack; await wait(300)) readBack = (await scripts()).find((s) => /plumber/i.test(s) && /should I go ahead|yes or no/i.test(s));
+  check('AI app: the ask is read back on air', Boolean(readBack), readBack?.slice(0, 200) ?? (await scripts()).slice(-3).join(' || ').slice(0, 900));
+  check('AI app: nothing is in Notion before the yes', !plumberTodo());
+  void page.evaluate(() => window.__hostcaster.radio.talkNow('Yes, go ahead.').catch(() => undefined));
+  for (const t1 = Date.now(); Date.now() - t1 < 60_000 && !plumberTodo(); ) await wait(300);
+  const plumber = plumberTodo();
+  check("AI app: the listener's yes adds the to-do", Boolean(plumber), plumber?.to_do.rich_text.map((r) => r.text.content).join(''));
   const all = (await scripts()).join(' \n ');
   check("a break talked from the listener's Notion page", /Host-Caster QA|dry cleaning|dentist/i.test(all), all.match(/[^.]*(?:dry cleaning|dentist)[^.]*/i)?.[0]);
   await page.evaluate(() => window.__hostcaster.radio.stop());

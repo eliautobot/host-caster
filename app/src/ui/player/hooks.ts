@@ -2,6 +2,8 @@
 import { useEffect } from 'react';
 import { toggleLike } from '@/core/library';
 import { player } from '@/core/player';
+import { playbackErrorKind } from '@/core/player/errors';
+import { SpotifyAuthError } from '@/core/services/spotify/auth';
 import { setYouTubeMiniOpen } from '@/core/services/youtube/host';
 import { setVideoHidden } from '@/core/services/youtube/videoWindow';
 import { navigate, useRoute } from '@/state/router';
@@ -63,7 +65,12 @@ export function usePlayerErrors(): void {
       if (err.message === last && now - at < 3000) return;
       last = err.message;
       at = now;
-      toast.error('Could not play that song', err.message);
+      if (playbackErrorKind(err) === 'needs-gesture') {
+        // the player waits on this song; the button is the press the browser asks for
+        toast({ title: 'Press play to start the music', description: err.message, tone: 'error', duration: 12_000, action: { label: 'Play', onClick: () => void player.play() } });
+      } else if (err instanceof SpotifyAuthError) {
+        toast({ title: 'Could not play that song', description: err.message, tone: 'error', duration: 10_000, action: { label: 'Connect', onClick: () => navigate('/settings/music-services?show=svc-spotify') } });
+      } else toast.error('Could not play that song', err.message);
     });
     // a song that cannot play here was left out; the music already moved on, so a short note is enough
     const offSkip = player.on('skipped', ({ track, reason }) => toast({ title: `Skipped ${track.title}`, description: reason, duration: 4000 }));

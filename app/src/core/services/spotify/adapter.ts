@@ -87,9 +87,11 @@ export class SpotifyAdapter implements PlayerAdapter {
     try {
       await this.current.play();
     } catch (err) {
-      // auto mode: no Premium / no EME in this browser -> drive the user's Spotify app instead
+      // auto mode: no Premium / no EME in this browser -> drive the user's Spotify app instead. Not when the browser
+      // only wants a press on play: this browser can play it
       const { mode } = await getSpotifyPrefs();
-      if (this.current === this.sdk && mode === 'auto' && err instanceof SpotifySdkError && err.kind !== 'playback') {
+      const cannot = err instanceof SpotifySdkError && err.kind !== 'playback' && err.kind !== 'needs-gesture';
+      if (this.current === this.sdk && mode === 'auto' && cannot) {
         this.attach(this.connect);
         await this.connect.load(this.track);
         await this.connect.play();

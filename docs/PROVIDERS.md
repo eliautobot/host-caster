@@ -374,7 +374,9 @@ developer app. It takes about five minutes.
 5. **User management**: add the name and Spotify email of everyone who will listen (yourself too). New apps
    allow up to 5 people.
 6. Open the app's **Settings** and copy the **Client ID** (there is no secret: Host-Caster uses PKCE).
-7. In Host-Caster: **Settings, Music services, Spotify**, paste the Client ID, press **Connect**, and allow access.
+7. In Host-Caster: **Settings, Music services, Spotify**, paste the Client ID, press **Connect Spotify**, and allow access.
+8. Do the same on each device you listen on. The Client ID is already there from your account, but each device signs in
+   to Spotify by itself.
 
 Then import your playlists and Liked Songs, or search. In a desktop browser Host-Caster plays Spotify itself. On phones
 it remote-controls your Spotify app (Spotify Connect) and the hosts talk between songs. You can pick the device in

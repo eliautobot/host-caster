@@ -2,7 +2,7 @@
 // (Settings > Music services), or the server offers one in /api/config `spotifyClientId`.
 // kv 'spotify:tokens' = tokens (device only); kv 'spotify:pending' = the in-flight login (verifier + state).
 import { api } from '../../api';
-import { getSettings, kvDelete, kvGet, kvSet, saveSettings } from '../../db';
+import { db, getSettings, kvDelete, kvGet, kvSet, saveSettings } from '../../db';
 import { isNative, onDeepLink, openAuthUrl } from '../../native';
 import {
   SPOTIFY_SCOPES,
@@ -24,6 +24,15 @@ export interface SpotifyTokens {
   expiresAt: number;
   scope: string;
   clientId: string;
+  /** the Spotify account's name, for the Music services card on this device */
+  displayName?: string;
+}
+
+/** This device's Spotify sign-in, without the tokens. */
+export interface SpotifyAccount {
+  connected: boolean;
+  displayName?: string;
+  scope?: string;
 }
 
 interface PendingLogin {
@@ -47,6 +56,7 @@ const PENDING_KEY = 'spotify:pending';
 const PENDING_TTL = 15 * 60_000;
 /** refresh this long before expiry */
 const SKEW_MS = 60_000;
+const NOT_CONNECTED = 'Spotify is not connected on this device. Connect it in Settings, Music services.';
 
 export class SpotifyAuthError extends Error {
   override name = 'SpotifyAuthError';
@@ -101,8 +111,7 @@ export async function setSpotifyClientId(clientId: string): Promise<void> {
   const id = clientId.trim();
   if (id && !/^[0-9a-f]{32}$/i.test(id)) throw new Error('A Spotify Client ID is 32 letters and numbers (0-9, a-f).');
   const settings = await getSettings();
-  const prev = settings.connections.spotify ?? { connected: false };
-  await saveSettings({ connections: { ...settings.connections, spotify: { ...prev, clientId: id || undefined } } });
+  await saveSettings({ connections: { ...settings.connections, spotify: { ...settings.connections.spotify, clientId: id || undefined } } });
 }
 
 /** Starts the login: saves verifier + state, then opens Spotify (same tab on web, system browser on native). */
@@ -184,7 +193,7 @@ export async function completeSpotifyLogin(params: { code?: string; state?: stri
   const settings = await getSettings();
   const prev = settings.connections.spotify;
   await saveSettings({
-    connections: { ...settings.connections, spotify: { ...prev, connected: true, clientId: prev?.clientId ?? pending.clientId } },
+    connections: { ...settings.connections, spotify: { ...prev, clientId: prev?.clientId ?? pending.clientId } },
   });
   return tokens;
 }
@@ -224,7 +233,7 @@ export async function loadSpotifyTokens(): Promise<SpotifyTokens | undefined> {
 export function refreshSpotifyTokens(): Promise<SpotifyTokens> {
   refreshing ??= (async () => {
     const current = await loadSpotifyTokens();
-    if (!current) throw new SpotifyAuthError('Connect Spotify first.');
+    if (!current) throw new SpotifyAuthError(NOT_CONNECTED);
     const res = await fetchImpl(SPOTIFY_TOKEN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -238,7 +247,7 @@ export function refreshSpotifyTokens(): Promise<SpotifyTokens> {
       }
       throw new SpotifyAuthError(msg, 'exchange_failed');
     }
-    const next = toTokens((await res.json()) as TokenResponse, current.clientId, current.refreshToken);
+    const next: SpotifyTokens = { ...toTokens((await res.json()) as TokenResponse, current.clientId, current.refreshToken), displayName: current.displayName };
     await kvSet(TOKENS_KEY, next);
     memo = next;
     return next;
@@ -251,7 +260,7 @@ export function refreshSpotifyTokens(): Promise<SpotifyTokens> {
 /** A valid access token (refreshes when it expires within a minute). */
 export async function getSpotifyAccessToken(): Promise<string> {
   const t = await loadSpotifyTokens();
-  if (!t) throw new SpotifyAuthError('Connect Spotify first.');
+  if (!t) throw new SpotifyAuthError(NOT_CONNECTED);
   if (t.expiresAt - SKEW_MS > Date.now()) return t.accessToken;
   return (await refreshSpotifyTokens()).accessToken;
 }
@@ -270,18 +279,29 @@ export async function isSpotifyConnected(): Promise<boolean> {
   return Boolean(await loadSpotifyTokens());
 }
 
+/** This device's own sign-in. Reads the stored record (not the memo), so a live query follows it. */
+export async function spotifyAccount(): Promise<SpotifyAccount> {
+  const t = (await kvGet<SpotifyTokens>(TOKENS_KEY))?.value;
+  return t ? { connected: true, displayName: t.displayName, scope: t.scope } : { connected: false };
+}
+
 export async function disconnectSpotify(opts: { keepClientId?: boolean } = { keepClientId: true }): Promise<void> {
   memo = undefined;
   await kvDelete(TOKENS_KEY);
   await kvDelete(PENDING_KEY);
   const settings = await getSettings();
   const clientId = opts.keepClientId ? settings.connections.spotify?.clientId : undefined;
-  await saveSettings({ connections: { ...settings.connections, spotify: { connected: false, clientId } } });
+  await saveSettings({ connections: { ...settings.connections, spotify: clientId ? { clientId } : undefined } });
 }
 
-/** Saves the display name shown on the Music services card. */
+/** Saves the display name shown on the Music services card, with this device's sign-in. */
 export async function rememberSpotifyName(displayName: string | undefined): Promise<void> {
-  const settings = await getSettings();
-  const prev = settings.connections.spotify ?? { connected: true };
-  await saveSettings({ connections: { ...settings.connections, spotify: { ...prev, displayName } } });
+  // only this field of the stored record: a token refresh can be saving new tokens right now
+  await db.kv
+    .where('id')
+    .equals(TOKENS_KEY)
+    .modify((rec) => {
+      (rec.value as SpotifyTokens).displayName = displayName;
+    });
+  if (memo) memo = { ...memo, displayName };
 }

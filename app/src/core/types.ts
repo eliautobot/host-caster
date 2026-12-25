@@ -579,8 +579,12 @@ export interface Connections {
    * from the device). Stations with no newsFeeds of their own use these (core/context/news.ts).
    */
   news?: { enabled: boolean; feeds?: string[]; region?: string };
-  /** clientId = the user's own Spotify app (tokens live in kv 'spotify:tokens') */
-  spotify?: { connected: boolean; clientId?: string; displayName?: string };
+  /**
+   * clientId = the user's own Spotify app, the same on every device. The sign-in itself belongs to one device (kv
+   * 'spotify:tokens'): ask spotifyAccount(), never this synced record. connected/displayName are what apps up to
+   * 0.1.28 wrote here (another device then said "Connected" and could not play); they are no longer read or written.
+   */
+  spotify?: { clientId?: string; connected?: boolean; displayName?: string };
   youtube?: { connected: boolean };
   subsonic?: { url: string; username: string; secretRef?: string };
   anyApp?: { enabled: boolean };
