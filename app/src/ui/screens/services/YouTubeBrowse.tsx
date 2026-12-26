@@ -219,6 +219,7 @@ export function YouTubeBrowse({ query }: { query: Record<string, string> }) {
               ))}
             </RowList>
           )}
+          {lists.data?.every((p) => p.liked) && <p className="aw-svc-section__meta">No playlists on this Google account yet. Playlists you make on YouTube show up here. You can search for songs above.</p>}
         </section>
       )}
     </div>

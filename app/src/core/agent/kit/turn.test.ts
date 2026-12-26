@@ -355,6 +355,29 @@ describe('look-ups the agent needs to act', () => {
     expect(out.events.map((e: { title: string }) => e.title)).toEqual(['Dentist']);
     h.state.calendar = [];
   });
+
+  it('calendar_day with days: "the next few days" is one look-up over all of them, and stays inside two weeks', async () => {
+    const d = new Date();
+    const at = (n: number) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n, 15).getTime();
+    h.state.calendar = [3, 6].map((n) => ({ id: `primary:e${n}`, title: `In ${n} days`, start: at(n), end: at(n) + 3600_000, allDay: false, source: 'google', organizerSelf: true }));
+    h.state.steps.push(tools(call('calendar_day', { day: 'today', days: 4 }), call('calendar_day', { day: 'today', days: 99 })), say('You have one thing in 3 days.'));
+    const t = await turn('What is on my calendar in the next few days?');
+    const [few, all] = t.calls.map((c) => JSON.parse(c.content));
+    expect(few.day).toMatch(/^today to /);
+    expect(few.events.map((e: { title: string }) => e.title)).toEqual(['In 3 days']);
+    expect(few.partial).toBeUndefined();
+    expect(all.events).toHaveLength(2);
+    h.state.calendar = [];
+  });
+
+  it('a calendar that could not be read is never an empty calendar', async () => {
+    const { integrations } = await import('../../api/endpoints');
+    await db.kv.delete('actions:invites');
+    vi.mocked(integrations.calendar).mockRejectedValueOnce(new Error('offline'));
+    h.state.steps.push(tools(call('calendar_day', { day: 'today', days: 7 })), say('I could not read your calendar.'));
+    const t = await turn('Is my week free?');
+    expect(JSON.parse(t.calls[0]!.content)).toMatchObject({ events: [], partial: true, note: expect.stringMatching(/Do not claim/) });
+  });
 });
 
 describe('an older server that takes fewer tools', () => {
@@ -852,6 +875,73 @@ describe('owner hands-on test, 11-02', () => {
     const t = await turn('Take buy batteries off my list, I already got them.');
     expect(t.effects.map((e) => e.kind)).toEqual(['asked']);
     expect([...h.state.actions.values()].map((a) => a.type)).toEqual(['task.complete']);
+  });
+
+  it('"Mark buy batteries as done" right after Google Tasks was connected (not on Your list yet): asked for at once, not "is it in Google Tasks?"', async () => {
+    h.state.steps.push(tools(call('list_complete', { item: 'buy batteries' })), say('never reached'));
+    const t = await turn('Mark "Buy batteries" as done, please.');
+    expect(t.effects.map((e) => e.kind)).toEqual(['asked']);
+    expect([...h.state.actions.values()].map((a) => [a.type, a.payload.taskId])).toEqual([['task.complete', 'tBatt']]);
+    expect(h.state.executions).toEqual([]);
+  });
+
+  it('reading Your list first finds it too: a task only in Google comes back with its linked id, and that id completes it', async () => {
+    let id = '';
+    h.state.steps.push(tools(call('my_list', { query: 'buy batteries' })), (req) => {
+      const r = JSON.parse(req.messages.filter((m) => m.role === 'tool').at(-1)!.content);
+      expect(r.items).toEqual([expect.objectContaining({ what: 'Buy batteries', service: 'Google Tasks', task_id: 'tBatt' })]);
+      id = r.items[0].id;
+      return tools(call('list_complete', { item: id }))();
+    }, say('never reached'));
+    const t = await turn('Mark "Buy batteries" as done, please.');
+    expect(id).not.toBe('');
+    expect(t.effects.map((e) => e.kind)).toEqual(['asked']);
+    expect([...h.state.actions.values()].map((a) => [a.type, a.payload.taskId])).toEqual([['task.complete', 'tBatt']]);
+  });
+
+  it('added in Google a moment ago (the list was read before that): still found by its words', async () => {
+    h.state.steps.push(tools(call('my_list')), say('Two things.'));
+    await turn("What's on my list?");
+    const all = h.state.tasks;
+    h.state.tasks = [...all, { id: 'tBike', listId: 'L1', listTitle: 'My Tasks', title: 'Call the bike shop', status: 'needsAction' }];
+    forgetGoogleTasks();
+    try {
+      h.state.steps.push(tools(call('my_list', { query: 'bike shop' })), say('Yes, call the bike shop.'));
+      const t = await turn('Is the bike shop on my list?');
+      expect(JSON.parse(t.calls[0]!.content).items.map((i: { task_id: string }) => i.task_id)).toEqual(['tBike']);
+    } finally {
+      h.state.tasks = all;
+    }
+  });
+
+  it('a Google list the listener keeps out of Your list: named with its id, not added; Tasks off: Google is not asked', async () => {
+    h.state.settings.connections.actions.taskLists = ['L2'];
+    h.state.steps.push(tools(call('my_list', { query: 'batteries' })), say('It is in Google Tasks.'));
+    const t = await turn('Do I have batteries on my list?');
+    expect(t.calls[0]!.content).toMatch(/"items":\[\]/);
+    expect(t.calls[0]!.content).toMatch(/in Google Tasks: "Buy batteries" \(task id tBatt, list My Tasks\)/);
+    expect(await openItems()).toEqual([]);
+    h.state.settings.connections.actions = { calendar: true, tasks: false };
+    h.request.mockClear();
+    h.state.steps.push(tools(call('my_list', { query: 'batteries' })), say('Nothing.'));
+    expect((await turn('Do I have batteries on my list?')).calls[0]!.content).not.toMatch(/Google Tasks/);
+    expect(h.request.mock.calls.filter((c) => c[1] === '/api/google/tasks')).toEqual([]);
+  });
+
+  it('Google Tasks that cannot be read is said, never "you do not have it"', async () => {
+    const normal = h.request.getMockImplementation()!;
+    h.request.mockImplementation(async (method, path, body) => {
+      if (path === '/api/google/tasks') throw new Error('offline');
+      return normal(method, path, body);
+    });
+    try {
+      h.state.steps.push(tools(call('my_list', { query: 'batteries' }, 'a'), call('list_complete', { item: 'batteries' }, 'b')), say('I could not read Google Tasks.'));
+      const t = await turn('Mark batteries as done.');
+      expect(t.calls.map((c) => /could not be read just now/.test(c.content))).toEqual([true, true]);
+      expect(h.state.actions.size).toBe(0);
+    } finally {
+      h.request.mockImplementation(normal);
+    }
   });
 });
 

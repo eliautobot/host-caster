@@ -7,7 +7,7 @@ import { within } from './cache';
 import { activeNotes, dueLifeEvents, dueReminders } from './life';
 import { pendingHeadsUps } from '../agent/headsup';
 import { accountNews, deviceHints, stationFeeds } from './news';
-import { feedsReachable, getCalendar, getEmail, getInbox, getNews } from './sources';
+import { feedsReachable, getEmail, getInbox, getNews, readCalendar } from './sources';
 import { getNotionNotes } from './notion';
 import { getWeather } from './weather';
 import { videoHidden } from '../services/youtube/videoWindow';
@@ -59,7 +59,7 @@ export async function buildContext(station: Station, songs: ContextSongs = {}, o
 
   const [weather, calendar, email, news, inbox] = await Promise.all([
     weatherOn ? within(getWeather(profile.location!, profile.units), budget) : undefined,
-    calendarOn ? within(getCalendar(conn.calendar, nowMs), budget) : undefined,
+    calendarOn ? within(readCalendar(conn.calendar, nowMs), budget) : undefined,
     emailOn ? within(getEmail(conn.email), budget) : undefined,
     newsOn ? within(getNews(feeds), budget) : undefined,
     within(getInbox(conn.aiApps?.enabled !== false, nowMs), budget),
@@ -92,9 +92,10 @@ export async function buildContext(station: Station, songs: ContextSongs = {}, o
     songAfter: summarize(songs.songAfter),
     upcomingSongs: (songs.upcomingSongs ?? []).slice(0, 3),
     weather,
-    calendar: calendar?.length ? calendar : undefined,
-    // A compact, cached Outlook view is not proof of availability.
-    ...(calendarOn && conn.calendar?.outlook ? { calendarPartial: true } : {}),
+    calendar: calendar?.events.length ? calendar.events : undefined,
+    ...(calendarOn ? { calendarChecked: true } : {}),
+    // A compact, cached Outlook view, a source that did not answer or a cut list is not proof of availability.
+    ...(calendarOn && (conn.calendar?.outlook || !calendar || calendar.partial) ? { calendarPartial: true } : {}),
     email: email?.length ? email : undefined,
     news: news?.length ? news : undefined,
     lifeEvents: lifeEvents.length ? lifeEvents : undefined,

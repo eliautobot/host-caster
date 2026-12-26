@@ -821,6 +821,9 @@ export interface ContextPacket {
   upcomingSongs: Track[];
   weather?: WeatherSnapshot;
   calendar?: CalendarEvent[];
+  /** a connected calendar was read for this packet: no `calendar` then means nothing is on it in that time */
+  calendarChecked?: boolean;
+  /** not all of it could be read: no claims that a time is free */
   calendarPartial?: boolean;
   email?: EmailSummary[];
   news?: Headline[];

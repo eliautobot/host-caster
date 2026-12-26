@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { db, initDb, kvGet, saveProfile, saveSettings } from '../db';
+import { db, initDb, kvGet, kvSet, saveProfile, saveSettings } from '../db';
 import { STARTER_STATION, defaultSegments } from '../db/defaults';
 import type { Station } from '../types';
 import { cached, within } from './cache';
@@ -7,6 +7,7 @@ import { buildContext } from './context';
 import { parseIcs, parseIcsDate } from './ics';
 import { activeNotes, dueLifeEvents, dueReminders, lifeEventInfo } from './life';
 import { parseFeed } from './rss';
+import { readCalendar } from './sources';
 import { parseForecast, weatherCondition } from './weather';
 
 const NOW = new Date(2026, 9, 29, 21, 40).getTime();
@@ -65,6 +66,30 @@ describe('ics', () => {
 
   it('converts TZID wall time to UTC', () => {
     expect(new Date(parseIcsDate('20260715T090000', { TZID: 'America/New_York' })!.at).toISOString()).toBe('2026-07-15T13:00:00.000Z');
+  });
+});
+
+describe('readCalendar: what it can and cannot show', () => {
+  const url = 'https://cal.test/me.ics';
+  const day = (n: number) => new Date(NOW + n * 86_400_000).toISOString().slice(0, 10).replace(/-/g, '');
+  const feed = (days: number[]) => ['BEGIN:VCALENDAR', ...days.flatMap((n, i) => ['BEGIN:VEVENT', `UID:u${i}`, `DTSTART:${day(n)}T1200${String(i).padStart(2, '0')}Z`, `SUMMARY:Thing ${i} on day ${n}`, 'END:VEVENT']), 'END:VCALENDAR'].join('\r\n');
+  beforeEach(async () => {
+    await db.kv.clear();
+  });
+
+  it('a calendar link: the hosts get 36 hours, a look-up reaches the later days', async () => {
+    await kvSet(`calendar:ics:${url}`, feed([1, 5]), Date.now());
+    expect(await readCalendar({ google: false, icsUrls: [url] }, NOW)).toMatchObject({ events: [{ title: 'Thing 0 on day 1' }], partial: false });
+    expect((await readCalendar({ google: false, icsUrls: [url] }, NOW, { hours: 15 * 24, max: 300 })).events.map((e) => e.title)).toEqual(['Thing 0 on day 1', 'Thing 1 on day 5']);
+  });
+
+  it('a cut list and a source that does not answer are partial, not free time', async () => {
+    await kvSet(`calendar:ics:${url}`, feed(Array(12).fill(1)), Date.now());
+    const cut = await readCalendar({ google: false, icsUrls: [url] }, NOW);
+    expect(cut.events).toHaveLength(8);
+    expect(cut.partial).toBe(true);
+    // Google connected, nobody signed in here
+    expect(await readCalendar({ google: true, icsUrls: [] }, NOW)).toEqual({ events: [], partial: true });
   });
 });
 

@@ -68,7 +68,8 @@ export async function startFakeProviders(t) {
   const refreshTokens = new Map(); // refresh token -> { sub, scope }
   const granted = new Map(); // sub -> Set of scopes granted on the consent page
   let n = 0;
-  const state = { failNextChatWithMaxTokens: false, googleExpiresIn: 3600 };
+  // youtubeChannel false: a Google account that never opened a YouTube channel; calendarDown: a calendar id that answers 500
+  const state = { failNextChatWithMaxTokens: false, googleExpiresIn: 3600, youtubeChannel: true, calendarDown: undefined };
 
   const issue = (sub, scope, withRefresh) => {
     n++;
@@ -170,6 +171,7 @@ export async function startFakeProviders(t) {
         return fx ? json(res, 200, fx) : json(res, 404, { error: { code: 404, message: 'Not Found' } });
       }
       const ev = /^\/gapi\/calendar\/v3\/calendars\/([^/]+)\/events$/.exec(p);
+      if (ev && state.calendarDown && decodeURIComponent(ev[1]) === state.calendarDown) return json(res, 500, { error: { code: 500, message: 'Backend Error' } });
       if (ev) {
         const cal = decodeURIComponent(ev[1]);
         if (cal === 'hidden@x') return json(res, 500, {});
@@ -234,6 +236,7 @@ export async function startFakeProviders(t) {
       if (p.startsWith('/gapi/youtube/v3/')) {
         if (!has('youtube.readonly')) return insufficient();
         if (p === '/gapi/youtube/v3/playlists') {
+          if (!state.youtubeChannel) return json(res, 404, { error: { code: 404, message: 'Channel not found.', errors: [{ reason: 'channelNotFound', domain: 'youtube.playlist' }] } });
           if (url.searchParams.get('id') === 'LL') return json(res, 200, { items: [{ id: 'LL', contentDetails: { itemCount: 42 } }] });
           return json(res, 200, { items: [{ id: 'PL1', snippet: { title: 'Road trip', thumbnails: { medium: { url: 'https://i.test/1.jpg' } } }, contentDetails: { itemCount: 2 } }] });
         }

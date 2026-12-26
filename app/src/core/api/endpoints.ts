@@ -208,7 +208,7 @@ export interface ImapSettings {
 
 export const integrations = {
   /** Google Calendar, next `hours` hours, every visible calendar. */
-  calendar: (hours = 36) => request<{ events: GoogleCalendarEvent[]; calendars: number; timeZone?: string }>('GET', `/api/google/calendar?hours=${hours}`),
+  calendar: (hours = 36) => request<{ events: GoogleCalendarEvent[]; calendars: number; timeZone?: string; partial?: boolean }>('GET', `/api/google/calendar?hours=${hours}`),
   /** What changed since the last check (heads-ups while the radio plays): cheap, every few minutes. */
   watch: (q: { since?: number; historyId?: string; hours?: number }) =>
     request<{ calendar?: { changed: unknown[]; checkedAt: number }; gmail?: { historyId: string; messages: unknown[] } }>(

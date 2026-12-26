@@ -42,6 +42,25 @@ test('calendar: every visible calendar, cancelled/declined dropped, sorted', asy
   assert.match(bday.startDate, /^\d{4}-\d{2}-\d{2}$/);
 });
 
+test('calendar: one that does not answer leaves the others, and says the answer is not complete', async (t) => {
+  const { get, fake } = await googleUser(t, ['calendar']);
+  assert.equal('partial' in (await get('/api/google/calendar?hours=48')).json(), false);
+  const ids = fake.log.map((r) => /calendars\/([^/]+)\/events$/.exec(r.path)?.[1]).filter(Boolean).map(decodeURIComponent);
+  fake.state.calendarDown = ids[0];
+  const res = await get('/api/google/calendar?hours=48');
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.json().partial, true);
+  assert.equal(res.json().events.length, 1);
+});
+
+test('youtube: a Google account without a YouTube channel has no playlists, not an error', async (t) => {
+  const { get, fake } = await googleUser(t, ['youtube']);
+  fake.state.youtubeChannel = false;
+  const res = await get('/api/google/youtube/playlists');
+  assert.equal(res.statusCode, 200, res.body);
+  assert.deepEqual(res.json().playlists, [{ id: 'LL', title: 'Liked videos', count: 0, liked: true }]);
+});
+
 test('gmail: unread, important first then newest, promotions last', async (t) => {
   const { get } = await googleUser(t, ['gmail']);
   const res = await get('/api/google/gmail?max=5');

@@ -101,7 +101,7 @@ export function googleClient(app, userId, scope) {
       }
       if (res.ok) return out;
       const reason = out?.error?.errors?.[0]?.reason ?? out?.error?.status ?? '';
-      const fail = (err) => Object.assign(err, { upstreamStatus: res.status, retryAfterMs: retryAfterMs(res) });
+      const fail = (err) => Object.assign(err, { upstreamStatus: res.status, upstreamReason: String(reason), retryAfterMs: retryAfterMs(res) });
       if (res.status === 429 || RATE_REASONS.test(String(reason))) {
         throw fail(new HttpError(429, 'upstream_rate_limited', 'Google says to slow down. Try again later.'));
       }

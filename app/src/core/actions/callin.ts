@@ -45,18 +45,28 @@ function whenCtx(now = Date.now()): WhenContext {
 const GOOGLE_TZ = 'actions:google-tz'
 const GOOGLE_TZ_TTL = 24 * 3600_000
 
+const INVITES_PARTIAL = 'actions:invites:partial'
+
 /** The Google Calendar for the next two weeks (kept 10 minutes): invitations, and the listener's own events. */
 export async function invites(): Promise<CalendarEvent[]> {
+  return (await twoWeeks()).events
+}
+
+/** The same with `partial`: Google did not answer, or left something out. Then it does not show that a time is free. */
+export async function twoWeeks(): Promise<{ events: CalendarEvent[]; partial: boolean }> {
   const settings = await getSettings()
-  if (!settings.connections.calendar?.google || !api.available || !api.signedIn) return []
+  if (!settings.connections.calendar?.google) return { events: [], partial: false }
+  if (!api.available || !api.signedIn) return { events: [], partial: true }
   // two weeks ahead: an invitation is often for next week (the radio's own calendar window is shorter)
   const c = await cached('actions:invites', INVITES_TTL, async () => {
     const r = await integrations.calendar(14 * 24)
     // the Google Calendar's own time zone comes along (kept a day): a read-back in another zone says so
     if (r.timeZone) await kvSet(GOOGLE_TZ, { tz: r.timeZone, at: Date.now() }).catch(() => undefined)
+    await kvSet(INVITES_PARTIAL, Boolean(r.partial))
     return r.events
   }).catch(() => undefined)
-  return (c?.value as CalendarEvent[] | undefined) ?? []
+  const partial = !c || c.stale || Boolean((await kvGet<boolean>(INVITES_PARTIAL).catch(() => undefined))?.value)
+  return { events: (c?.value as CalendarEvent[] | undefined) ?? [], partial }
 }
 
 /** The Google Calendar's own time zone (its primary calendar), fetched once and kept a day; undefined = unknown. */

@@ -5,11 +5,14 @@ import { listTracks } from '../../../db/library';
 import { remoteAvailable, remoteDeviceName } from '../../../devices/remoteInfo';
 import { collapseCopies } from '../../../library/copies';
 import type { CalendarEvent, Track } from '../../../types';
-import { invites } from '../../../actions/callin';
-import { getCalendar } from '../../../context/sources';
+import { twoWeeks } from '../../../actions/callin';
+import { readCalendar } from '../../../context/sources';
 import { dayOffset, localWhen, runTool, TOOL_SPECS, type ToolName } from '../../tools';
 import { OK, off, type AgentEnv, type AgentTool, type Availability } from '../types';
-import { googleTasks } from './gtasks';
+import { canReadGoogleTasks, elsewhereNote, googleTasks, inGoogleTasks, UNREAD_NOTE } from './gtasks';
+import { listSearch } from '../../../tracker/brief';
+import { within } from '../../../context/cache';
+import { syncGoogleTasks } from '../../../tracker/sync';
 import { contentWords, FIX, needGoogle, needServer, str } from './needs';
 
 const GROUP: Record<ToolName, string> = {
@@ -94,6 +97,19 @@ function lookupAvailable(name: ToolName, env: AgentEnv): Availability {
   }
 }
 
+/**
+ * Before Your list is read: the listener's Google tasks belong on it too. They come in when they were not read for a
+ * while, and at once when the words fit nothing here. Returns what the list itself still cannot show.
+ */
+async function withGoogleTasks(args: Record<string, unknown>, env: AgentEnv): Promise<string> {
+  if (args.status === 'done' || !canReadGoogleTasks(env)) return '';
+  await within(syncGoogleTasks(), 4000);
+  const query = str(args.query, 120);
+  if (!contentWords(query).length || (await listSearch(query)).items.length) return '';
+  const { tasks, unread } = await inGoogleTasks(query, { link: true });
+  return tasks.length ? `Not on Your list, but ${elsewhereNote(tasks)}` : unread ? UNREAD_NOTE : '';
+}
+
 function lookupTool(name: ToolName): AgentTool {
   const spec = TOOL_SPECS[name];
   return {
@@ -107,8 +123,9 @@ function lookupTool(name: ToolName): AgentTool {
     ...(KEYWORDS[name] ? { keywords: KEYWORDS[name] } : {}),
     available: (env) => lookupAvailable(name, env),
     async run(args, run) {
+      const note = name === 'my_list' ? await withGoogleTasks(args, run.env) : '';
       const out = await runTool(name, args, run.env.ctx, run.signal);
-      return { ok: out.ok, content: out.content, what: out.what };
+      return { ok: out.ok, content: note ? `${out.content}\n${note}` : out.content, what: out.what };
     },
   };
 }
@@ -142,13 +159,13 @@ const googleTasksTool: AgentTool = {
 
 const DAY_MS = 86_400_000;
 
-/** The listener's events on one day (Google, the next two weeks, and calendar feeds): "what's on tomorrow?". */
+/** The listener's events on one day or several in a row (the next two weeks): "what's on tomorrow?", "this week?". */
 const calendarDayTool: AgentTool = {
   name: 'calendar_day',
   title: 'See a day on the calendar',
   group: 'Calendar',
-  description: "Every event on one day of the listener's calendar (today up to 13 days ahead), in time order, for \"what's on Friday?\". When your facts already list that day as complete, answer from them instead.",
-  parameters: obj({ day: s('"today", "tomorrow", a weekday or YYYY-MM-DD') }, ['day']),
+  description: "Every event on the listener's calendar on one day, or on several days in a row with `days` (today up to 13 days ahead), in time order, for \"what's on Friday?\", \"what's on this week?\" or \"the next few days\". When your facts already list all of that time as complete, answer from them instead.",
+  parameters: obj({ day: s('the first day: "today", "tomorrow", a weekday or YYYY-MM-DD'), days: { type: 'integer', minimum: 1, maximum: 14, description: 'how many days in a row, from that day on; 1 when left out ("the next few days" from today = 4, "this week" = 7)' } }, ['day']),
   kind: 'read',
   core: true,
   keywords: ['today', 'tomorrow', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday', 'week', 'busy', 'free', 'schedule', 'agenda'],
@@ -158,22 +175,26 @@ const calendarDayTool: AgentTool = {
     const n = dayOffset(args.day, now) ?? (/^\d{4}-\d{2}-\d{2}$/.test(str(args.day, 10)) ? Math.round((Date.parse(`${str(args.day, 10)}T12:00:00`) - new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12).getTime()) / DAY_MS) : undefined);
     if (n === undefined || n < 0 || n > 13) return { ok: false, content: { error: 'Give a day from today up to 13 days ahead.' }, what: 'Calendar day (which day?)' };
     const from = new Date(now.getFullYear(), now.getMonth(), now.getDate() + n).getTime();
-    const to = new Date(now.getFullYear(), now.getMonth(), now.getDate() + n + 1).getTime();
-    const google = run.env.connections.calendar?.google ? await invites().catch(() => undefined) : [];
-    const feeds = await getCalendar({ google: false, icsUrls: run.env.connections.calendar?.icsUrls ?? [] }).catch(() => [] as CalendarEvent[]);
+    const asked = Math.round(Number(args.days));
+    const days = Math.min(Number.isFinite(asked) && asked > 1 ? asked : 1, 14 - n);
+    const to = new Date(now.getFullYear(), now.getMonth(), now.getDate() + n + days).getTime();
+    const google = run.env.connections.calendar?.google ? await twoWeeks().catch(() => undefined) : { events: [] as CalendarEvent[], partial: false };
+    // the feeds hold every day: read as far as this look-up goes, not only the hosts' next 36 hours
+    const feeds = await readCalendar({ google: false, icsUrls: run.env.connections.calendar?.icsUrls ?? [] }, now.getTime(), { hours: 15 * 24, max: 300 }).catch(() => ({ events: [] as CalendarEvent[], partial: true }));
     const wantOutlook = run.env.connections.agent?.policy?.outlook_calendar !== 'off' &&
       Boolean(run.env.server?.connected?.microsoft?.calendar || run.env.connections.calendar?.outlook);
     const snapshot = wantOutlook && run.env.server?.connected?.microsoft?.calendar
       ? await connected.calendar().catch(() => undefined) : undefined;
     const expected = run.env.connections.calendar?.outlook;
     const outlook = snapshot && (!expected || expected === snapshot.accountId) ? snapshot : undefined;
-    const incomplete = google === undefined || (wantOutlook && (!outlook || outlook.partial));
-    const rows = [...(google ?? []), ...feeds, ...(outlook?.events ?? []).map((e) => ({ ...e, id: `outlook:${e.id}`, source: 'outlook' as const }))] as CalendarEvent[];
+    const incomplete = !google || google.partial || feeds.partial || (wantOutlook && (!outlook || outlook.partial));
+    const rows = [...(google?.events ?? []), ...feeds.events, ...(outlook?.events ?? []).map((e) => ({ ...e, id: `outlook:${e.id}`, source: 'outlook' as const }))] as CalendarEvent[];
     const matches = rows.filter((e) => e.start < to && (e.end ?? e.start + 1) > from)
       .sort((a, b) => a.start - b.start);
-    const events = matches.slice(0, 20)
+    const events = matches.slice(0, days > 1 ? 40 : 20)
       .map((e) => ({ id: e.id, title: e.title, source: e.source, ...(e.allDay ? { allDay: true } : { start: localWhen(e.start), ...(e.end ? { end: localWhen(e.end) } : {}) }), ...(e.location ? { location: e.location } : {}), ...(e.organizerSelf === false && e.organizer ? { organizer: e.organizer } : {}) }));
-    const label = n === 0 ? 'today' : n === 1 ? 'tomorrow' : new Date(from).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
+    const named = (k: number) => (k === 0 ? 'today' : k === 1 ? 'tomorrow' : new Date(now.getFullYear(), now.getMonth(), now.getDate() + k).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }));
+    const label = days > 1 ? `${named(n)} to ${named(n + days - 1)}` : named(n);
     const partial = incomplete || matches.length > events.length;
     return { ok: true, content: { day: label, events, ...(partial ? { partial: true, note: 'Incomplete calendar. Do not claim this time is free.' } : {}) }, what: `Calendar: ${label} (${events.length} events)` };
   },

@@ -74,7 +74,11 @@ export function GoogleActions({ scopes }: { scopes: string[] }) {
   const [status, setStatus] = useState<{ calendar: boolean; tasks: boolean }>();
   const granted = (k: Kind) => scopes.includes(SCOPE[k]) || Boolean(status?.[k]);
   const on = (k: Kind) => Boolean(connections.actions?.[k]);
-  const save = (k: Kind, v: boolean) => update({ connections: { ...connections, actions: { ...connections.actions, [k]: v } } });
+  const save = async (k: Kind, v: boolean) => {
+    await update({ connections: { ...connections, actions: { ...connections.actions, [k]: v } } });
+    // the hosts know the tasks right away, not at the next round
+    if (k === 'tasks' && v) void import('@/core/tracker/sync').then((m) => m.syncGoogleTasks(Date.now(), true)).catch(() => undefined);
+  };
 
   // what the server can really do (the scopes Google granted)
   useEffect(() => {

@@ -48,13 +48,30 @@ export const sourceKeys = {
   news: (feeds: string[]) => feeds.slice(0, 6).map((u) => `news:${u}`),
 };
 
+export interface CalendarRead {
+  events: CalendarEvent[];
+  /** a source did not answer, or there are more events than returned: it does not show that a time is free */
+  partial: boolean;
+}
+
 export async function getCalendar(conn: Connections['calendar'], now = Date.now(), opts?: SourceOptions): Promise<CalendarEvent[]> {
+  return (await readCalendar(conn, now, opts)).events;
+}
+
+/** The next `hours` of every connected calendar (Google and Outlook: the next 36 hours, whatever `hours` says). */
+export async function readCalendar(conn: Connections['calendar'], now = Date.now(), opts?: SourceOptions & { hours?: number; max?: number }): Promise<CalendarRead> {
+  const hours = opts?.hours ?? HOURS;
+  const max = opts?.max ?? 8;
+  let partial = false;
   const out: CalendarEvent[] = [];
   if (conn?.google) {
     const c = await cached('calendar:google', ttl(10 * 60_000, opts), async () => {
       if (!api.available || !api.signedIn) throw new Error('offline');
-      return (await integrations.calendar(HOURS)).events;
+      const r = await integrations.calendar(HOURS);
+      await kvSet('calendar:google:partial', Boolean(r.partial));
+      return r.events;
     });
+    if (c.stale || (await kvGet<boolean>('calendar:google:partial').catch(() => undefined))?.value) partial = true;
     out.push(...(c.value ?? []));
   }
   if (conn?.outlook && api.available && api.signedIn) {
@@ -68,23 +85,25 @@ export async function getCalendar(conn: Connections['calendar'], now = Date.now(
       }));
     }, now);
     if (!c.stale) out.push(...(c.value ?? []));
-  }
+    else partial = true;
+  } else if (conn?.outlook) partial = true;
   for (const url of conn?.icsUrls ?? []) {
     const c = await cached(`calendar:ics:${url}`, ttl(30 * 60_000, opts), () => fetchText(url));
-    if (c.value) out.push(...parseIcs(c.value, now - 3600_000, now + HOURS * 3600_000));
+    if (c.stale) partial = true;
+    if (c.value) out.push(...parseIcs(c.value, now - 3600_000, now + hours * 3600_000));
   }
   // drop finished events; dedupe by title+start (the same event in two calendars)
   const seen = new Set<string>();
-  return out
-    .filter((e) => (e.end ?? e.start + 3600_000) > now && e.start < now + HOURS * 3600_000)
+  const events = out
+    .filter((e) => (e.end ?? e.start + 3600_000) > now && e.start < now + hours * 3600_000)
     .filter((e) => {
       const k = `${e.title.toLowerCase()}|${e.start}`;
       if (seen.has(k)) return false;
       seen.add(k);
       return true;
     })
-    .sort((a, b) => a.start - b.start)
-    .slice(0, 8);
+    .sort((a, b) => a.start - b.start);
+  return { events: events.slice(0, max), partial: partial || events.length > max };
 }
 
 export async function getEmail(conn: Connections['email'], opts?: SourceOptions): Promise<EmailSummary[]> {

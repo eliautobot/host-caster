@@ -1,10 +1,30 @@
 import { describe, expect, it } from 'vitest';
 import type { Host } from '../types';
-import { actionsSheet, callSystem, replyLines, transcript } from './brain';
+import { actionsSheet, callFacts, callSystem, replyLines, transcript } from './brain';
 
 const host = (id: string, name: string) => ({ id, name, topics: [], catchphrases: [], avoid: [], energy: 3, humor: 3, verbosity: 2 }) as unknown as Host;
 const maya = host('maya', 'Maya');
 const jules = host('jules', 'Jules');
+
+describe('the calendar in the facts', () => {
+  const now = new Date(2026, 11, 26, 10).getTime(); // a Saturday morning
+  const facts = (p: Record<string, unknown>) => callFacts({ recentBreaks: [], upcomingSongs: [], ...p } as never, [], now).filter((f) => f.startsWith('CALENDAR'));
+  const event = { id: 'e', title: 'Gym', start: now + 3 * 3600_000, end: now + 4 * 3600_000, allDay: false, source: 'google' };
+
+  it('nothing on it is said for the time that was read only, and later days need a look-up', () => {
+    const [soon, later] = facts({ calendarChecked: true });
+    expect(soon).toMatch(/^CALENDAR, .* \(complete\): nothing on it\.$/);
+    expect(later).toMatch(/^CALENDAR, LATER DAYS: not in these facts\..*call calendar_day first/);
+    expect(facts({ calendarChecked: true, calendar: [event] })).toEqual([expect.stringMatching(/\(complete\):\n- Gym/), later]);
+  });
+
+  it('one that could not be read is never called empty, and without a calendar there is no line about it', () => {
+    const [soon] = facts({ calendarChecked: true, calendarPartial: true });
+    expect(soon).toMatch(/could not be read completely/);
+    expect(soon).not.toMatch(/nothing on it/);
+    expect(facts({})).toEqual([]);
+  });
+});
 
 describe("the hosts' side of a call", () => {
   it('reply lines: the lead by default, a "Name:" line for the co-host, labels and stage directions dropped', () => {

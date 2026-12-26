@@ -78,6 +78,8 @@ export async function calendarEvents(app, userId, hours) {
   const now = Date.now();
   const timeMin = new Date(now - 2 * HOUR).toISOString();
   const timeMax = new Date(now + hours * HOUR).toISOString();
+  // a calendar that did not answer or has more than one page: the app must not say a time is free
+  let partial = Boolean(list.nextPageToken);
   const perCal = await mapLimit(calendars, 4, async (cal) => {
     try {
       const res = await api.get(`/calendar/v3/calendars/${encodeURIComponent(cal.id)}/events`, {
@@ -87,11 +89,13 @@ export async function calendarEvents(app, userId, hours) {
         orderBy: 'startTime',
         maxResults: 50,
       });
+      if (res.nextPageToken) partial = true;
       const items = (res.items ?? []).filter((ev) => ev.status !== 'cancelled' && !declined(ev));
       const series = await seriesOf(api, userId, cal.id, items.map((ev) => ev.recurringEventId).filter(Boolean));
       return items.map((ev) => toEvent(cal, ev, { master: series.get(ev.recurringEventId) }));
     } catch (err) {
       if (err.code === 'scope_missing') throw err;
+      partial = true;
       return []; // one broken calendar must not hide the others
     }
   });
@@ -101,7 +105,7 @@ export async function calendarEvents(app, userId, hours) {
     .sort((a, b) => a.start - b.start);
   // the Google Calendar's own time zone (the primary calendar): an event added in another zone says so on air
   const timeZone = (list.items ?? []).find((c) => c.primary)?.timeZone;
-  return { events, calendars: calendars.length, ...(timeZone ? { timeZone } : {}) };
+  return { events, calendars: calendars.length, ...(partial ? { partial: true } : {}), ...(timeZone ? { timeZone } : {}) };
 }
 
 // ---- Gmail ---------------------------------------------------------------------------------------------------------
@@ -244,12 +248,18 @@ function withInfo(items, info) {
   });
 }
 
+/** A Google account that never opened a YouTube channel has no playlists: YouTube answers 404 instead of an empty list. */
+const noChannel = (err) => err?.upstreamStatus === 404 && (err.upstreamReason === 'channelNotFound' || /channel not found/i.test(err.message));
+
 export async function youtubePlaylists(app, userId) {
   const api = googleClient(app, userId, 'youtube');
   const playlists = [];
   let pageToken;
   do {
-    const res = await api.get('/youtube/v3/playlists', { part: 'snippet,contentDetails', mine: 'true', maxResults: 50, pageToken });
+    const res = await api.get('/youtube/v3/playlists', { part: 'snippet,contentDetails', mine: 'true', maxResults: 50, pageToken }).catch((err) => {
+      if (noChannel(err)) return {};
+      throw err;
+    });
     for (const p of res.items ?? []) {
       playlists.push({ id: p.id, title: p.snippet?.title ?? 'Playlist', count: p.contentDetails?.itemCount ?? 0, thumbnail: thumb(p.snippet) });
     }

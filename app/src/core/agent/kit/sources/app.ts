@@ -17,8 +17,7 @@ import { isListenerTurn, OK, off, type AgentTool, type RunInfo, type ToolRun } f
 import { cleanTitle } from '../../../actions/title';
 import { offlineAnswer } from '../../../devices/remoteInfo';
 import { dueOrRemind, whenCtx } from '../when';
-import { findTask, googleTasks, pick } from './gtasks';
-import type { GoogleTask } from '../../../tracker/api';
+import { canReadGoogleTasks, elsewhereNote, googleTasks, inGoogleTasks, pick, UNREAD_NOTE } from './gtasks';
 import { ASKED_NOT_ORDERED, askedNotOrdered, grounded, needGoogle, needList, NOT_GROUNDED, str } from './needs';
 
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required });
@@ -28,7 +27,7 @@ const KINDS: TrackedKind[] = ['todo', 'deadline', 'bill', 'waiting'];
 const fail = (message: string, what: string): ToolRun => ({ ok: false, content: { error: message }, what });
 
 /** An open item by id, else by the listener's own words ("I sent the quotes"), else the model's words; several -> ask. */
-async function itemFor(ref: unknown, said = '', run?: RunInfo): Promise<{ item?: TrackedItem; problem?: ToolRun }> {
+async function itemFor(ref: unknown, said = '', run?: RunInfo, op?: TaskOp): Promise<{ item?: TrackedItem; problem?: ToolRun }> {
   const r = str(ref, 160);
   if (!r) return { problem: fail('Say which item (its id from my_list, or its words).', 'Your list (which item?)') };
   const open = await openItems();
@@ -46,23 +45,12 @@ async function itemFor(ref: unknown, said = '', run?: RunInfo): Promise<{ item?:
   const done = matchDone(r, open);
   if (done.item) return { item: done.item };
   // not on Your list, but maybe an open Google task (added there, or not imported yet): say where it really is
-  const elsewhere = run && canFindGoogle(run.env) ? await openGoogleTasksLike(r) : [];
-  if (elsewhere.length) {
-    const found = elsewhere.map((t) => `"${t.title}" (task id ${t.id}${t.listTitle ? `, list ${t.listTitle}` : ''})`).join(', ');
-    return { problem: fail(`Nothing on Your list matches "${r}", but the listener has it in Google Tasks: ${found}. Use a Google tool only if they asked to change the original. Dismiss or snooze never changes Google.`, 'Your list (in Google Tasks)') };
-  }
+  // (a dismissal is not a change there, so it links nothing: the model hears where the task is)
+  const elsewhere = run && canReadGoogleTasks(run.env) ? await inGoogleTasks(r, { link: !!op }) : undefined;
+  if (elsewhere?.item) return { item: elsewhere.item };
+  if (elsewhere?.tasks.length) return { problem: fail(`Nothing on Your list matches "${r}", but ${elsewhereNote(elsewhere.tasks)} Dismiss or snooze never changes Google.`, 'Your list (in Google Tasks)') };
+  if (elsewhere?.unread) return { problem: fail(`Nothing on Your list matches "${r}". ${UNREAD_NOTE}`, 'Your list (Google Tasks not read)') };
   return { problem: fail(`Nothing on Your list matches "${r}". Read it with my_list.`, 'Your list (not found)') };
-}
-
-function canFindGoogle(env: RunInfo['env']) {
-  return needGoogle(env, 'tasks').ok && env.connections.agent?.policy?.google_tasks !== 'off' && env.connections.lookups?.enabled !== false;
-}
-
-/** Open Google tasks that fit the words, when Google Tasks is connected (none when it is not, or unreachable). */
-async function openGoogleTasksLike(ref: string): Promise<{ id: string; title: string; listTitle?: string }[]> {
-  const { tasks } = await googleTasks().catch(() => ({ tasks: [] as GoogleTask[] }));
-  const f = findTask(ref, tasks);
-  return 'one' in f ? [f.one] : 'many' in f ? f.many : [];
 }
 
 const source = (run: RunInfo) => (run.env.turn === 'ai-app' ? { type: 'ai-app' as const, label: 'From your AI app' } : { type: 'you' as const, label: run.env.turn === 'chat' ? 'You said it in the chat' : 'You said it on a call' });
@@ -137,7 +125,7 @@ async function changeItem(
   op?: TaskOp,
   edit?: TaskEdit,
 ): Promise<ToolRun> {
-  const { item, problem } = await itemFor(ref, said, run);
+  const { item, problem } = await itemFor(ref, said, run, op);
   if (!item) return problem!;
   if (op && run && linked(item)) {
     if (op === 'complete' && /\b(?:dismiss|hide|stop reminding)\b/i.test(run.said)) return fail('Use list_dismiss, not complete.', 'Local dismissal only');
@@ -252,7 +240,7 @@ const aboutYou = (t: string) => {
 
 /** An open Google task with the same words as a Your list item (when the listener's Google Tasks are on). */
 async function googleTwin(what: string, env: RunInfo['env']): Promise<string | undefined> {
-  if (!canFindGoogle(env)) return undefined;
+  if (!canReadGoogleTasks(env)) return undefined;
   const words = what.trim().toLowerCase();
   const { tasks } = await googleTasks().catch(() => ({ tasks: [] as { id: string; title: string; status?: string }[] }));
   const matches = tasks.filter((t) => t.status !== 'completed' && t.title.trim().toLowerCase() === words);

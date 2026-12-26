@@ -89,7 +89,11 @@ export function callFacts(packet: ContextPacket, items: FollowItem[], now = Date
       return `- ${e.source === 'outlook' ? '[Outlook] ' : ''}${speakable(e.title, 80)}: ${eventSpoken(e, now)}${e.location ? `, at ${speakable(e.location, 60)}` : ''}${who ? `; people: ${speakable(who, 160)}` : ''}`;
     };
     out.push(`CALENDAR, ${span} (${packet.calendarPartial ? 'snapshot; check calendar_day before claiming availability' : all.length > soon.length ? `the first ${soon.length}; calendar_day has the rest` : 'complete'}):\n${soon.map(row).join('\n')}`);
+  } else if (packet.calendarChecked) {
+    // said out loud: with no line at all the model guessed "your calendar is clear", for days it never saw
+    out.push(packet.calendarPartial ? `CALENDAR, ${span}: could not be read completely. Use calendar_day before saying what is on it or that a time is free.` : `CALENDAR, ${span} (complete): nothing on it.`);
   }
+  if (soon.length || packet.calendarChecked) out.push('CALENDAR, LATER DAYS: not in these facts. For a later day, "this week" or "the next few days" call calendar_day first (its `days` reads several at once). Without it never say what is on them, or that they are free or clear.');
   const mail = (packet.email ?? []).filter((m) => m.important).slice(0, 5);
   if (mail.length) out.push(`IMPORTANT MAIL:\n${mail.map((m) => `- from ${senderName(m.from)}: ${speakable(m.subject, 90)}`).join('\n')}`);
   if (packet.weather) out.push(`WEATHER: ${weatherSpoken(packet.weather)}`);
